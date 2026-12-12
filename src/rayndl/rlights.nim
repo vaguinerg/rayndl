@@ -1940,6 +1940,13 @@ proc RLG_UpdateShadowMap*(light: int, drawFunc: RLG_DrawFunc) =
     format: atlas.format, samples: GPU_SAMPLECOUNT_1,
     isScreen: false)
   pushSegmentForTarget()
+  # Real GPU clear (white = far) on the atlas segment: this also
+  # cycles the atlas texture, which SDL_GPU requires for a render
+  # target reused every frame and sampled later in the same frame.
+  # Without cycling, the previous frame's sampling is still in
+  # flight on real GPUs (tile-based Mali returned a black atlas;
+  # SwiftShader serializes and hid the hazard).
+  requestClear(WHITE)
   let segIdx = segments.len - 1
   let iterations = if kind == 1: 6 else: 1
   for face in 0 ..< iterations:
