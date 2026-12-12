@@ -234,17 +234,34 @@ The full library (including the audio decoders) is compiled into
 
 ## Examples
 
-In `examples/`, clean and in the style of raylib's C examples:
+**All 153 raylib 5.5 examples**, translated to Nim/rayndl with the same
+names, logic and comments, in `examples/<category>/`:
+core (36), shapes (18), textures (26), text (12), models (22),
+shaders (26), audio (7) and others (6). Verify with
+`python3 tools/check_examples_coverage.py <raylib-checkout>`
+(153/153, missing 0). The original raylib license headers are preserved
+in each file.
+
+The example resources (about 39 MB of models, textures, fonts, sounds
+and shaders) are not stored in this repository; fetch them from the
+official raylib 5.5 tag:
+
+```bash
+tools/fetch_example_resources.sh
+tools/build_examples.sh            # builds everything into build/examples/
+cd examples/core && ../../build/examples/core_basic_window
+```
+
+Run each example from its category directory so the relative
+`resources/...` paths resolve, exactly as with the C originals. On
+Windows, download the raylib 5.5 release archive from
+https://github.com/raysan5/raylib/releases and copy each
+`examples/<category>/resources/` folder into place.
+
+rayndl's own introductory examples live directly in `examples/`:
 `basic_window`, `input_keys`, `input_mouse`, `basic_shapes`, `basic_3d`
-(cube + grid + orbital camera), `textures` (rotating generated
-texture + render texture), `audio_sound` (loads `sound.wav`/`.mp3`/
-`.ogg`/`.flac` if present, otherwise plays a generated beep),
-`models_basic` (`GenMeshCube`/`GenMeshSphere` + `DrawModel`, or
-`LoadModel` for a file passed as argument) and `shaders_basic`
-(raylib-style GLSL fragment shader with a time uniform; degrades with
-a clear on-screen message when no GLSL compiler is available, see
-limitations). `nimble examples` builds all of them into
-`build/examples/`.
+(cube + grid + orbital camera), `textures`, `audio_sound`,
+`models_basic` and `shaders_basic`. `nimble examples` builds those.
 
 ## Tests and coverage
 
