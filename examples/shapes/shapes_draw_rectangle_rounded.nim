@@ -17,7 +17,6 @@
 
 import rayndl
 
-import raygui                 # Required for GUI controls
 
 #------------------------------------------------------------------------------------
 # Program main entry point

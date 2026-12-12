@@ -19,6 +19,11 @@
 ## - MSAA 4x when FLAG_MSAA_4X_HINT is set and the format supports it
 ##   (resolving into the offscreen texture); MAILBOX present when
 ##   supported, otherwise VSYNC.
+## - Text input is started at InitWindow (GetCharPressed consumes
+##   SDL_EVENT_TEXT_INPUT), but with SDL_HINT_ENABLE_SCREEN_KEYBOARD
+##   set to "0" first, so the on-screen keyboard never pops up by
+##   itself on mobile; ShowMobileKeyboard() (mobile.nim) flips the
+##   hint and re-starts text input when the app actually wants it.
 
 import std/[math, os, strformat, tables]
 import sdl3 except Color, GamepadButton, GamepadAxis, Texture, BlendMode, PixelFormat
@@ -735,6 +740,13 @@ proc initBackend*(width, height: int, title: string): bool =
   screenW = width; screenH = height
   discard setHint(HINT_TOUCH_MOUSE_EVENTS, "0")
   discard setHint(HINT_MOUSE_TOUCH_EVENTS, "0")
+  # Never auto-show the on-screen keyboard: SDL's default ("auto")
+  # shows it from SDL_StartTextInput whenever no physical keyboard
+  # is attached, which popped the virtual keyboard open as soon as
+  # the Android app started. Normal priority, so an explicit
+  # SDL_ENABLE_SCREEN_KEYBOARD environment variable still wins.
+  # ShowMobileKeyboard() (mobile.nim) overrides this on demand.
+  discard setHint(HINT_ENABLE_SCREEN_KEYBOARD, "0")
   if not sdl3.init(INIT_VIDEO or INIT_GAMEPAD):
     return fatal("SDL_Init")
   openLog()
@@ -826,6 +838,12 @@ proc initBackend*(width, height: int, title: string): bool =
            GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE.uint32,
     size: 65536)
   dummyStorageBuf = createGPUBuffer(device, addr bufInfo)
+  # Start text input so GetCharPressed() receives
+  # SDL_EVENT_TEXT_INPUT on every platform (desktop physical
+  # keyboard, mobile hardware keyboard, and the virtual keyboard
+  # once shown). With the hint above at "0" this does NOT show the
+  # on-screen keyboard; mobile.nim's ShowMobileKeyboard() is the
+  # only path that does.
   discard startTextInput(sdlWindow)
   var w, h: cint
   discard getWindowSize(sdlWindow, w, h)
@@ -866,6 +884,11 @@ proc shutdownBackend*() =
   activeShader = nil
   shaderStack.setLen(0)
   vrActive = false
+  # SDL_StopTextInput only hides the virtual keyboard when the
+  # screen-keyboard hint allows auto-showing, so flip it on first.
+  discard setHintWithPriority(HINT_ENABLE_SCREEN_KEYBOARD, "1",
+                              HINT_OVERRIDE)
+  discard stopTextInput(sdlWindow)
   releaseWindowFromGPUDevice(device, sdlWindow)
   destroyWindow(sdlWindow)
   destroyGPUDevice(device)

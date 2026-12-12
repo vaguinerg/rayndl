@@ -18,7 +18,7 @@
 
 import rayndl
 
-import reasings            # Required for easing functions
+import rayndl/reasings            # Required for easing functions
 
 const RECS_WIDTH = 50
 const RECS_HEIGHT = 50

@@ -18,7 +18,6 @@
 import rayndl
 import std/math
 
-import raygui                 # Required for GUI controls
 
 #------------------------------------------------------------------------------------
 # Program main entry point

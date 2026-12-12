@@ -9,6 +9,9 @@
     <uses-feature android:name="android.hardware.touchscreen"
         android:required="false" />
 
+    <!-- Device vibration via SDL haptics (rayndl/mobile VibrateMobile) -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+
     <application
         android:label="rayndl example"
         android:allowBackup="true"

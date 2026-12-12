@@ -121,6 +121,9 @@ also importable individually as `rayndl/<module>`.
 | `rlgl` | the complete rlgl API: immediate mode, render batches, vertex buffers/VAOs, textures, framebuffers, shaders and compute (SSBOs) on SDL_GPU |
 | `vr` | VR stereo simulator (`VrDeviceInfo`, `VrStereoConfig`, lens distortion pass) |
 | `rlights` | rlights lighting system (Bigfoot71, MIT): `RLG_*` lights, PBR/normal/parallax/emission maps, shadow mapping, skyboxes — see the rlights section below |
+| `raygui` | complete raygui 4.5-dev GUI (`Gui*` controls, styles, icons), ported from raylib's bundled header |
+| `reasings` | complete reasings easing functions (`Ease*`, Robert Penner equations) |
+| `mobile` | rayndl extension (not raylib API): virtual keyboard on demand, accelerometer/gyroscope, orientation, battery, safe area, keep-screen-awake, vibration — see the mobile section below |
 | `backend` | internal SDL_GPU layer: device, batching, pipelines, frame |
 | `shaders` | embedded shader blobs (generated) |
 
@@ -240,7 +243,8 @@ names, logic and comments, in `examples/<category>/`:
 core (36), shapes (18), textures (26), text (12), models (22),
 shaders (26), audio (7) and others (6) — plus the **8 rlights
 examples** in `examples/rlights/` (see the rlights section below), for
-153 + 8 translated examples in total. Verify with
+153 + 8 translated examples in total, plus rayndl's own
+`examples/mobile/mobile_sensors.nim` for the mobile extension. Verify with
 `python3 tools/check_examples_coverage.py <raylib-checkout>
 <rlights-checkout>` (153/153 raylib and 8/8 rlights, missing 0; the
 rlights check is skipped when no rlights checkout is given/found). The
@@ -383,6 +387,30 @@ rlights is Copyright (c) 2024 Le Juez Victor (Bigfoot71), MIT license —
 see https://github.com/Bigfoot71/rlights. The translated examples keep
 the original copyright/license header.
 
+## Mobile extension
+
+raylib has no mobile API, so rayndl adds one small extension module,
+`mobile` (prefix `Mobile*`, not part of the raylib API), for the
+things a phone game needs and SDL3 already exposes:
+
+- **Virtual keyboard on demand**: the on-screen keyboard never opens
+  by itself at startup (text input stays active for physical
+  keyboards, so `GetCharPressed` works everywhere);
+  `ShowMobileKeyboard()` / `HideMobileKeyboard()` /
+  `IsMobileKeyboardShown()` control it explicitly.
+- **Sensors**: `GetMobileAccelerometer()` (m/s², gravity included)
+  and `GetMobileGyroscope()` (rad/s), with availability checks.
+- **Device**: `GetMobileOrientation()`, `GetMobileBatteryInfo()`
+  (state/percent/seconds), `GetMobileSafeArea()` (notch and rounded
+  corners), `SetMobileKeepScreenAwake(bool)` and
+  `VibrateMobile(ms, strength)` (Android vibrator via SDL haptics;
+  the example APK declares the `VIBRATE` permission).
+- `IsMobilePlatform()` / `GetMobilePlatformName()`.
+
+On desktop every function reports unavailable honestly
+(false / zero vector / unknown / -1) instead of crashing, so the
+same code runs everywhere. See `examples/mobile/mobile_sensors.nim`.
+
 ## Tests and coverage
 
 ```bash
@@ -390,10 +418,11 @@ python3 tools/check_api_coverage.py   # 880/880 functions, types, enum values
 nim c -r tests/test_rayndl.nim        # one test file
 ```
 
-The suite is eleven files in `tests/` (`test_rayndl`, `test_raymath`,
-`test_coreutils`, `test_images`, `test_models`, `test_audio`,
-`test_shaders`, `test_rlgl`, `test_shapes`, `test_text`,
-`test_window_input`), 964 checks in total at the time of writing.
+The suite is fifteen files in `tests/` (the original eleven plus
+`test_rlights`, `test_raygui`, `test_reasings` and `test_mobile`),
+1,365 checks in total at the time of writing. Coverage scripts:
+`tools/check_raygui_coverage.py` (57/57), `check_reasings_coverage.py`
+(28/28) and `check_rlights_coverage.py` (58/58).
 Math/CPU asserts always run; with a GPU available (Vulkan/Metal) the
 tests also draw 2D/3D scenes and check pixels (depth, scissor, render
 texture, text, screenshot, custom shaders, rlgl compute, ...).
@@ -527,6 +556,9 @@ src/rayndl/raymath.nim    complete raymath API
 src/rayndl/rlgl.nim       complete rlgl API on SDL_GPU
 src/rayndl/vr.nim         VR stereo simulator
 src/rayndl/rlights.nim    rlights lighting (RLG_* API, Bigfoot71 MIT)
+src/rayndl/raygui.nim     complete raygui GUI (Gui* API)
+src/rayndl/reasings.nim   complete reasings easing functions (Ease*)
+src/rayndl/mobile.nim     mobile extension (keyboard, sensors, battery)
 src/rayndl/shaders.nim    embedded shader blobs (generated)
 src/rayndl/vendor/        stb_*, dr_libs, jar_xm/mod, miniz (see below)
 shaders/                  GLSL/MSL/HLSL shader sources
@@ -543,7 +575,10 @@ stb_truetype and stb_vorbis are public domain; dr_wav, dr_mp3 and
 dr_flac are public domain / MIT-0; jar_mod is public domain (CC0),
 jar_xm is WTFPL; miniz is MIT (see `src/rayndl/vendor/miniz_LICENSE.txt`).
 raylib is by Ramon Santamaria and contributors (zlib); rayndl is an
-independent reimplementation of the API, with no raylib code. rlights
+independent reimplementation of the API. The `raygui` and `reasings`
+modules are ports of raylib's bundled raygui (Ramon Santamaria,
+zlib/libpng) and reasings (Robert Penner easing equations) headers,
+with credits preserved in the module headers. rlights
 (the `rlights` module and the `examples/rlights/` examples) is
 Copyright (c) 2024 Le Juez Victor (Bigfoot71),
 https://github.com/Bigfoot71/rlights, MIT license.

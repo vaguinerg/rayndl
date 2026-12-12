@@ -9,9 +9,15 @@
 ##
 ## Copyright (c) 2020-2024 @seanpringle, Max (@moliad) and Ramon Santamaria (@raysan5)
 import rayndl
-import ./rlights
 
-const GLSL_VERSION = 330  # PLATFORM_DESKTOP (100 on Android/Web in the C original)
+# NOTE (rayndl adaptation): the C original includes raylib's simple
+# examples/shaders/rlights.h helper (CreateLight feeding a
+# hand-written instancing+lighting shader). This translation uses
+# rayndl's complete rlights module instead (the Bigfoot71 RLG_* API
+# exported by `import rayndl`): the directional light lives in the
+# RLG context and the instances are drawn with
+# RLG_DrawMeshInstanced, the module's instanced counterpart of
+# RLG_DrawMesh, so there is no instancing shader file to load.
 
 const MAX_INSTANCES = 10000
 
@@ -49,29 +55,26 @@ proc run() =
 
     transforms[i] = MatrixMultiply(rotation, translation)
 
-  # Load lighting shader
-  var shader = LoadShader(TextFormat("resources/shaders/glsl%i/lighting_instancing.vs", GLSL_VERSION),
-                          TextFormat("resources/shaders/glsl%i/lighting.fs", GLSL_VERSION))
-  # NOTE: in C, Shader.locs is a fixed array; in Nim it is a seq and a
-  # failed LoadShader leaves it empty, so size it before indexing.
-  shader.locs.setLen(RL_MAX_SHADER_LOCATIONS)
-  # Get shader locations
-  shader.locs[SHADER_LOC_MATRIX_MVP.ord] = GetShaderLocation(shader, "mvp")
-  shader.locs[SHADER_LOC_VECTOR_VIEW.ord] = GetShaderLocation(shader, "viewPos")
-  shader.locs[SHADER_LOC_MATRIX_MODEL.ord] = GetShaderLocationAttrib(shader, "instanceTransform")
+  # Init light system
+  let rlgCtx = RLG_CreateContext()
+  RLG_SetContext(rlgCtx)
 
-  # Set shader value: ambient light level
-  let ambientLoc = GetShaderLocation(shader, "ambient")
-  SetShaderValue(shader, ambientLoc, vec4(0.2, 0.2, 0.2, 1.0))
+  # Ambient light level (0.2, as in the original)
+  RLG_SetAmbientColor(color(51, 51, 51, 255))
 
-  # Create one light
-  discard CreateLight(LIGHT_DIRECTIONAL.ord, vec3(50.0, 50.0, 0.0), Vector3Zero(), WHITE, shader)
+  # Create one light (directional, from (50, 50, 0) towards origin)
+  RLG_UseLight(0, true)
+  RLG_SetLightType(0, RLG_DIRLIGHT)
+  RLG_SetLightVec3(0, RLG_LIGHT_POSITION, vec3(50.0, 50.0, 0.0))
+  RLG_SetLightTargetV(0, Vector3Zero())
+  RLG_SetLightColor(0, WHITE)
+  # The simple shader gamma-corrected its output; RLG's PBR
+  # lighting needs more energy for a similar brightness.
+  RLG_SetLightValue(0, RLG_LIGHT_ENERGY, 2.5)
 
-  # NOTE: We are assigning the intancing shader to material.shader
-  # to be used on mesh drawing with DrawMeshInstanced()
-  # NOTE: rayndl's Material stores shaderId instead of a Shader object
+  # Material for the instanced mesh drawing with
+  # RLG_DrawMeshInstanced() (RED + lighting)
   var matInstances = LoadMaterialDefault()
-  matInstances.shaderId = shader.id.int
   matInstances.maps[MATERIAL_MAP_DIFFUSE.ord].color = RED
 
   # Load default material (using raylib intenral default shader) for non-instanced mesh drawing
@@ -89,8 +92,8 @@ proc run() =
     #----------------------------------------------------------------------------------
     UpdateCamera(camera, CAMERA_ORBITAL.ord)
 
-    # Update the light shader with the camera view position
-    SetShaderValue(shader, shader.locs[SHADER_LOC_VECTOR_VIEW.ord], camera.position)
+    # Update the light system with the camera view position
+    RLG_SetViewPositionV(camera.position)
     #----------------------------------------------------------------------------------
 
     # Draw
@@ -104,10 +107,10 @@ proc run() =
     # Draw cube mesh with default material (BLUE)
     DrawMesh(cube, matDefault, MatrixTranslate(-10.0, 0.0, 0.0))
 
-    # Draw meshes instanced using material containing instancing shader (RED + lighting),
+    # Draw meshes instanced with the RLG lighting shader (RED + lighting),
     # transforms[] for the instances should be provided, they are dynamically
     # updated in GPU every frame, so we can animate the different mesh instances
-    DrawMeshInstanced(cube, matInstances, transforms, MAX_INSTANCES)
+    RLG_DrawMeshInstanced(cube, matInstances, transforms)
 
     # Draw cube mesh with default material (BLUE)
     DrawMesh(cube, matDefault, MatrixTranslate(10.0, 0.0, 0.0))
@@ -122,6 +125,8 @@ proc run() =
   # De-Initialization
   #--------------------------------------------------------------------------------------
   # transforms is GC-managed in Nim (RL_FREE in the C original)
+
+  RLG_DestroyContext(rlgCtx)
 
   CloseWindow()                      # Close window and OpenGL context
   #--------------------------------------------------------------------------------------

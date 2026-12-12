@@ -13,10 +13,44 @@
 ## BSD-like license that allows static linking with closed source software
 ##
 ## Copyright (c) 2019-2024 Chris Camacho (@chriscamacho) and Ramon Santamaria (@raysan5)
+import std/strutils  # replace() for the fog shader patch below
 import rayndl
-import ./rlights
 
-const GLSL_VERSION = 330  # PLATFORM_DESKTOP (100 on Android/Web in the C original)
+# NOTE (rayndl adaptation): the C original includes raylib's simple
+# examples/shaders/rlights.h helper (CreateLight feeding a
+# hand-written lighting+fog shader, fog.fs). This translation uses
+# rayndl's complete rlights module instead (the Bigfoot71 RLG_* API
+# exported by `import rayndl`) for the lighting, and keeps the fog
+# by patching the rlights model fragment shader with the original
+# fog term through RLG_SetCustomShaderCode: a fogDensity uniform
+# and the same exponential mix towards gray at the end of main().
+# The model shader sources are the rlights ones fetched into
+# examples/rlights/shaders/ (run this example from
+# examples/shaders/, like the other shader examples).
+proc LoadFogShaderCode(): tuple[vs, fs: string] =
+  let tempVS = LoadFileText("../rlights/shaders/glsl330/model.vs")
+  var tempFS = LoadFileText("../rlights/shaders/glsl330/model.fs")
+
+  # The shader sources contain a single "%i" placeholder: the light
+  # count (the context always syncs RLG_MAX_LIGHTS_PER_MATERIAL).
+  result.vs = TextFormat(tempVS, RLG_MAX_LIGHTS_PER_MATERIAL)
+  tempFS = TextFormat(tempFS, RLG_MAX_LIGHTS_PER_MATERIAL)
+
+  # Add the fog uniform and the fog calculation from fog.fs.
+  tempFS = tempFS.replace("uniform vec3 viewPos;",
+                          "uniform vec3 viewPos;\nuniform float fogDensity;")
+  tempFS = tempFS.replace(
+    "outColor = vec4(diffuse + specLighting + emission, 1.0);",
+    """outColor = vec4(diffuse + specLighting + emission, 1.0);
+
+    // Fog calculation (from the original fog.fs)
+    float fogDist = length(viewPos - fragPosition);
+    const vec4 fogColor = vec4(0.5, 0.5, 0.5, 1.0);
+    // Exponential fog
+    float fogFactor = 1.0/exp((fogDist*fogDensity)*(fogDist*fogDensity));
+    fogFactor = clamp(fogFactor, 0.0, 1.0);
+    outColor = mix(fogColor, outColor, fogFactor);""")
+  result.fs = tempFS
 
 proc run() =
   # Initialization
@@ -45,31 +79,35 @@ proc run() =
   modelB.materials[0].maps[MATERIAL_MAP_DIFFUSE.ord].texture = texture
   modelC.materials[0].maps[MATERIAL_MAP_DIFFUSE.ord].texture = texture
 
-  # Load shader and set up some uniforms
-  var shader = LoadShader(TextFormat("resources/shaders/glsl%i/lighting.vs", GLSL_VERSION),
-                          TextFormat("resources/shaders/glsl%i/fog.fs", GLSL_VERSION))
-  # NOTE: in C, Shader.locs is a fixed array; in Nim it is a seq and a
-  # failed LoadShader leaves it empty, so size it before indexing.
-  shader.locs.setLen(RL_MAX_SHADER_LOCATIONS)
-  shader.locs[SHADER_LOC_MATRIX_MODEL.ord] = GetShaderLocation(shader, "matModel")
-  shader.locs[SHADER_LOC_VECTOR_VIEW.ord] = GetShaderLocation(shader, "viewPos")
+  # Init light system with the fog-patched model shader
+  let (fogVS, fogFS) = LoadFogShaderCode()
+  RLG_SetCustomShaderCode(RLG_SHADER_MODEL, fogVS, fogFS)
 
-  # Ambient light level
-  let ambientLoc = GetShaderLocation(shader, "ambient")
-  SetShaderValue(shader, ambientLoc, vec4(0.2, 0.2, 0.2, 1.0))
+  let rlgCtx = RLG_CreateContext()
+  RLG_SetContext(rlgCtx)
+
+  # Ambient light level (0.2, as in the original)
+  RLG_SetAmbientColor(color(51, 51, 51, 255))
 
   var fogDensity = 0.15'f32
-  let fogDensityLoc = GetShaderLocation(shader, "fogDensity")
-  SetShaderValue(shader, fogDensityLoc, fogDensity)
+  let modelShader = RLG_GetShader(RLG_SHADER_MODEL)
+  let fogDensityLoc =
+    if modelShader != nil:
+      GetShaderLocation(modelShader[], "fogDensity")
+    else:
+      -1
 
-  # NOTE: All models share the same shader
-  # NOTE: rayndl's Material stores shaderId instead of a Shader object
-  modelA.materials[0].shaderId = shader.id.int
-  modelB.materials[0].shaderId = shader.id.int
-  modelC.materials[0].shaderId = shader.id.int
-
-  # Using just 1 point lights
-  discard CreateLight(LIGHT_POINT.ord, vec3(0, 2, 6), Vector3Zero(), WHITE, shader)
+  # Using just 1 point light (omni light here). The original shader
+  # had no distance attenuation, so give it a long reach: the torus
+  # row extends to x = -20 and should fade by fog, not by light range.
+  RLG_UseLight(0, true)
+  RLG_SetLightType(0, RLG_OMNILIGHT)
+  RLG_SetLightVec3(0, RLG_LIGHT_POSITION, vec3(0, 2, 6))
+  RLG_SetLightColor(0, WHITE)
+  RLG_SetLightValue(0, RLG_LIGHT_DISTANCE, 40.0)
+  # The simple shader gamma-corrected its output; RLG's PBR
+  # lighting needs more energy for a similar brightness.
+  RLG_SetLightValue(0, RLG_LIGHT_ENERGY, 2.0)
 
   SetTargetFPS(60)                   # Set our game to run at 60 frames-per-second
   #--------------------------------------------------------------------------------------
@@ -88,14 +126,15 @@ proc run() =
       fogDensity -= 0.001'f32
       if fogDensity < 0.0'f32: fogDensity = 0.0'f32
 
-    SetShaderValue(shader, fogDensityLoc, fogDensity)
+    if modelShader != nil:
+      SetShaderValue(modelShader[], fogDensityLoc, fogDensity)
 
     # Rotate the torus
     modelA.transform = MatrixMultiply(modelA.transform, MatrixRotateX(-0.025))
     modelA.transform = MatrixMultiply(modelA.transform, MatrixRotateZ(0.012))
 
-    # Update the light shader with the camera view position
-    SetShaderValue(shader, shader.locs[SHADER_LOC_VECTOR_VIEW.ord], camera.position)
+    # Update the light system with the camera view position
+    RLG_SetViewPositionV(camera.position)
     #----------------------------------------------------------------------------------
 
     # Draw
@@ -107,12 +146,12 @@ proc run() =
     BeginMode3D(camera)
 
     # Draw the three models
-    DrawModel(modelA, Vector3Zero(), 1.0, WHITE)
-    DrawModel(modelB, vec3(-2.6, 0, 0), 1.0, WHITE)
-    DrawModel(modelC, vec3(2.6, 0, 0), 1.0, WHITE)
+    RLG_DrawModel(modelA, Vector3Zero(), 1.0, WHITE)
+    RLG_DrawModel(modelB, vec3(-2.6, 0, 0), 1.0, WHITE)
+    RLG_DrawModel(modelC, vec3(2.6, 0, 0), 1.0, WHITE)
 
     for i in countup(-20, 18, 2):
-      DrawModel(modelA, vec3(i.float32, 0, 2), 1.0, WHITE)
+      RLG_DrawModel(modelA, vec3(i.float32, 0, 2), 1.0, WHITE)
 
     EndMode3D()
 
@@ -127,7 +166,8 @@ proc run() =
   UnloadModel(modelB)        # Unload the model B
   UnloadModel(modelC)        # Unload the model C
   UnloadTexture(texture)     # Unload the texture
-  UnloadShader(shader)       # Unload shader
+
+  RLG_DestroyContext(rlgCtx)
 
   CloseWindow()              # Close window and OpenGL context
   #--------------------------------------------------------------------------------------

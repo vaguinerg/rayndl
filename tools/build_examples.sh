@@ -14,7 +14,7 @@ count=0
 for f in examples/*.nim examples/*/*.nim; do
     [ -f "$f" ] || continue
     case "$f" in
-        */config.nims|*reasings.nim|*raygui.nim|examples/shaders/rlights.nim|*_data.nim) continue ;;
+        */config.nims|*_data.nim) continue ;;
     esac
     if [ $# -ge 1 ]; then
         case "$f" in examples/$1/*) ;; *) continue ;; esac

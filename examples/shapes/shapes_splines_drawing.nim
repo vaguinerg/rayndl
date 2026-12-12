@@ -15,7 +15,6 @@
 
 import rayndl
 
-import raygui     # Required for UI controls
 
 const MAX_SPLINE_POINTS = 32
 

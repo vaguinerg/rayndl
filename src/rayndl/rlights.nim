@@ -100,6 +100,10 @@
 ## - RLG_DrawMesh/RLG_DrawModel override any BeginShaderMode shader,
 ##   like the original's rlEnableShader; the previous shader is
 ##   restored afterwards.
+## - RLG_DrawMeshInstanced is a rayndl extension (rlights.h has no
+##   instanced draw): it mirrors raylib's DrawMeshInstanced through
+##   the instanceTransform attribute, gated by a useInstancing
+##   uniform in the embedded model vertex shader.
 ## - On the Metal backend the model shader's helper functions
 ##   reference uniforms/samplers, which rayndl's GLSL->MSL
 ##   transpiler does not support in helpers; rlights is verified on
@@ -307,7 +311,9 @@ in vec2 vertexTexCoord;
 in vec4 vertexTangent;
 in vec3 vertexNormal;
 in vec4 vertexColor;
+in mat4 instanceTransform;
 uniform int useNormalMap;
+uniform int useInstancing;
 uniform mat4 matNormal;
 uniform mat4 matModel;
 uniform mat4 mvp;
@@ -318,14 +324,30 @@ out vec4 fragColor;
 out mat3 TBN;
 void main()
 {
-    fragPosition = vec3(matModel * vec4(vertexPosition, 1.0));
-    fragNormal = (matNormal * vec4(vertexNormal, 0.0)).xyz;
+    // RLG_DrawMeshInstanced (rayndl extension, no rlights.h
+    // equivalent) feeds each instance transform through the
+    // instanceTransform attribute with mvp = proj*view, exactly
+    // like raylib's DrawMeshInstanced; regular draws use
+    // matModel/mvp as in the original shader.
+    mat4 model = matModel;
+    if (useInstancing != 0) model = instanceTransform;
+    fragPosition = vec3(model * vec4(vertexPosition, 1.0));
+    if (useInstancing != 0) {
+        fragNormal = mat3(instanceTransform) * vertexNormal;
+    } else {
+        fragNormal = (matNormal * vec4(vertexNormal, 0.0)).xyz;
+    }
     fragTexCoord = vertexTexCoord;
     fragColor = vertexColor;
-    vec3 T = normalize(vec3(matModel * vec4(vertexTangent.xyz, 0.0)));
+    vec3 T = normalize(vec3(model * vec4(vertexTangent.xyz, 0.0)));
     vec3 B = cross(fragNormal, T) * vertexTangent.w;
     TBN = mat3(T, B, fragNormal);
-    gl_Position = mvp * vec4(vertexPosition, 1.0);
+    if (useInstancing != 0) {
+        gl_Position = mvp * instanceTransform *
+                      vec4(vertexPosition, 1.0);
+    } else {
+        gl_Position = mvp * vec4(vertexPosition, 1.0);
+    }
 }
 """
 
@@ -1378,6 +1400,7 @@ proc syncModelUniforms(c: RLG_Context, material: Material) =
     return
   c.setV3(sh, "colAmbient", c.colAmbient)
   c.setV3(sh, "viewPos", c.viewPos)
+  c.setI(sh, "useInstancing", 0) # RLG_DrawMeshInstanced sets it
   c.setI(sh, "parallaxMinLayers", c.parallaxMin)
   c.setI(sh, "parallaxMaxLayers", c.parallaxMax)
   c.setF(sh, "farPlane", c.omniFar())
@@ -1980,22 +2003,18 @@ proc RLG_CastModel*(shader: Shader, model: Model, position: Vector3,
   RLG_CastModelEx(shader, model, position, vec3(0, 1, 0), 0,
                   vec3(scale, scale, scale))
 
-proc RLG_DrawMesh*(mesh: Mesh, material: Material,
-                   transform: Matrix) =
-  ## Draw a mesh with the context's lighting shader. Material maps
-  ## are taken from the material, or from the context's default
-  ## maps where RLG_UseDefaultMap is on.
-  let c = ctx()
-  if c == nil:
-    DrawMesh(mesh, material, transform)
-    return
+proc prepareDrawMaterial(c: RLG_Context,
+                         material: Material): tuple[mat: Material,
+                                                    ok: bool] =
+  ## Shared RLG_DrawMesh/RLG_DrawMeshInstanced setup: default-map
+  ## textures, shadow atlases, material maps and the uniform sync.
+  ## ok is false when there is no usable model shader (no shader
+  ## compiler on this machine), so callers fall back to CPU
+  ## lighting and the scene still renders (see module header).
   ensureShaders(c)
   let sh = c.shaders[RLG_SHADER_MODEL.ord]
   if sh.id == 0:
-    # No shader compiler on this machine: fall back to CPU lighting
-    # so the scene still renders (see module header).
-    DrawMesh(mesh, material, transform)
-    return
+    return (material, false)
   # Make sure default-map textures exist when used.
   for i in 0 ..< MAX_MATERIAL_MAPS:
     if c.usedDefaultMaps[i] and
@@ -2014,9 +2033,52 @@ proc RLG_DrawMesh*(mesh: Mesh, material: Material,
       mat.maps[i] = c.defaultMaps[i]
   mat.shaderId = sh.id.int
   c.syncModelUniforms(mat)
+  (mat, true)
+
+proc RLG_DrawMesh*(mesh: Mesh, material: Material,
+                   transform: Matrix) =
+  ## Draw a mesh with the context's lighting shader. Material maps
+  ## are taken from the material, or from the context's default
+  ## maps where RLG_UseDefaultMap is on.
+  let c = ctx()
+  if c == nil:
+    DrawMesh(mesh, material, transform)
+    return
+  let (mat, ok) = c.prepareDrawMaterial(material)
+  if not ok:
+    DrawMesh(mesh, material, transform)
+    return
   let saved = activeShader
   activeShader = nil
   DrawMesh(mesh, mat, transform)
+  activeShader = saved
+
+proc RLG_DrawMeshInstanced*(mesh: Mesh, material: Material,
+                            transforms: openArray[Matrix]) =
+  ## Draw many instances of a mesh with the context's lighting
+  ## shader, one transform per instance (rayndl extension: rlights.h
+  ## has no instanced draw; this mirrors raylib's
+  ## DrawMeshInstanced). The lighting uniforms are synced once for
+  ## the whole batch. Instance normals use mat3(transform), so
+  ## non-uniform instance scales skew the lighting. A custom model
+  ## shader (RLG_SetCustomShaderCode) must declare
+  ## `in mat4 instanceTransform;` and `uniform int useInstancing;`
+  ## and apply them like the embedded shader does, or every
+  ## instance lands on the same spot.
+  let c = ctx()
+  if c == nil:
+    DrawMeshInstanced(mesh, material, transforms)
+    return
+  let (mat, ok) = c.prepareDrawMaterial(material)
+  if not ok:
+    DrawMeshInstanced(mesh, material, transforms)
+    return
+  # syncModelUniforms reset useInstancing to 0; the batch snapshots
+  # uniforms per draw, so setting it now only affects this batch.
+  c.setI(c.shaders[RLG_SHADER_MODEL.ord], "useInstancing", 1)
+  let saved = activeShader
+  activeShader = nil
+  DrawMeshInstanced(mesh, mat, transforms)
   activeShader = saved
 
 proc RLG_DrawModelEx*(model: Model, position, rotationAxis: Vector3,

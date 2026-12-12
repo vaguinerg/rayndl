@@ -15,7 +15,7 @@
 
 import rayndl
 
-import reasings                # Required for easing functions
+import rayndl/reasings                # Required for easing functions
 
 #------------------------------------------------------------------------------------
 # Program main entry point
