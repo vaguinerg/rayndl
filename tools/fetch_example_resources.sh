@@ -33,25 +33,19 @@ for cat in core shapes textures text models shaders audio others; do
 done
 
 # rlights (https://github.com/Bigfoot71/rlights, MIT): example resources
-# go to examples/rlights/resources/; the shader sources go to
-# examples/rlights/shaders/ (the external example loads
-# shaders/glsl330/model.vs/.fs from there -- examples/shaders/ is already
-# the raylib shaders category, so the original ../shaders/ path cannot
-# be kept).
+# go to examples/rlights/resources/. The lean external example ships
+# its own shader pair in examples/rlights/shaders/lean/ (committed),
+# so no shader sources are fetched anymore.
 echo "Downloading rlights example resources (commit $RLIGHTS_COMMIT)..."
 curl -fsSL "https://github.com/Bigfoot71/rlights/archive/${RLIGHTS_COMMIT}.tar.gz" \
     -o "$TMP/rlights.tar.gz"
 
-mkdir -p "$ROOT/examples/rlights/resources" "$ROOT/examples/rlights/shaders"
+mkdir -p "$ROOT/examples/rlights/resources"
 tar -xzf "$TMP/rlights.tar.gz" -C "$TMP" \
-    "rlights-${RLIGHTS_COMMIT}/examples/resources" \
-    "rlights-${RLIGHTS_COMMIT}/shaders"
+    "rlights-${RLIGHTS_COMMIT}/examples/resources"
 cp -r "$TMP/rlights-${RLIGHTS_COMMIT}/examples/resources/." \
     "$ROOT/examples/rlights/resources/"
-cp -r "$TMP/rlights-${RLIGHTS_COMMIT}/shaders/." \
-    "$ROOT/examples/rlights/shaders/"
 echo "  examples/rlights/resources: $(find "$ROOT/examples/rlights/resources" -type f | wc -l) files"
-echo "  examples/rlights/shaders: $(find "$ROOT/examples/rlights/shaders" -type f | wc -l) files"
 
 echo "Done. Build an example with, e.g.:"
 echo "  nim c -d:release -o:build/core_basic_window examples/core/core_basic_window.nim"
