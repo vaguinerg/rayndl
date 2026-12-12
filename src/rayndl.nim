@@ -1,0 +1,73 @@
+## rayndl — biblioteca enxuta em Nim com a API do raylib sobre SDL_GPU.
+##
+## ```nim
+## import rayndl
+## InitWindow(800, 450, "rayndl")
+## SetTargetFPS(60)
+## while not WindowShouldClose():
+##   BeginDrawing()
+##   ClearBackground(RAYWHITE)
+##   DrawText("Ola, rayndl!", 190, 200, 20, LIGHTGRAY)
+##   EndDrawing()
+## CloseWindow()
+## ```
+##
+## Backend: SDL_GPU (Vulkan no Linux/Android/Windows, Metal no macOS),
+## sem OpenGL obrigatorio. Ver README.md para plataformas e limitacoes.
+
+import std/math
+import rayndl/types
+import rayndl/window
+import rayndl/input
+import rayndl/shapes
+import rayndl/textures
+import rayndl/text
+import rayndl/camera3d
+
+export types, window, input, shapes, textures, text, camera3d
+
+# ---------------------------------------------------------- cores (raylib)
+proc Fade*(color: Color, alpha: float32): Color =
+  Color(r: color.r, g: color.g, b: color.b,
+        a: uint8(clamp(alpha, 0, 1) * 255))
+proc ColorAlpha*(color: Color, alpha: float32): Color = Fade(color, alpha)
+proc ColorToInt*(color: Color): int =
+  (color.r.int shl 24) or (color.g.int shl 16) or (color.b.int shl 8) or
+    color.a.int
+proc GetColor*(hexValue: uint32): Color =
+  Color(r: uint8(hexValue shr 24), g: uint8(hexValue shr 16),
+        b: uint8(hexValue shr 8), a: uint8(hexValue))
+proc ColorNormalize*(color: Color): Vector4 =
+  vec4(color.r.float32 / 255, color.g.float32 / 255,
+       color.b.float32 / 255, color.a.float32 / 255)
+proc ColorFromNormalized*(normalized: Vector4): Color =
+  Color(r: uint8(clamp(normalized.x, 0, 1) * 255),
+        g: uint8(clamp(normalized.y, 0, 1) * 255),
+        b: uint8(clamp(normalized.z, 0, 1) * 255),
+        a: uint8(clamp(normalized.w, 0, 1) * 255))
+proc ColorTint*(color, tint: Color): Color =
+  Color(r: uint8(color.r.int * tint.r.int div 255),
+        g: uint8(color.g.int * tint.g.int div 255),
+        b: uint8(color.b.int * tint.b.int div 255),
+        a: uint8(color.a.int * tint.a.int div 255))
+proc ColorIsEqual*(col1, col2: Color): bool = col1 == col2
+proc ColorLerp*(color1, color2: Color, factor: float32): Color =
+  let t = clamp(factor, 0, 1)
+  proc mix(a, b: uint8): uint8 =
+    uint8(a.float32 + (b.float32 - a.float32) * t)
+  Color(r: mix(color1.r, color2.r), g: mix(color1.g, color2.g),
+        b: mix(color1.b, color2.b), a: mix(color1.a, color2.a))
+
+template rayndlMain*(body: untyped) =
+  ## Ponto de entrada multiplataforma: no Android exporta SDL_main
+  ## (chamando NimMain antes); no desktop vira um main comum.
+  ## Uso: `rayndlMain: run()` onde run() e um proc sem retorno.
+  when defined(android):
+    proc NimMain() {.importc: "NimMain", cdecl.}
+    proc SDL_main(argc: cint, argv: ptr cstring): cint
+        {.exportc: "SDL_main", cdecl, dynlib.} =
+      NimMain()
+      body
+      0
+  else:
+    body
