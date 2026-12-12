@@ -1,0 +1,5 @@
+build/
+nimcache/
+*.apk
+*.exe
+.DS_Store
