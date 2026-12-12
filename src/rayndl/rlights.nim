@@ -431,7 +431,7 @@ float shadowOmniDepth(int i, vec3 dir)
     uv = uv / max(ma, 0.0001) * 0.5 + 0.5;
     vec2 origin = shadowCubeTiles[i].xy +
         vec2(mod(face, 3.0), floor(face / 3.0)) * shadowCubeTiles[i].zw;
-    return texture(shadowCubeAtlas, origin + uv * shadowCubeTiles[i].zw).r;
+    return textureLod(shadowCubeAtlas, origin + uv * shadowCubeTiles[i].zw, 0.0).r;
 }
 float DistributionGGX(float cosTheta, float alpha)
 {
@@ -509,9 +509,9 @@ float Shadow(int i, float cNdotL)
     float shadow = 0.0;
     for (int x = -1; x <= 1; x++) {
         for (int y = -1; y <= 1; y++) {
-            float pcfDepth = texture(shadowAtlas,
+            float pcfDepth = textureLod(shadowAtlas,
                 shadowTileUV(i, projCoords.xy +
-                    vec2(x, y) * lights[i].shadowMapTxlSz)).r;
+                    vec2(x, y) * lights[i].shadowMapTxlSz), 0.0).r;
             shadow += step(depth, pcfDepth);
         }
     }
@@ -960,7 +960,7 @@ float shadowOmniDepth(int i, vec3 dir)
     uv = uv / max(ma, 0.0001) * 0.5 + 0.5;
     vec2 origin = shadowCubeTiles[i].xy +
         vec2(mod(face, 3.0), floor(face / 3.0)) * shadowCubeTiles[i].zw;
-    return texture(shadowCubeAtlas, origin + uv * shadowCubeTiles[i].zw).r;
+    return textureLod(shadowCubeAtlas, origin + uv * shadowCubeTiles[i].zw, 0.0).r;
 }
 """
 
@@ -998,7 +998,7 @@ proc adaptModelFs(fs: string): string =
   result = replaceShadowSample(result, "shadowCubemap",
     "vec4(shadowOmniDepth($i, $args), 0.0, 0.0, 1.0)")
   result = replaceShadowSample(result, "shadowMap",
-    "texture(shadowAtlas, shadowTileUV($i, $args))")
+    "textureLod(shadowAtlas, shadowTileUV($i, $args), 0.0)")
   # matLights is Vulkan clip space (z already in [0, 1]); the
   # original's projCoords remap must only touch xy.
   for variant in ["projCoords = projCoords * 0.5 + 0.5;",
@@ -1266,11 +1266,7 @@ proc ensureAtlas(c: RLG_Context, kind: int): bool =
               GPU_TEXTUREUSAGE_SAMPLER.uint32
   var format = GPU_TEXTUREFORMAT_R8G8B8A8_UNORM
   var pixelFormat = PIXELFORMAT_UNCOMPRESSED_R8G8B8A8.ord
-  if gpuTextureSupportsFormat(device, GPU_TEXTUREFORMAT_R32_FLOAT,
-                              GPU_TEXTURETYPE_2D, usage):
-    format = GPU_TEXTUREFORMAT_R32_FLOAT
-    pixelFormat = PIXELFORMAT_UNCOMPRESSED_R32.ord
-  elif gpuTextureSupportsFormat(device, GPU_TEXTUREFORMAT_R16_FLOAT,
+  if gpuTextureSupportsFormat(device, GPU_TEXTUREFORMAT_R16_FLOAT,
                                 GPU_TEXTURETYPE_2D, usage):
     format = GPU_TEXTUREFORMAT_R16_FLOAT
     pixelFormat = PIXELFORMAT_UNCOMPRESSED_R16.ord
@@ -1361,7 +1357,9 @@ proc lightViewProj(c: RLG_Context, light: int, face: int = 0):
     # shadow ortho half-extent in world units (default 10, as in the
     # original); large scenes set it to cover their shadow area.
     let half = if l.size > 0: l.size else: 10'f32
-    (mulMat(orthoMat(-half, half, -half, half, 0.01, 1000),
+    let dist = max(l.position.length, half)
+    (mulMat(orthoMat(-half, half, -half, half,
+                     max(dist - half * 2, 0.1'f32), dist + half * 2),
             lookAtMat(l.position, l.position + dir, vec3(0, 1, 0))),
      cam)
   of RLG_SPOTLIGHT:
