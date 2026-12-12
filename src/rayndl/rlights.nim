@@ -1357,7 +1357,11 @@ proc lightViewProj(c: RLG_Context, light: int, face: int = 0):
     let cam = Camera3D(position: l.position,
       target: l.position + dir, up: vec3(0, 1, 0),
       fovy: 20, projection: CAMERA_ORTHOGRAPHIC.ord)
-    (mulMat(orthoMat(-10, 10, -10, 10, 0.01, 1000),
+    # rayndl extension: for directional lights, RLG_LIGHT_SIZE is the
+    # shadow ortho half-extent in world units (default 10, as in the
+    # original); large scenes set it to cover their shadow area.
+    let half = if l.size > 0: l.size else: 10'f32
+    (mulMat(orthoMat(-half, half, -half, half, 0.01, 1000),
             lookAtMat(l.position, l.position + dir, vec3(0, 1, 0))),
      cam)
   of RLG_SPOTLIGHT:
