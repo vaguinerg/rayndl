@@ -23,6 +23,17 @@ proc line3d(a, b: Vector3, color: Color) =
   batchBegin(pkLine, depth = true)
   vert3d(a, color); vert3d(b, color)
 
+# ------------------------------------------------------------ clip planes
+# rlgl commands (raylib exposes these through rlgl.h, not raylib.h).
+proc rlSetClipPlanes*(nearPlane, farPlane: float64) =
+  ## Set the near/far clip planes used by BeginMode3D projections.
+  ## Tighten them for depth precision on large scenes (raylib defaults
+  ## are 0.01/1000, which z-fights on big ground planes).
+  cam3dNear = max(nearPlane.float32, 0.001'f32)
+  cam3dFar = max(farPlane.float32, cam3dNear + 0.001'f32)
+proc rlGetCullDistanceNear*(): float64 = cam3dNear.float64
+proc rlGetCullDistanceFar*(): float64 = cam3dFar.float64
+
 proc DrawLine3D*(startPos, endPos: Vector3, color: Color) =
   line3d(startPos, endPos, color)
 proc DrawPoint3D*(position: Vector3, color: Color) =

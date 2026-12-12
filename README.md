@@ -73,7 +73,7 @@ Scope: the commands needed for raylib's basic examples, but every
 implemented command is **complete**, with all equivalent options (e.g.
 `DrawTexturePro` with source/dest/origin/rotation/tint,
 `DrawCircleSector` with angles and segments, `DrawRectanglePro` with
-origin/rotation). That is **225 public commands**, including:
+origin/rotation). That is **228 public commands**, including:
 
 - **Types and enums**: `Color`, `Vector2/3/4`, `Rectangle`, `Camera2D`,
   `Camera3D`, `Texture2D`, `RenderTexture2D`, `Image`, `Font`, `Ray`,
@@ -106,7 +106,10 @@ origin/rotation). That is **225 public commands**, including:
   `DrawTriangle3D`, `DrawCube`, `DrawSphere`, `DrawCylinder`,
   `DrawPlane`, `DrawRay`, `DrawGrid` (and Wires/Ex variants),
   `UpdateCamera`, `UpdateCameraPro`, `GetWorldToScreen`,
-  `GetScreenToWorldRay`.
+  `GetScreenToWorldRay`, plus the rlgl clip-plane commands
+  `rlSetClipPlanes`, `rlGetCullDistanceNear`, `rlGetCullDistanceFar`
+  (added for the 3D Nim SDL Vulkan Test project, which needed tighter
+  near/far planes to avoid z-fighting on its 80 m ground plane).
 
 ### Not implemented yet
 
