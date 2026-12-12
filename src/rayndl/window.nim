@@ -438,10 +438,35 @@ proc BeginMode3D*(camera: Camera3D) =
 proc EndMode3D*() = inMode3d = false
 
 proc BeginTextureMode*(target: RenderTexture2D) =
-  targetStack.add Target(tex: target.texture.internalTex,
-    depth: target.internalDepthTex, w: target.texture.width,
-    h: target.texture.height,
-    format: GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+  ## Works both for LoadRenderTexture targets and for the raylib
+  ## idiom of assembling a RenderTexture2D from rlgl ids
+  ## (rlLoadFramebuffer + rlLoadTexture + rlFramebufferAttach):
+  ## the color/depth textures resolve through the backend id
+  ## registry when internalTex was never filled.
+  var tex = resolveTexture(target.texture)
+  var depthTex = target.internalDepthTex
+  if depthTex == nil:
+    depthTex = resolveTexture(target.depth).internalTex
+  var format = GPU_TEXTUREFORMAT_R8G8B8A8_UNORM
+  let reg = resolveTextureId(tex.id)
+  if reg.tex != nil and reg.tex == tex.internalTex:
+    format = reg.gpuFormat
+  if tex.internalTex == nil:
+    # Maybe only the framebuffer id is known (attachments were
+    # registered under it).
+    let fbo = resolveFramebufferId(target.id)
+    if fbo.colorTexId != 0:
+      tex = resolveTexture(Texture2D(id: fbo.colorTexId,
+                                     width: tex.width,
+                                     height: tex.height))
+      let reg2 = resolveTextureId(fbo.colorTexId)
+      if reg2.tex != nil: format = reg2.gpuFormat
+      if depthTex == nil and fbo.depthTexId != 0:
+        depthTex = resolveTextureId(fbo.depthTexId).tex
+  targetStack.add Target(tex: tex.internalTex,
+    depth: depthTex, w: tex.width,
+    h: tex.height,
+    format: format,
     samples: GPU_SAMPLECOUNT_1, isScreen: false)
   pushSegmentForTarget()
 proc EndTextureMode*() =
