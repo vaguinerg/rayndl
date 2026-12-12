@@ -2597,6 +2597,27 @@ const MapSamplerNames: array[12, seq[string]] = [
   @["texture10", "brdfMap"],
   @["texture11"]]
 
+proc transpileGlslForVulkan*(vsCode, fsCode: string):
+    tuple[vs, fs: string] =
+  ## Build-time helper: transpile a raylib-style GLSL shader pair to
+  ## the GLSL 450 form rayndl feeds glslc, so libraries can ship
+  ## precompiled SPIR-V for devices without a GLSL compiler
+  ## (Android). Empty string on analysis error.
+  var vsGlsl = analyzeGlsl(vsCode, false)
+  var fsGlsl = analyzeGlsl(fsCode, true)
+  if vsGlsl.error.len > 0 or fsGlsl.error.len > 0:
+    return ("", "")
+  var io = customVaryings(vsGlsl)
+  var ioNames: seq[string]
+  for v in io: ioNames.add v.name
+  for v in customVaryings(fsGlsl):
+    if v.name notin ioNames:
+      io.add v
+      ioNames.add v.name
+  vsGlsl.ioVaryings = io
+  fsGlsl.ioVaryings = io
+  (generateGlsl450(vsGlsl), generateGlsl450(fsGlsl))
+
 proc loadShaderInternal(vs, fs: StageInput): Shader =
   if not ready:
     shaderError("LoadShader before InitWindow")
@@ -2807,6 +2828,23 @@ proc GetShaderLocation*(shader: Shader, uniformName: string): int =
     if u.name == uniformName: return LocBase + i * 256
   for i, s in entry.samplers:
     if s.name == uniformName: return LocBase + SamplerLocOffset + i
+  # Struct-array field: "lights[0].position" maps to the flattened
+  # uniform "lights_position" (SPIR-V/MSL reflection of the
+  # transpiled block) or "lights.position" (GLSL analysis).
+  let dotBracket = uniformName.find("].")
+  if dotBracket > 0:
+    let openB = uniformName.find('[')
+    if openB > 0 and openB < dotBracket:
+      var elem = -1
+      try: elem = parseInt(uniformName[openB + 1 ..< dotBracket])
+      except ValueError: discard
+      if elem >= 0:
+        let base = uniformName[0 ..< openB]
+        let field = uniformName[dotBracket + 2 .. ^1]
+        for cand in [base & "_" & field, base & "." & field]:
+          for i, u in entry.uniforms:
+            if u.name == cand:
+              return LocBase + i * 256 + elem
   let bracket = uniformName.find('[')
   if bracket > 0 and uniformName.endsWith(']'):
     let base = uniformName[0 ..< bracket]

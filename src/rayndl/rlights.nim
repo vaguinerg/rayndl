@@ -128,6 +128,7 @@ import ./images
 import ./textures
 import ./models
 import ./customshaders
+import ./rlightsshaders
 
 # ------------------------------------------------------------------ types
 const RLG_MAX_LIGHTS_PER_MATERIAL* = 8
@@ -779,6 +780,15 @@ void main()
 }
 """
 
+proc embeddedShader(kind: RLG_Shader): tuple[vs, fs: string]
+  # forward (defined with the embedded sources below)
+
+proc rlgEmbeddedShaderSource*(kind: RLG_Shader):
+    tuple[vs, fs: string] =
+  ## Embedded GLSL source of a context shader (build-time tooling:
+  ## tools/build_rlights_shaders.sh precompiles these to SPIR-V).
+  embeddedShader(kind)
+
 proc embeddedShader(kind: RLG_Shader): tuple[vs, fs: string] =
   case kind
   of RLG_SHADER_MODEL: (ModelVS, ModelFS)
@@ -1150,6 +1160,12 @@ proc loadContextShader(c: RLG_Context, kind: RLG_Shader) =
   # shaders are already in the flattened form.
   let (vs, fs) = if pendingCustom[kind.ord].set:
                    adaptShader(kind, vs0, fs0)
+                 elif driverName != "metal":
+                   # Precompiled SPIR-V: devices (Android) have no
+                   # GLSL compiler, so the embedded GLSL would fail
+                   # to load there and lighting/shadows silently
+                   # fell back to unlit drawing.
+                   rlgSpirv[kind.ord]
                  else:
                    (vs0, fs0)
   c.shaders[kind.ord] = LoadShaderFromMemory(vs, fs)
@@ -1266,10 +1282,10 @@ proc ensureAtlas(c: RLG_Context, kind: int): bool =
               GPU_TEXTUREUSAGE_SAMPLER.uint32
   var format = GPU_TEXTUREFORMAT_R8G8B8A8_UNORM
   var pixelFormat = PIXELFORMAT_UNCOMPRESSED_R8G8B8A8.ord
-  if gpuTextureSupportsFormat(device, GPU_TEXTUREFORMAT_R16_FLOAT,
-                                GPU_TEXTURETYPE_2D, usage):
-    format = GPU_TEXTUREFORMAT_R16_FLOAT
-    pixelFormat = PIXELFORMAT_UNCOMPRESSED_R16.ord
+  # RGBA8 on purpose: float color targets (R32F/R16F) left the atlas
+  # black on Mali-G68 (cast pass wrote nothing readable), while
+  # RGBA8 render+sample is universally supported. Depth precision
+  # is recovered with the tight ortho range + caller bias.
   var info = GPUTextureCreateInfo(type: GPU_TEXTURETYPE_2D,
     format: format, usage: usage, width: w.uint32, height: h.uint32,
     layerCountOrDepth: 1, numLevels: 1,
@@ -1876,6 +1892,18 @@ proc RLG_GetShadowMap*(light: int): Texture =
     c.atlas2d.tex
   else:
     c.atlasCube.tex
+
+proc RLG_ShadowDebugInfo*(): string =
+  ## Diagnostic snapshot of the 2D shadow atlas (rayndl extension).
+  let c = ctx()
+  if c == nil: return "no ctx"
+  let a = c.atlas2d
+  "atlas fmt=" & $a.format & " " & $a.w & "x" & $a.h &
+    " tex=" & $(a.tex.internalTex != nil) &
+    " depth=" & $(a.depthTex != nil) &
+    " id=" & $a.tex.id &
+    " shadow=" & $c.lights[0].shadow &
+    " hasVp=" & $c.lights[0].hasVp
 
 proc clearTileQuad(tile: tuple[x, y, size: int],
                    color: Color = WHITE) =
