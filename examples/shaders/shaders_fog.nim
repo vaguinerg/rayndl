@@ -19,29 +19,32 @@ import rayndl
 # NOTE (rayndl adaptation): the C original includes raylib's simple
 # examples/shaders/rlights.h helper (CreateLight feeding a
 # hand-written lighting+fog shader, fog.fs). This translation uses
-# rayndl's complete rlights module instead (the Bigfoot71 RLG_* API
-# exported by `import rayndl`) for the lighting, and keeps the fog
-# by patching the rlights model fragment shader with the original
-# fog term through RLG_SetCustomShaderCode: a fogDensity uniform
+# rayndl's lean rlights module (the RLG_* API exported by
+# `import rayndl`) for the lighting, and keeps the fog by patching
+# the lean external model shader with the original fog term
+# through RLG_SetCustomShaderCode: viewPos/fogDensity uniforms
 # and the same exponential mix towards gray at the end of main().
-# The model shader sources are the rlights ones fetched into
-# examples/rlights/shaders/ (run this example from
-# examples/shaders/, like the other shader examples).
+# The shader sources live in examples/rlights/shaders/lean/ (run
+# this example from examples/shaders/, like the other shader
+# examples).
 proc LoadFogShaderCode(): tuple[vs, fs: string] =
-  let tempVS = LoadFileText("../rlights/shaders/glsl330/model.vs")
-  var tempFS = LoadFileText("../rlights/shaders/glsl330/model.fs")
+  let tempVS = LoadFileText("../rlights/shaders/lean/model.vs")
+  var tempFS = LoadFileText("../rlights/shaders/lean/model.fs")
 
-  # The shader sources contain a single "%i" placeholder: the light
-  # count (the context always syncs RLG_MAX_LIGHTS_PER_MATERIAL).
-  result.vs = TextFormat(tempVS, RLG_MAX_LIGHTS_PER_MATERIAL)
+  # The fragment source contains a single "%i" placeholder: the
+  # light count (the context always syncs
+  # RLG_MAX_LIGHTS_PER_MATERIAL).
+  result.vs = tempVS
   tempFS = TextFormat(tempFS, RLG_MAX_LIGHTS_PER_MATERIAL)
 
-  # Add the fog uniform and the fog calculation from fog.fs.
-  tempFS = tempFS.replace("uniform vec3 viewPos;",
-                          "uniform vec3 viewPos;\nuniform float fogDensity;")
+  # Add the fog uniforms and the fog calculation from fog.fs.
+  tempFS = tempFS.replace("uniform vec3 colAmbient;",
+                          "uniform vec3 colAmbient;\n" &
+                          "uniform vec3 viewPos;\n" &
+                          "uniform float fogDensity;")
   tempFS = tempFS.replace(
-    "outColor = vec4(diffuse + specLighting + emission, 1.0);",
-    """outColor = vec4(diffuse + specLighting + emission, 1.0);
+    "finalColor = vec4(col, 1.0);",
+    """finalColor = vec4(col, 1.0);
 
     // Fog calculation (from the original fog.fs)
     float fogDist = length(viewPos - fragPosition);
@@ -49,7 +52,7 @@ proc LoadFogShaderCode(): tuple[vs, fs: string] =
     // Exponential fog
     float fogFactor = 1.0/exp((fogDist*fogDensity)*(fogDist*fogDensity));
     fogFactor = clamp(fogFactor, 0.0, 1.0);
-    outColor = mix(fogColor, outColor, fogFactor);""")
+    finalColor = mix(fogColor, finalColor, fogFactor);""")
   result.fs = tempFS
 
 proc run() =
@@ -105,7 +108,7 @@ proc run() =
   RLG_SetLightVec3(0, RLG_LIGHT_POSITION, vec3(0, 2, 6))
   RLG_SetLightColor(0, WHITE)
   RLG_SetLightValue(0, RLG_LIGHT_DISTANCE, 40.0)
-  # The simple shader gamma-corrected its output; RLG's PBR
+  # The simple shader gamma-corrected its output; the lean
   # lighting needs more energy for a similar brightness.
   RLG_SetLightValue(0, RLG_LIGHT_ENERGY, 2.0)
 

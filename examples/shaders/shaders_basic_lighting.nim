@@ -18,9 +18,9 @@ import rayndl
 # NOTE (rayndl adaptation): the C original includes raylib's simple
 # examples/shaders/rlights.h helper (CreateLight/UpdateLightValues
 # feeding a hand-written lighting shader). This translation uses
-# rayndl's complete rlights module instead (the Bigfoot71 RLG_* API
+# rayndl's lean rlights module instead (the RLG_* API
 # exported by `import rayndl`): the context owns the lights and
-# RLG_DrawModel shades with its PBR model shader, so there is no
+# RLG_DrawModel shades with its lean model shader, so there is no
 # lighting shader file to load and no per-frame uniform updates.
 const MAX_LIGHTS = 4  # Lights used by this scene (RLG supports 8)
 

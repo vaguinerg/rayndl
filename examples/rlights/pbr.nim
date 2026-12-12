@@ -2,8 +2,11 @@
 ## *
 ## *   rlights example - PBR preview
 ## *
-## *   Translated from the C example of rlights (https://github.com/Bigfoot71/rlights)
-## *   to Nim/rayndl, keeping the same logic and comments.
+## *   Adapted from the C example of rlights (https://github.com/Bigfoot71/rlights)
+## *   to Nim/rayndl. NOTE: the lean rlights module has no PBR
+## *   shader; albedo/normal/occlusion maps are sampled and the
+## *   metalness/roughness *values* modulate the Blinn specular
+## *   (their textures are loaded/toggled but not sampled).
 ## *
 ## *   Example licensed under the MIT license (see the rlights LICENSE file)
 ## *

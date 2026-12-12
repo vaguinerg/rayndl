@@ -21,8 +21,8 @@ const MAX_LIGHTS = 4  # Lights used by this scene (RLG supports 8)
 # NOTE (rayndl adaptation): the C original includes raylib's simple
 # examples/shaders/rlights.h helper (CreateLight/UpdateLightValues
 # feeding the deferred shading shader). This translation keeps the
-# light state in rayndl's complete rlights module instead (the
-# Bigfoot71 RLG_* API exported by `import rayndl`): lights are
+# light state in rayndl's lean rlights module instead (the
+# RLG_* API exported by `import rayndl`): lights are
 # created/toggled/queried through RLG_*, and their values are
 # uploaded to the deferred shader below. The G-buffer + deferred
 # pass itself stays, because RLG is a forward renderer and has no

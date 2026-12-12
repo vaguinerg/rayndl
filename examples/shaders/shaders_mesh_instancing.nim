@@ -13,7 +13,7 @@ import rayndl
 # NOTE (rayndl adaptation): the C original includes raylib's simple
 # examples/shaders/rlights.h helper (CreateLight feeding a
 # hand-written instancing+lighting shader). This translation uses
-# rayndl's complete rlights module instead (the Bigfoot71 RLG_* API
+# rayndl's lean rlights module instead (the RLG_* API
 # exported by `import rayndl`): the directional light lives in the
 # RLG context and the instances are drawn with
 # RLG_DrawMeshInstanced, the module's instanced counterpart of
@@ -68,7 +68,7 @@ proc run() =
   RLG_SetLightVec3(0, RLG_LIGHT_POSITION, vec3(50.0, 50.0, 0.0))
   RLG_SetLightTargetV(0, Vector3Zero())
   RLG_SetLightColor(0, WHITE)
-  # The simple shader gamma-corrected its output; RLG's PBR
+  # The simple shader gamma-corrected its output; the lean
   # lighting needs more energy for a similar brightness.
   RLG_SetLightValue(0, RLG_LIGHT_ENERGY, 2.5)
 

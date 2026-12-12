@@ -2,8 +2,11 @@
 ## *
 ## *   rlights example - external shader
 ## *
-## *   Translated from the C example of rlights (https://github.com/Bigfoot71/rlights)
-## *   to Nim/rayndl, keeping the same logic and comments.
+## *   Adapted from the C example of rlights (https://github.com/Bigfoot71/rlights)
+## *   to Nim/rayndl. The lean rlights module syncs a small uniform
+## *   set (lightPos/lightDir/lightColor arrays, colAmbient), so the
+## *   external shader in shaders/lean/ is written against that
+## *   layout instead of the original PBR shader.
 ## *
 ## *   Example licensed under the MIT license (see the rlights LICENSE file)
 ## *
@@ -13,14 +16,12 @@
 import rayndl
 
 proc LoadShaderCode(lightCount: int): tuple[lightVS, lightFS: string] =
-  # NOTE (rayndl adaptation): the C original loads
-  # "../shaders/glsl330/model.vs" / ".fs" relative to the rlights
-  # examples/ directory. Here examples/shaders/ is already the raylib
-  # shaders category, so the rlights shader files are fetched into
-  # examples/rlights/shaders/ instead and the path is adjusted to
-  # "shaders/glsl330/..." (run this example from examples/rlights/).
-  let tempVS = LoadFileText("shaders/glsl330/model.vs")
-  let tempFS = LoadFileText("shaders/glsl330/model.fs")
+  # NOTE (rayndl adaptation): the C original loads the PBR model
+  # shader from "../shaders/glsl330/". The lean module ships its
+  # own external shader pair in shaders/lean/ (run this example
+  # from examples/rlights/ so the relative paths resolve).
+  let tempVS = LoadFileText("shaders/lean/model.vs")
+  let tempFS = LoadFileText("shaders/lean/model.fs")
 
   # The shader sources contain a single "%i" placeholder: the light count
   # (the C original does this with sprintf into malloc'd buffers; Nim

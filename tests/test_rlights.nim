@@ -1,10 +1,10 @@
-## test_rlights — rlights lighting module (contexts, lights, PBR,
+## test_rlights — lean rlights lighting module (contexts, lights,
 ## shadows, skyboxes, custom shaders) with pixel checks.
 ## Run headless like test_rayndl (Xvfb + SwiftShader Vulkan):
 ##   nim c -r tests/test_rlights.nim
 ## The API checks run without a GPU; the visual checks print SKIP
-## when there is no GPU/Vulkan driver or no GLSL compiler
-## (glslc/glslangValidator) for the context shaders.
+## when there is no GPU/Vulkan driver. Context shaders are
+## precompiled SPIR-V, so no GLSL compiler is needed.
 
 import std/[math, os, strformat]
 import rayndl
@@ -438,8 +438,8 @@ let skyPath = tmp / "rayndl_test_skybox.png"
 discard ExportImage(skyImg, skyPath)
 UnloadImage(skyImg)
 let sky = RLG_LoadSkybox(skyPath)
-check(sky.cubemap.width == 16 and sky.irradiance.width == 8 and
-      not sky.isHDR, "RLG_LoadSkybox cubemap + irradiance")
+check(sky.cubemap.width == 16 and sky.irradiance.width == 16 and
+      not sky.isHDR, "RLG_LoadSkybox cubemap (irradiance aliases)")
 proc skyFrame(target, up: Vector3, skybox: RLG_Skybox): Image =
   let c = Camera3D(position: vec3(0, 0, 0), target: target, up: up,
                    fovy: 45, projection: CAMERA_PERSPECTIVE.ord)
@@ -477,8 +477,8 @@ discard ExportImage(panoImg, panoPath)
 UnloadImage(panoImg)
 let skyHdr = RLG_LoadSkyboxHDR(panoPath, 32,
   PIXELFORMAT_UNCOMPRESSED_R16G16B16A16.ord)
-check(skyHdr.cubemap.width == 32 and skyHdr.irradiance.width == 8 and
-      skyHdr.isHDR, "RLG_LoadSkyboxHDR cubemap + irradiance")
+check(skyHdr.cubemap.width == 64 and skyHdr.isHDR,
+      "RLG_LoadSkyboxHDR panorama")
 let hdrImg = skyFrame(vec3(0, 0, -1), vec3(0, 1, 0), skyHdr)
 let hdrTop = pixelAt(hdrImg, 400, 60)
 let hdrBottom = pixelAt(hdrImg, 400, 390)
@@ -511,9 +511,8 @@ check(extPx.r.int > 200 and extPx.b.int > 200 and extPx.g.int < 60,
       "EXT_LoadShaderEx shader draws magenta: " & $extPx)
 cube.materials[0].shaderId = 0
 
-# Custom shader code in the original rlights style (sampler-bearing
-# structs, maps[i].texture, lights[i].shadowMap, fragPosLightSpace)
-# is adapted to the flattened form automatically.
+# Custom shader code replaces the model shader; it must follow
+# the lean layout (uniform names synced by the module).
 const customVS = """
 #version 330
 in vec3 vertexPosition;
@@ -521,63 +520,30 @@ in vec2 vertexTexCoord;
 in vec3 vertexNormal;
 in vec4 vertexColor;
 uniform mat4 mvp;
-uniform mat4 matModel;
-uniform mat4 matLights[8];
-out vec3 fragPosition;
 out vec2 fragTexCoord;
-out vec3 fragNormal;
 out vec4 fragColor;
-out vec4 fragPosLightSpace[8];
 void main()
 {
-    fragPosition = vec3(matModel * vec4(vertexPosition, 1.0));
-    fragNormal = vertexNormal;
     fragTexCoord = vertexTexCoord;
     fragColor = vertexColor;
-    for (int i = 0; i < 8; i++)
-        fragPosLightSpace[i] = matLights[i] * vec4(fragPosition, 1.0);
     gl_Position = mvp * vec4(vertexPosition, 1.0);
 }
 """
 const customFS = """
 #version 330
-in vec3 fragPosition;
 in vec2 fragTexCoord;
-in vec3 fragNormal;
 in vec4 fragColor;
-in vec4 fragPosLightSpace[8];
-struct MaterialMap {
-    sampler2D texture;
-    vec4 color;
-    float value;
-    int active;
-};
-struct Light {
-    vec3 position;
-    vec3 color;
-    sampler2D shadowMap;
-    int enabled;
-};
-uniform MaterialMap maps[11];
-uniform Light lights[8];
 uniform vec3 colAmbient;
+uniform vec4 lightColor[8];
 out vec4 finalColor;
 void main()
 {
-    vec3 col = colAmbient * maps[0].color.rgb;
-    if (maps[0].active != 0)
-        col *= texture(maps[0].texture, fragTexCoord).rgb;
-    if (lights[0].enabled != 0) {
-        vec3 p = fragPosLightSpace[0].xyz / fragPosLightSpace[0].w;
-        float shadow = texture(lights[0].shadowMap, p.xy * 0.5 + 0.5).r;
-        col += lights[0].color * shadow;
-    }
-    finalColor = vec4(col, 1.0);
+    finalColor = vec4(colAmbient + lightColor[0].rgb, 1.0);
 }
 """
 RLG_SetCustomShaderCode(RLG_SHADER_MODEL, customVS, customFS)
 check(IsShaderValid(RLG_GetShader(RLG_SHADER_MODEL)[]),
-      "original-style custom model shader adapted and valid")
+      "custom model shader valid")
 RLG_SetViewPositionV(cam.position)
 RLG_UseLight(0, true)
 RLG_SetLightColor(0, Color(r: 0, g: 0, b: 255, a: 255))

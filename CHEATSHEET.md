@@ -1367,11 +1367,11 @@ Lighting library by Bigfoot71 (MIT), reimplemented over SDL_GPU. `RLG_DrawMeshIn
 | `RLG_CastModel(shader: Shader, model: Model, position: Vector3, scale: float32)` |  |
 | `RLG_CastModelEx(shader: Shader, model: Model, position, rotationAxis: Vector3, rotationAngle: float32, scale: Vector3)` |  |
 | `RLG_CreateContext(): RLG_Context` | Create a new lighting context with the original's defaults. |
-| `RLG_DestroyContext(ctx: RLG_Context)` | Destroy a context, releasing its shaders and shadow atlases. |
+| `RLG_DestroyContext(ctx: RLG_Context)` | Destroy a context, releasing its shaders and shadow atlas. |
 | `RLG_DisableShadow(light: int) # forward` |  |
 | `RLG_DisableShadow(light: int)` |  |
 | `RLG_DrawMesh(mesh: Mesh, material: Material, transform: Matrix)` | Draw a mesh with the context's lighting shader. |
-| `RLG_DrawMeshInstanced(mesh: Mesh, material: Material, transforms: openArray[Matrix])` | Draw many instances of a mesh with the context's lighting shader, one transform per instance (rayndl extension: rlights.h has no instanced draw; this mirrors... |
+| `RLG_DrawMeshInstanced(mesh: Mesh, material: Material, transforms: openArray[Matrix])` | Draw many instances of a mesh with the context's lighting shader, one transform per instance (rayndl extension). |
 | `RLG_DrawModel(model: Model, position: Vector3, scale: float32, tint: Color)` |  |
 | `RLG_DrawModelEx(model: Model, position, rotationAxis: Vector3, rotationAngle: float32, scale: Vector3, tint: Color)` | Draw a model with the context's lighting shader; tint multiplies the albedo color, as in the original. |
 | `RLG_DrawSkybox(skybox: RLG_Skybox)` | Draw the skybox. |
@@ -1387,9 +1387,9 @@ Lighting library by Bigfoot71 (MIT), reimplemented over SDL_GPU. `RLG_DrawMeshIn
 | `RLG_GetLightValue(light: int, property: RLG_LightProperty): float32` |  |
 | `RLG_GetLightVec3(light: int, property: RLG_LightProperty): Vector3` |  |
 | `RLG_GetParallaxLayers(min, max: var int)` |  |
-| `RLG_GetShader(shader: RLG_Shader): ptr Shader` | Pointer to the active context's shader of the given type, or nil when there is no active context / invalid type. |
+| `RLG_GetShader(shader: RLG_Shader): ptr Shader` | Pointer to the active context's shader of the given type, or nil when there is no active context. |
 | `RLG_GetShadowBias(light: int): float32` |  |
-| `RLG_GetShadowMap(light: int): Texture` | The shadow atlas texture containing this light's tile (see the module header for the layout), or an empty texture when the light has no shadow map. |
+| `RLG_GetShadowMap(light: int): Texture` | The shadow atlas texture containing this light's tile, or an empty texture when the light has no shadow map. |
 | `RLG_GetViewPosition(): Vector3` |  |
 | `RLG_IsDefaultMapUsed(mapIndex: int): bool` |  |
 | `RLG_IsDefaultMapUsed(mapIndex: MaterialMapIndex): bool` |  |
@@ -1403,11 +1403,11 @@ Lighting library by Bigfoot71 (MIT), reimplemented over SDL_GPU. `RLG_DrawMeshIn
 | `RLG_LightRotateZ(light: int, degrees: float32)` |  |
 | `RLG_LightTranslate(light: int, x, y, z: float32)` | Translate the light position by the given offsets. |
 | `RLG_LightTranslateV(light: int, v: Vector3)` |  |
-| `RLG_LoadSkybox(skyboxFileName: string): RLG_Skybox` | Load a skybox from a cubemap-layout image file (layout auto-detected) and generate its irradiance cubemap. |
-| `RLG_LoadSkyboxHDR(skyboxFileName: string, size: int, format: int): RLG_Skybox` | Load a skybox from an equirectangular (HDR) panorama: renders it into a cubemap of the given face size and pixel format, then generates the irradiance cubemap. |
-| `RLG_SetAmbientColor(color: Color)` | Set the ambient color. |
+| `RLG_LoadSkybox(skyboxFileName: string): RLG_Skybox` | Load a skybox from a cubemap-layout image file (layout auto-detected). |
+| `RLG_LoadSkyboxHDR(skyboxFileName: string, size: int, format: int): RLG_Skybox` | Load a skybox from an equirectangular panorama. |
+| `RLG_SetAmbientColor(color: Color)` |  |
 | `RLG_SetContext(ctx: RLG_Context)` | Set the active lighting context (nil clears it). |
-| `RLG_SetCustomShaderCode(shader: RLG_Shader, vsCode, fsCode: string)` | Set custom shader code for a shader type. |
+| `RLG_SetCustomShaderCode(shader: RLG_Shader, vsCode, fsCode: string)` | Set custom shader code for a shader type, used by the next RLG_CreateContext and replacing the active context's shader immediately. |
 | `RLG_SetDefaultMap(mapIndex: int, map: MaterialMap)` |  |
 | `RLG_SetDefaultMap(mapIndex: MaterialMapIndex, map: MaterialMap)` |  |
 | `RLG_SetLightColor(light: int, color: Color)` |  |
@@ -1417,17 +1417,17 @@ Lighting library by Bigfoot71 (MIT), reimplemented over SDL_GPU. `RLG_DrawMeshIn
 | `RLG_SetLightValue(light: int, property: RLG_LightProperty, value: float32)` | Set a float light property (energy, specular, size, cutoffs in degrees, distance, attenuation; color sets a gray color). |
 | `RLG_SetLightVec3(light: int, property: RLG_LightProperty, value: Vector3)` |  |
 | `RLG_SetLightXYZ(light: int, property: RLG_LightProperty, x, y, z: float32)` | Set a Vector3 light property (position, direction, color). |
-| `RLG_SetParallaxLayers(min, max: int)` | Set the minimum/maximum layers for parallax mapping (0/0 = simple parallax, as in the original). |
+| `RLG_SetParallaxLayers(min, max: int)` | Stored for API compatibility; the lean shader has no parallax mapping. |
 | `RLG_SetShadowBias(light: int, value: float32)` |  |
-| `RLG_SetViewPosition(x, y, z: float32)` | Set the view position (your camera position). |
+| `RLG_SetViewPosition(x, y, z: float32)` |  |
 | `RLG_SetViewPositionV(position: Vector3)` |  |
 | `RLG_ToggleLight(light: int)` |  |
-| `RLG_UnloadSkybox(skybox: RLG_Skybox)` | Unload a skybox's cubemap and irradiance textures. |
-| `RLG_UpdateShadowMap(light: int, drawFunc: RLG_DrawFunc)` | Render the shadow casters for a light: drawFunc receives the depth shader and should draw casters with RLG_CastMesh / RLG_CastModel / RLG_CastModelEx. |
-| `RLG_UseDefaultMap(mapIndex: int, active: bool)` | Use the context's default map instead of the model's map. |
+| `RLG_UnloadSkybox(skybox: RLG_Skybox)` | Unload a skybox's textures (irradiance aliases cubemap). |
+| `RLG_UpdateShadowMap(light: int, drawFunc: RLG_DrawFunc)` | Render the shadow casters for a light into its atlas tile: drawFunc receives the depth shader and should draw casters with RLG_CastMesh / RLG_CastModel / RLG... |
+| `RLG_UseDefaultMap(mapIndex: int, active: bool)` |  |
 | `RLG_UseDefaultMap(mapIndex: MaterialMapIndex, active: bool)` |  |
 | `RLG_UseLight(light: int, active: bool)` | Activate/deactivate a light (0 ..< RLG_MAX_LIGHTS_PER_MATERIAL). |
-| `RLG_UseMap(mapIndex: int, active: bool)` | Activate/deactivate texture sampling for a material map. |
+| `RLG_UseMap(mapIndex: int, active: bool)` | Enable/disable a material map. |
 | `RLG_UseMap(mapIndex: MaterialMapIndex, active: bool)` |  |
 
 ## raygui (immediate-mode GUI)
