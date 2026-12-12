@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Build every example (raylib translations + rayndl's own) into build/examples/.
-# Usage: tools/build_examples.sh [category]
+# Build every example (raylib translations, the rlights translations in
+# examples/rlights/ + rayndl's own) into build/examples/.
+# Usage: tools/build_examples.sh [category]   (e.g. rlights, models, core)
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 NIM="${NIM:-nim}"
@@ -13,7 +14,7 @@ count=0
 for f in examples/*.nim examples/*/*.nim; do
     [ -f "$f" ] || continue
     case "$f" in
-        */config.nims|*reasings.nim|*raygui.nim|*rlights.nim|*_data.nim) continue ;;
+        */config.nims|*reasings.nim|*raygui.nim|examples/shaders/rlights.nim|*_data.nim) continue ;;
     esac
     if [ $# -ge 1 ]; then
         case "$f" in examples/$1/*) ;; *) continue ;; esac

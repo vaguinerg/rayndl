@@ -307,6 +307,10 @@ const
   FMT_MSL = 1'u32 shl 4
   LocBase = 1000 ## GetShaderLocation returns LocBase + index*256
                  ## + element (array element offset, usually 0)
+  SamplerLocOffset = 1_000_000 ## sampler locations live far above
+                 ## uniform locations: a shader may declare hundreds
+                 ## of flattened uniforms (rlights' model shader has
+                 ## ~170), which the old +10000 offset aliased
 
 proc shaderError(msg: string) = logMsg("shader: " & msg)
 
@@ -2697,7 +2701,7 @@ proc loadShaderInternal(vs, fs: StageInput): Shader =
     for i, u in entry.uniforms:
       if u.name == name: return LocBase + i * 256
     for i, s in entry.samplers:
-      if s.name == name: return LocBase + 10000 + i
+      if s.name == name: return LocBase + SamplerLocOffset + i
     -1
   result.locs[SHADER_LOC_MATRIX_MVP.ord] = findLoc("mvp")
   result.locs[SHADER_LOC_MATRIX_VIEW.ord] = findLoc("matView")
@@ -2785,7 +2789,7 @@ proc GetShaderLocation*(shader: Shader, uniformName: string): int =
   for i, u in entry.uniforms:
     if u.name == uniformName: return LocBase + i * 256
   for i, s in entry.samplers:
-    if s.name == uniformName: return LocBase + 10000 + i
+    if s.name == uniformName: return LocBase + SamplerLocOffset + i
   let bracket = uniformName.find('[')
   if bracket > 0 and uniformName.endsWith(']'):
     let base = uniformName[0 ..< bracket]
@@ -2826,7 +2830,7 @@ proc uniformAt(shader: Shader, locIndex: int):
           ok: bool] =
   if shader.id notin registry: return
   let loc = resolveLoc(shader, locIndex)
-  if loc < LocBase or loc >= LocBase + 10000: return
+  if loc < LocBase or loc >= LocBase + SamplerLocOffset: return
   let entry = registry[shader.id]
   let idx = (loc - LocBase) div 256
   let element = (loc - LocBase) mod 256
@@ -2887,10 +2891,10 @@ proc SetShaderValue*(shader: Shader, locIndex: int, value: pointer,
   ## to a texture unit number, as in raylib.
   if value == nil: return
   let loc = resolveLoc(shader, locIndex)
-  if loc >= LocBase + 10000:
+  if loc >= LocBase + SamplerLocOffset:
     if uniformType == SHADER_UNIFORM_INT.ord and
        shader.id in registry:
-      bindSamplerUnit(registry[shader.id], loc - LocBase - 10000,
+      bindSamplerUnit(registry[shader.id], loc - LocBase - SamplerLocOffset,
                       cast[ptr int32](value)[].int)
     return
   let (entry, u, element, ok) = uniformAt(shader, locIndex)
@@ -2953,7 +2957,7 @@ proc SetShaderValueTexture*(shader: Shader, locIndex: int,
   if shader.id notin registry: return
   let loc = resolveLoc(shader, locIndex)
   let entry = registry[shader.id]
-  let idx = loc - LocBase - 10000
+  let idx = loc - LocBase - SamplerLocOffset
   if idx < 0 or idx >= entry.samplers.len: return
   let s = entry.samplers[idx]
   let vertex = s.stage == 0

@@ -120,6 +120,7 @@ also importable individually as `rayndl/<module>`.
 | `raymath` | the complete raymath API: scalar, Vector2/3/4, Matrix and Quaternion math |
 | `rlgl` | the complete rlgl API: immediate mode, render batches, vertex buffers/VAOs, textures, framebuffers, shaders and compute (SSBOs) on SDL_GPU |
 | `vr` | VR stereo simulator (`VrDeviceInfo`, `VrStereoConfig`, lens distortion pass) |
+| `rlights` | rlights lighting system (Bigfoot71, MIT): `RLG_*` lights, PBR/normal/parallax/emission maps, shadow mapping, skyboxes — see the rlights section below |
 | `backend` | internal SDL_GPU layer: device, batching, pipelines, frame |
 | `shaders` | embedded shader blobs (generated) |
 
@@ -237,14 +238,18 @@ The full library (including the audio decoders) is compiled into
 **All 153 raylib 5.5 examples**, translated to Nim/rayndl with the same
 names, logic and comments, in `examples/<category>/`:
 core (36), shapes (18), textures (26), text (12), models (22),
-shaders (26), audio (7) and others (6). Verify with
-`python3 tools/check_examples_coverage.py <raylib-checkout>`
-(153/153, missing 0). The original raylib license headers are preserved
-in each file.
+shaders (26), audio (7) and others (6) — plus the **8 rlights
+examples** in `examples/rlights/` (see the rlights section below), for
+153 + 8 translated examples in total. Verify with
+`python3 tools/check_examples_coverage.py <raylib-checkout>
+<rlights-checkout>` (153/153 raylib and 8/8 rlights, missing 0; the
+rlights check is skipped when no rlights checkout is given/found). The
+original license headers are preserved in each file.
 
-The example resources (about 39 MB of models, textures, fonts, sounds
-and shaders) are not stored in this repository; fetch them from the
-official raylib 5.5 tag:
+The example resources (about 39 MB of raylib models, textures, fonts,
+sounds and shaders, plus about 49 MB of rlights textures) are not
+stored in this repository; fetch them from the official raylib 5.5 tag
+and the pinned rlights commit:
 
 ```bash
 tools/fetch_example_resources.sh
@@ -262,6 +267,121 @@ rayndl's own introductory examples live directly in `examples/`:
 `basic_window`, `input_keys`, `input_mouse`, `basic_shapes`, `basic_3d`
 (cube + grid + orbital camera), `textures`, `audio_sound`,
 `models_basic` and `shaders_basic`. `nimble examples` builds those.
+
+## Lighting with rlights
+
+rayndl also includes **rlights**, a lighting system for raylib by
+**Le Juez Victor ([Bigfoot71](https://github.com/Bigfoot71/rlights))**
+(MIT license; the original is the single-header C library
+`rlights.h`). The Nim port keeps the exact same public API — every
+`RLG_*` name from the header — and is re-exported by `import rayndl`
+(the module is also importable as `rayndl/rlights`). It provides:
+
+- **Directional, omni-directional (point) and spotlight** lights
+  (`RLG_DIRLIGHT`, `RLG_OMNILIGHT`, `RLG_SPOTLIGHT`), up to
+  `RLG_MAX_LIGHTS_PER_MATERIAL` (8) per material, with position,
+  direction/target, color, energy, specular, size, inner/outer cutoff,
+  distance and attenuation properties (`RLG_LIGHT_*`).
+- **PBR materials**: albedo, metalness, roughness and occlusion (ORM)
+  maps with Burley diffuse and Schlick-GGX specular, plus normal
+  mapping, parallax mapping and emission maps — enable each map with
+  `RLG_UseMap`, or set scene-wide defaults with `RLG_UseDefaultMap` /
+  `RLG_SetDefaultMap`.
+- **Shadow mapping** per light (`RLG_EnableShadow`,
+  `RLG_UpdateShadowMap` with a cast callback, `RLG_CastModel`).
+- **Skyboxes** with cubemap + irradiance convolution for image-based
+  lighting (`RLG_LoadSkybox`, `RLG_LoadSkyboxHDR`, `RLG_DrawSkybox`).
+- **Custom shader code** for any of the internal shaders
+  (`RLG_SetCustomShaderCode` with `RLG_SHADER_MODEL`, `RLG_SHADER_DEPTH`,
+  ...), called before creating the context.
+
+Usage mirrors the C library: create a context, make it current,
+configure lights/maps, then draw models with `RLG_DrawModel` instead of
+`DrawModel`, telling rlights where the camera is each frame:
+
+```nim
+import rayndl
+
+proc run() =
+  InitWindow(800, 600, "basic lighting")
+  var camera = Camera3D(position: vec3(2, 2, 2), target: vec3(0, 0, 0),
+                        up: vec3(0, 1, 0), fovy: 45,
+                        projection: CAMERA_PERSPECTIVE.ord)
+
+  let rlgCtx = RLG_CreateContext()
+  RLG_SetContext(rlgCtx)
+
+  RLG_UseLight(0, true)
+  RLG_SetLightType(0, RLG_OMNILIGHT)
+  RLG_SetLightXYZ(0, RLG_LIGHT_POSITION, 2, 2, 2)
+  RLG_SetLightXYZ(0, RLG_LIGHT_COLOR, 0.5, 0.0, 1.0)
+
+  var cube = LoadModelFromMesh(GenMeshCube(1, 1, 1))
+  SetTargetFPS(60)
+  while not WindowShouldClose():
+    UpdateCamera(camera, CAMERA_ORBITAL.ord)
+    RLG_SetViewPositionV(camera.position)
+    BeginDrawing()
+    ClearBackground(BLACK)
+    BeginMode3D(camera)
+    RLG_DrawModel(cube, Vector3Zero(), 1, WHITE)
+    EndMode3D()
+    EndDrawing()
+  UnloadModel(cube)
+  RLG_DestroyContext(rlgCtx)
+  CloseWindow()
+
+rayndlMain: run()
+```
+
+API summary (same names as `rlights.h`): context —
+`RLG_CreateContext`, `RLG_DestroyContext`, `RLG_SetContext`,
+`RLG_GetContext`; view/ambient — `RLG_SetViewPosition(V)`,
+`RLG_GetViewPosition`, `RLG_SetAmbientColor`, `RLG_GetAmbientColor`,
+`RLG_SetParallaxLayers`, `RLG_GetParallaxLayers`; maps — `RLG_UseMap`,
+`RLG_IsMapUsed`, `RLG_UseDefaultMap`, `RLG_SetDefaultMap`,
+`RLG_GetDefaultMap`, `RLG_IsDefaultMapUsed`; lights — `RLG_UseLight`,
+`RLG_IsLightUsed`, `RLG_ToggleLight`, `RLG_SetLightType`,
+`RLG_GetLightType`, `RLG_SetLightValue`, `RLG_SetLightXYZ`,
+`RLG_SetLightVec3`, `RLG_SetLightColor`, `RLG_GetLightValue`,
+`RLG_GetLightVec3`, `RLG_GetLightColor`, `RLG_LightTranslate(V)`,
+`RLG_LightRotateX/Y/Z`, `RLG_LightRotate`, `RLG_SetLightTarget(V)`,
+`RLG_GetLightTarget`; shadows — `RLG_EnableShadow`,
+`RLG_DisableShadow`, `RLG_IsShadowEnabled`, `RLG_SetShadowBias`,
+`RLG_GetShadowBias`, `RLG_UpdateShadowMap`, `RLG_GetShadowMap`,
+`RLG_CastMesh`, `RLG_CastModel`, `RLG_CastModelEx`; drawing —
+`RLG_DrawMesh`, `RLG_DrawModel`, `RLG_DrawModelEx`; skybox —
+`RLG_LoadSkybox`, `RLG_LoadSkyboxHDR`, `RLG_UnloadSkybox`,
+`RLG_DrawSkybox`; shaders — `RLG_SetCustomShaderCode`, `RLG_GetShader`.
+Types/enums: `RLG_Context`, `RLG_Skybox`, `RLG_LightType`,
+`RLG_Shader`, `RLG_LightProperty`, `RLG_ShaderLocationIndex`.
+
+All **8 rlights examples** are translated in `examples/rlights/` with
+the same names, logic and comments: `basic`, `bump` (normal mapping),
+`emission`, `external` (custom shader code loaded from files),
+`lights` (multiple lights, metalness/roughness keys), `pbr`,
+`shadow` and `skybox`. Their resources (and the shader sources the
+`external` example loads) are fetched by
+`tools/fetch_example_resources.sh` into `examples/rlights/resources/`
+and `examples/rlights/shaders/`; build with
+`tools/build_examples.sh rlights` and run from `examples/rlights/` so
+the relative paths resolve:
+
+```bash
+tools/build_examples.sh rlights
+cd examples/rlights && ../../build/examples/basic
+```
+
+Two adaptations versus the C originals, documented in the files:
+`RLG_MAX_LIGHTS_PER_MATERIAL` is fixed at 8 in rayndl, so `lights`
+(4) and `shadow` (2), which `#define` it smaller, simply use that many
+of the lights; and `external` loads `shaders/glsl330/model.vs/.fs`
+instead of `../shaders/glsl330/...`, because `examples/shaders/` is
+already the raylib shaders category.
+
+rlights is Copyright (c) 2024 Le Juez Victor (Bigfoot71), MIT license —
+see https://github.com/Bigfoot71/rlights. The translated examples keep
+the original copyright/license header.
 
 ## Tests and coverage
 
@@ -406,6 +526,7 @@ src/rayndl/coreutils.nim  files, compression, hashes, automation
 src/rayndl/raymath.nim    complete raymath API
 src/rayndl/rlgl.nim       complete rlgl API on SDL_GPU
 src/rayndl/vr.nim         VR stereo simulator
+src/rayndl/rlights.nim    rlights lighting (RLG_* API, Bigfoot71 MIT)
 src/rayndl/shaders.nim    embedded shader blobs (generated)
 src/rayndl/vendor/        stb_*, dr_libs, jar_xm/mod, miniz (see below)
 shaders/                  GLSL/MSL/HLSL shader sources
@@ -422,4 +543,7 @@ stb_truetype and stb_vorbis are public domain; dr_wav, dr_mp3 and
 dr_flac are public domain / MIT-0; jar_mod is public domain (CC0),
 jar_xm is WTFPL; miniz is MIT (see `src/rayndl/vendor/miniz_LICENSE.txt`).
 raylib is by Ramon Santamaria and contributors (zlib); rayndl is an
-independent reimplementation of the API, with no raylib code.
+independent reimplementation of the API, with no raylib code. rlights
+(the `rlights` module and the `examples/rlights/` examples) is
+Copyright (c) 2024 Le Juez Victor (Bigfoot71),
+https://github.com/Bigfoot71/rlights, MIT license.

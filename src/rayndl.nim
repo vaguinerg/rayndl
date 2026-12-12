@@ -32,10 +32,11 @@ import rayndl/models
 import rayndl/customshaders
 import rayndl/vr
 import rayndl/rlgl
+import rayndl/rlights
 
 export types, window, input, shapes, textures, text, camera3d
 export raymath, coreutils, audio, images, textutils, models
-export customshaders, vr, rlgl
+export customshaders, vr, rlgl, rlights
 # gestures is re-exported through input (export gestures there)
 
 # ---------------------------------------------------------- colors (raylib)

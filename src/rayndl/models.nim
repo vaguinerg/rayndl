@@ -839,11 +839,16 @@ proc GenMeshTangents*(mesh: var Mesh) =
 # --------------------------------------------------------------- materials
 proc LoadMaterialDefault*(): Material =
   ## Load default material (diffuse/specular maps, white colors).
+  ## Like raylib, only the diffuse and specular map colors are
+  ## white; the other maps start black (so e.g. the emission color
+  ## of a default material does not glow under rlights/PBR shaders).
   result.shaderId = 0
   result.maps = newSeq[MaterialMap](MAX_MATERIAL_MAPS)
   for i in 0 ..< MAX_MATERIAL_MAPS:
-    result.maps[i].color = WHITE
+    result.maps[i].color = BLACK
     result.maps[i].value = 0
+  result.maps[MATERIAL_MAP_DIFFUSE.ord].color = WHITE
+  result.maps[MATERIAL_MAP_SPECULAR.ord].color = WHITE
   result.maps[MATERIAL_MAP_DIFFUSE.ord].value = 1
 
 proc IsMaterialValid*(material: Material): bool =
