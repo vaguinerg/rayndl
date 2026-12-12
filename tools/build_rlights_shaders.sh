@@ -28,7 +28,6 @@ for i in 0 1 2 3 4 5; do
     -o build/rlights-shaders/$i.frag.spv
 done
 python3 - <<'PYEOF'
-import re
 names = ["model", "depth", "depthCubemap", "equirect",
          "irradiance", "skybox"]
 out = open('src/rayndl/rlightsshaders.nim', 'w')
@@ -39,19 +38,15 @@ out.write("## Do not edit by hand; run the script to regenerate.\n\n")
 for i, n in enumerate(names):
     for stage in ["vert", "frag"]:
         data = open(f'build/rlights-shaders/{i}.{stage}.spv', 'rb').read()
-        out.write(f"const rlgSpirv_{n}_{stage}*: array[{len(data)}, uint8] = [\n")
-        for j in range(0, len(data), 12):
-            out.write("  " + ", ".join("0x%02x'u8" % b
-                                       for b in data[j:j+12]) + ",\n")
-        out.write("]\n\n")
-out.write("proc bytesToString(a: openArray[uint8]): string =\n")
-out.write("  result = newString(a.len)\n")
-out.write("  if a.len > 0:\n")
-out.write("    copyMem(addr result[0], unsafeAddr a[0], a.len)\n\n")
+        out.write(f"const rlgSpirv_{n}_{stage}*: string =\n")
+        for j in range(0, len(data), 48):
+            chunk = ''.join('\\x%02x' % b for b in data[j:j+48])
+            suffix = ' &' if j + 48 < len(data) else ''
+            out.write(f'  "{chunk}"{suffix}\n')
+        out.write("\n")
 out.write("let rlgSpirv*: array[6, tuple[vs, fs: string]] = [\n")
 for n in names:
-    out.write(f"  (bytesToString(rlgSpirv_{n}_vert), "
-              f"bytesToString(rlgSpirv_{n}_frag)),\n")
+    out.write(f"  (rlgSpirv_{n}_vert, rlgSpirv_{n}_frag),\n")
 out.write("]\n")
 out.close()
 print('rlightsshaders.nim regenerated')

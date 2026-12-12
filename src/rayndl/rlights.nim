@@ -498,6 +498,7 @@ float Shadow(int i, float cNdotL)
     // matLights uses Vulkan clip space: xy in [-1, 1], z in [0, 1]
     // (the OpenGL original remapped z from [-1, 1] as well).
     projCoords.xy = projCoords.xy * 0.5 + 0.5;
+    projCoords.y = 1.0 - projCoords.y; // Vulkan framebuffer Y
     float bias = max(lights[i].depthBias * (1.0 - cNdotL), 0.00002) +
                  0.00001;
     projCoords.z -= bias;
@@ -1893,6 +1894,20 @@ proc RLG_GetShadowMap*(light: int): Texture =
   else:
     c.atlasCube.tex
 
+proc RLG_GetLightViewProj*(light: int): Matrix =
+  ## Light view-projection matrix used for shadow sampling
+  ## (rayndl extension; identity when unavailable).
+  let c = ctx()
+  if c == nil or not validLight(light):
+    return Matrix(m0: 1, m5: 1, m10: 1, m15: 1)
+  # Transposed like setMat does internally, so a plain
+  # SetShaderValueMatrix delivers the matrix itself.
+  let v = c.lights[light].vpMatrix
+  Matrix(m0: v.m0, m1: v.m4, m2: v.m8, m3: v.m12,
+         m4: v.m1, m5: v.m5, m6: v.m9, m7: v.m13,
+         m8: v.m2, m9: v.m6, m10: v.m10, m11: v.m14,
+         m12: v.m3, m13: v.m7, m14: v.m11, m15: v.m15)
+
 proc RLG_ShadowDebugInfo*(): string =
   ## Diagnostic snapshot of the 2D shadow atlas (rayndl extension).
   let c = ctx()
@@ -1903,7 +1918,18 @@ proc RLG_ShadowDebugInfo*(): string =
     " depth=" & $(a.depthTex != nil) &
     " id=" & $a.tex.id &
     " shadow=" & $c.lights[0].shadow &
-    " hasVp=" & $c.lights[0].hasVp
+    " hasVp=" & $c.lights[0].hasVp &
+    " locMat=" & $c.loc(c.shaders[RLG_SHADER_MODEL.ord],
+                        "matLights[0]") &
+    " locAtlas=" & $c.loc(c.shaders[RLG_SHADER_MODEL.ord],
+                          "shadowAtlas") &
+    " locShadow=" & $c.loc(c.shaders[RLG_SHADER_MODEL.ord],
+                           "lights[0].shadow") &
+    " locTiles=" & $c.loc(c.shaders[RLG_SHADER_MODEL.ord],
+                          "shadowTiles[0]") &
+    " shIds=" & $c.shaders[0].id & "," & $c.shaders[1].id & "," &
+    $c.shaders[2].id & "," & $c.shaders[3].id & "," &
+    $c.shaders[4].id & "," & $c.shaders[5].id
 
 proc clearTileQuad(tile: tuple[x, y, size: int],
                    color: Color = WHITE) =

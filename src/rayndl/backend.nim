@@ -345,10 +345,18 @@ proc clearIdRegistries*() =
   vaoIdRegistry.clear()
 
 # ------------------------------------------------------------- diagnostics
+var recentLogs: seq[string]
+
 proc logMsg*(msg: string) =
   sdl3.log("%s", ("rayndl: " & msg).cstring)
+  recentLogs.add msg
+  if recentLogs.len > 12: recentLogs.delete(0)
   if logFile != nil:
     logFile.writeLine(msg); logFile.flushFile()
+
+proc rayndlRecentLogs*(): seq[string] =
+  ## Last log messages (diagnostics overlay on devices).
+  recentLogs
 
 proc fatal*(step: string): bool =
   let msg = step & " failed:\n\n" & $getError()
