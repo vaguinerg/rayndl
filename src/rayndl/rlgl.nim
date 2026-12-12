@@ -152,7 +152,19 @@
 ## rlgl feature level emulated (compute shaders and SSBOs exist),
 ## not an OpenGL version — there is no OpenGL here.
 
-import std/[math, os, osproc, sequtils, strutils, tables]
+import std/[math, os, sequtils, strutils, tables]
+# External shader compilers run as child processes on desktop. On
+# Android there is no glslc/dxc to run (and osproc's posix_spawn is
+# unavailable in bionic before API 28), so compilation reports
+# "compiler not found" and callers fall back to embedded shaders.
+when defined(android):
+  proc runCompiler(cmd: string): tuple[output: string, exitCode: int] =
+    ("", 1)
+else:
+  import std/osproc
+  proc runCompiler(cmd: string): tuple[output: string, exitCode: int] =
+    execCmdEx(cmd, options = {poStdErrToStdOut})
+
 import ./types
 import ./backend
 import ./customshaders
@@ -3653,7 +3665,12 @@ proc findGlslc(): string =
   let validator = findExe("glslangValidator")
   if validator.len > 0: return validator
   let home = getHomeDir()
-  for ndk in walkDirs(home / "android-sdk" / "ndk" / "*"):
+  # walkDir instead of walkDirs(pattern): the latter uses POSIX glob(),
+  # which Android's bionic does not provide.
+  let ndkRoot = home / "android-sdk" / "ndk"
+  if not dirExists(ndkRoot): return ""
+  for kind, ndk in walkDir(ndkRoot):
+    if kind notin {pcDir, pcLinkToDir}: continue
     for cand in [ndk / "shader-tools" / "linux-x86_64" / "glslc",
                  ndk / "shader-tools" / "darwin-x86_64" / "glslc"]:
       if fileExists(cand): return cand
@@ -3675,7 +3692,7 @@ proc compileGlslCompute(glsl450: string): string =
             else:
               quoteShell(compiler) & " -fshader-stage=comp " &
               quoteShell(srcPath) & " -o " & quoteShell(outPath)
-  let (output, exitCode) = execCmdEx(cmd)
+  let (output, exitCode) = runCompiler(cmd)
   if exitCode != 0 or not fileExists(outPath):
     logMsg("rlgl: GLSL compute compilation failed:\n" & output &
            "\n--- generated GLSL 450 ---\n" & glsl450)

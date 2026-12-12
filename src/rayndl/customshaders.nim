@@ -117,7 +117,19 @@
 ## second. Sampler slot 0 is the texture being drawn; pinning it
 ## with SetShaderValueTexture overrides the drawn texture.
 
-import std/[algorithm, os, osproc, sequtils, strutils, tables]
+import std/[algorithm, os, sequtils, strutils, tables]
+# External shader compilers run as child processes on desktop. On
+# Android there is no glslc/dxc to run (and osproc's posix_spawn is
+# unavailable in bionic before API 28), so compilation reports
+# "compiler not found" and callers fall back to embedded shaders.
+when defined(android):
+  proc runCompiler(cmd: string): tuple[output: string, exitCode: int] =
+    ("", 1)
+else:
+  import std/osproc
+  proc runCompiler(cmd: string): tuple[output: string, exitCode: int] =
+    execCmdEx(cmd, options = {poStdErrToStdOut})
+
 import ./types
 import ./backend
 
@@ -2296,7 +2308,12 @@ proc findGlslc(): string =
   let validator = findExe("glslangValidator")
   if validator.len > 0: return validator
   let home = getHomeDir()
-  for ndk in walkDirs(home / "android-sdk" / "ndk" / "*"):
+  # walkDir instead of walkDirs(pattern): the latter uses POSIX glob(),
+  # which Android's bionic does not provide.
+  let ndkRoot = home / "android-sdk" / "ndk"
+  if not dirExists(ndkRoot): return ""
+  for kind, ndk in walkDir(ndkRoot):
+    if kind notin {pcDir, pcLinkToDir}: continue
     for cand in [ndk / "shader-tools" / "linux-x86_64" / "glslc",
                  ndk / "shader-tools" / "darwin-x86_64" / "glslc"]:
       if fileExists(cand): return cand
@@ -2321,7 +2338,7 @@ proc compileWithGlslc(glsl450: string, fragment: bool): CompileResult =
             else:
               quoteShell(compiler) & " -fshader-stage=" & stage & " " &
               quoteShell(srcPath) & " -o " & quoteShell(outPath)
-  let (output, exitCode) = execCmdEx(cmd, options = {poStdErrToStdOut})
+  let (output, exitCode) = runCompiler(cmd)
   result.stderr = output.strip()
   if exitCode == 0 and fileExists(outPath):
     result.code = readFile(outPath)
@@ -2340,9 +2357,9 @@ proc compileWithDxc(hlsl: string, fragment: bool): CompileResult =
   let outPath = tmp & ".dxil"
   writeFile(srcPath, hlsl)
   let profile = if fragment: "ps_6_0" else: "vs_6_0"
-  let (output, exitCode) = execCmdEx(quoteShell(compiler) & " -T " &
+  let (output, exitCode) = runCompiler(quoteShell(compiler) & " -T " &
     profile & " -E main " & quoteShell(srcPath) & " -Fo " &
-    quoteShell(outPath), options = {poStdErrToStdOut})
+    quoteShell(outPath))
   result.stderr = output.strip()
   if exitCode == 0 and fileExists(outPath):
     result.code = readFile(outPath)
