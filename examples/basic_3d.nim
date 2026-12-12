@@ -1,6 +1,6 @@
-## basic_3d — cubo + grid + camera orbital (equivalente ao
-## models_geometric_shapes / core_3d_camera do raylib).
-## No Android: toque arrasta a camera (orbitar) — ver android/main.nim.
+## basic_3d — cube + grid + orbital camera (equivalent to raylib's
+## models_geometric_shapes / core_3d_camera examples).
+## On Android: touch drags the camera (orbit) — see android/main.nim.
 import rayndl
 
 proc run() =
@@ -24,7 +24,7 @@ proc run() =
     DrawCylinderWires(vec3(4, 0, -2), 1, 2, 3, 4, DARKBLUE)
     DrawGrid(10, 1.0)
     EndMode3D()
-    DrawText("Camera orbital automatica (UpdateCamera)", 10, 10, 20,
+    DrawText("Automatic orbital camera (UpdateCamera)", 10, 10, 20,
              DARKGRAY)
     DrawFPS(10, 420)
     EndDrawing()

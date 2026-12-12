@@ -1,9 +1,9 @@
 #!/bin/bash
-# rayndl example APK (Android arm64, sem Gradle).
-# Requisitos: Nim em ~/nim-2.2.8 (ou $NIM), bindings nim-lang/sdl3 em
-# ~/workspace/nim-sdl3 (ou $NIM_SDL3), SDL3 em ~/workspace/SDL3 (ou $SDL3_SRC),
+# rayndl example APK (Android arm64, no Gradle).
+# Requirements: Nim at ~/nim-2.2.8 (or $NIM), nim-lang/sdl3 bindings at
+# ~/workspace/nim-sdl3 (or $NIM_SDL3), SDL3 at ~/workspace/SDL3 (or $SDL3_SRC),
 # JDK 17, Android SDK platform 34/build-tools 34.0.0, NDK r27c.
-# Uso: android/build.sh   |   VERSION_CODE=2 VERSION_NAME=1.1 android/build.sh
+# Usage: android/build.sh   |   VERSION_CODE=2 VERSION_NAME=1.1 android/build.sh
 set -e
 export JAVA_HOME=${JAVA_HOME:-$HOME/jdk17}
 export PATH=$JAVA_HOME/bin:$PATH
@@ -14,10 +14,10 @@ BT=$SDK/build-tools/34.0.0
 SDL=${SDL3_SRC:-$HOME/workspace/SDL3}
 NIM=${NIM:-$HOME/nim-2.2.8/bin/nim}
 [ -x "$NIM" ] || NIM=$(command -v nim)
-[ -n "$NIM" ] && [ -x "$NIM" ] || { echo "nim nao encontrado"; exit 1; }
+[ -n "$NIM" ] && [ -x "$NIM" ] || { echo "nim not found"; exit 1; }
 NDK=${ANDROID_NDK_HOME:-$SDK/ndk/27.2.12479018}
 [ -d "$NDK" ] || NDK=$(ls -d $SDK/ndk/*/ 2>/dev/null | head -n 1)
-[ -d "$NDK" ] || { echo "NDK nao encontrado em $SDK/ndk/"; exit 1; }
+[ -d "$NDK" ] || { echo "NDK not found in $SDK/ndk/"; exit 1; }
 VERSION_CODE=${VERSION_CODE:-1}
 VERSION_NAME=${VERSION_NAME:-1.0}
 echo "Nim: $("$NIM" --version | head -n 1) | NDK: $NDK"
@@ -26,16 +26,16 @@ cd "$ROOT"
 mkdir -p build/android/lib/arm64-v8a
 BUILD=$ROOT/build/android
 
-# 1) libSDL3.so arm64: reaproveita builds anteriores ou compila do fonte.
+# 1) libSDL3.so arm64: reuse earlier builds or build from source.
 if [ -f "$BUILD/sdl-android/libSDL3.so" ]; then
   echo "== libSDL3.so (cache) =="
 elif [ -f "$HOME/workspace/3d-sdl-test/build/sdl-android/libSDL3.so" ]; then
-  echo "== libSDL3.so (reaproveitado do 3d-sdl-test) =="
+  echo "== libSDL3.so (reused from 3d-sdl-test) =="
   mkdir -p "$BUILD/sdl-android"
   cp "$HOME/workspace/3d-sdl-test/build/sdl-android/libSDL3.so" \
      "$BUILD/sdl-android/"
 else
-  echo "== Compilando SDL3 para Android arm64 =="
+  echo "== Building SDL3 for Android arm64 =="
   cmake -S "$SDL" -B "$BUILD/sdl-android" \
     -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 \
     -DANDROID_NDK="$NDK" \
@@ -47,8 +47,8 @@ else
 fi
 cp "$BUILD/sdl-android/libSDL3.so" "$BUILD/lib/arm64-v8a/libSDL3.so"
 
-# 2) main.nim -> libmain.so (link direto no libSDL3.so).
-echo "== Compilando android/main.nim -> libmain.so =="
+# 2) main.nim -> libmain.so (linked directly against libSDL3.so).
+echo "== Building android/main.nim -> libmain.so =="
 "$NIM" c -d:release --os:android --cpu:arm64 \
   -d:AndroidApiVersion=24 -d:AndroidNdk="$NDK" \
   --dynlibOverride:libSDL3.so \
@@ -64,8 +64,8 @@ STRIP=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip
 "$STRIP" "$BUILD/lib/arm64-v8a/libSDL3.so" "$BUILD/lib/arm64-v8a/libmain.so"
 ls -lh "$BUILD/lib/arm64-v8a/"
 
-# 3) Java do SDL (org.libsdl.app) -> classes.dex
-echo "== Compilando Java do SDL -> classes.dex =="
+# 3) SDL Java sources (org.libsdl.app) -> classes.dex
+echo "== Building SDL Java -> classes.dex =="
 rm -rf "$BUILD/classes" "$BUILD/dex"
 mkdir -p "$BUILD/classes" "$BUILD/dex"
 javac -encoding UTF-8 -source 8 -target 8 -nowarn \
@@ -77,7 +77,7 @@ find "$BUILD/classes" -name '*.class' > "$BUILD/class-list.txt"
   --output "$BUILD/dex" @"$BUILD/class-list.txt"
 
 # 4) APK
-echo "== Empacotando APK v$VERSION_NAME (code $VERSION_CODE) =="
+echo "== Packaging APK v$VERSION_NAME (code $VERSION_CODE) =="
 "$BT/aapt2" link -o "$BUILD/app-unsigned.apk" \
   --manifest android/AndroidManifest.xml \
   -I "$SDK/platforms/android-34/android.jar" \
@@ -97,4 +97,4 @@ echo "== Empacotando APK v$VERSION_NAME (code $VERSION_CODE) =="
 mkdir -p "$HOME/workspace/your_files"
 cp "$BUILD/rayndl-example.apk" "$HOME/workspace/your_files/rayndl-example.apk"
 ls -lh "$HOME/workspace/your_files/rayndl-example.apk"
-echo "OK: rayndl-example.apk v$VERSION_NAME pronto"
+echo "OK: rayndl-example.apk v$VERSION_NAME ready"

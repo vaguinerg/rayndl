@@ -1,18 +1,19 @@
-## backend.nim — camada de baixo nivel do rayndl sobre SDL_GPU.
+## backend.nim — rayndl's low-level layer on top of SDL_GPU.
 ##
-## Decisoes (ver README):
-## - Driver forcado: "vulkan" (Linux/Android/Windows), "metal" (macOS),
-##   com fallback para o padrao do SDL se o forcado falhar.
-## - Features opcionais de Vulkan desligadas (Mali-G68 do Galaxy A17 nao
-##   suporta shaderClipDistance, que o SDL exige por padrao).
-## - Batching proprio: vertices (clip pos + cor + uv) acumulados na CPU
-##   durante o frame e enviados de uma vez no EndDrawing; projecao 2D/3D
-##   feita na CPU, depth buffer de verdade no modo 3D.
-## - A tela e renderizada para uma textura offscreen e depois blitada
-##   para o swapchain: custo de um blit por frame, em troca de
-##   TakeScreenshot/LoadImageFromScreen confiaveis em qualquer driver.
-## - MSAA 4x quando FLAG_MSAA_4X_HINT e o formato suporta (resolve para
-##   a textura offscreen); present MAILBOX se suportado, senao VSYNC.
+## Design decisions (see README):
+## - Forced driver: "vulkan" (Linux/Android/Windows), "metal" (macOS),
+##   falling back to SDL's default if the forced one fails.
+## - Optional Vulkan features disabled (the Galaxy A17's Mali-G68 does
+##   not support shaderClipDistance, which SDL requires by default).
+## - Custom batching: vertices (clip pos + color + uv) accumulated on
+##   the CPU during the frame and uploaded at once in EndDrawing; 2D/3D
+##   projection on the CPU, a real depth buffer in 3D mode.
+## - The screen is rendered to an offscreen texture and then blitted
+##   to the swapchain: one blit per frame, in exchange for reliable
+##   TakeScreenshot/LoadImageFromScreen on any driver.
+## - MSAA 4x when FLAG_MSAA_4X_HINT is set and the format supports it
+##   (resolving into the offscreen texture); MAILBOX present when
+##   supported, otherwise VSYNC.
 
 import std/[math, os, strformat, tables]
 import sdl3 except Color, GamepadButton, GamepadAxis, Texture, BlendMode, PixelFormat
@@ -22,7 +23,7 @@ import ./shaders
 
 type
   Vert* = object
-    x*, y*, z*, w*: cfloat   ## posicao em clip space
+    x*, y*, z*, w*: cfloat   ## position in clip space
     r*, g*, b*, a*: cfloat
     u*, v*: cfloat
   PrimKind* = enum pkTri, pkLine
@@ -62,8 +63,8 @@ var
   ready*: bool
   configFlags*: uint32
   reqW*, reqH*: int
-  screenW*, screenH*: int       ## tamanho logico da janela
-  renderW*, renderH*: int       ## pixels do swapchain
+  screenW*, screenH*: int       ## logical window size
+  renderW*, renderH*: int       ## swapchain pixels
   driverName* = ""
   presentName* = ""
   sampleCount*: GPUSampleCount = GPU_SAMPLECOUNT_1
@@ -94,7 +95,7 @@ var
   segments*: seq[Segment]
   targetStack*: seq[Target]
   cam2dStack*: seq[Camera2D]
-  scissorStack*: seq[array[4, int]] ## w<0 = desligado
+  scissorStack*: seq[array[4, int]] ## w<0 = disabled
   blendMode*: int
   inMode3d*: bool
   cam3d*: Camera3D
@@ -115,17 +116,17 @@ var
   logFile: File
   appTitle = "rayndl"
 
-# ------------------------------------------------------------- diagnostico
+# ------------------------------------------------------------- diagnostics
 proc logMsg*(msg: string) =
   sdl3.log("%s", ("rayndl: " & msg).cstring)
   if logFile != nil:
     logFile.writeLine(msg); logFile.flushFile()
 
 proc fatal*(step: string): bool =
-  let msg = step & " falhou:\n\n" & $getError()
+  let msg = step & " failed:\n\n" & $getError()
   logMsg("FATAL: " & msg)
   discard showSimpleMessageBox(MESSAGEBOX_ERROR,
-    (appTitle & " - erro").cstring, msg.cstring, nil)
+    (appTitle & " - error").cstring, msg.cstring, nil)
   false
 
 proc openLog() =
@@ -144,7 +145,7 @@ proc openLog() =
 # ----------------------------------------------------------------- shaders
 proc loadShader(kind: int, stage: GPUShaderStage,
                 samplers: uint32): GPUShader =
-  ## kind: 0=vert 1=color 2=tex 3=alpha. Formato pelo que o device aceita.
+  ## kind: 0=vert 1=color 2=tex 3=alpha. Format chosen by device support.
   let formats = getGPUShaderFormats(device)
   var info: GPUShaderCreateInfo
   info.stage = stage
@@ -176,7 +177,7 @@ proc loadShader(kind: int, stage: GPUShaderStage,
     info.entrypoint = "main"
     info.format = GPU_SHADERFORMAT_DXIL.uint32
   else:
-    logMsg("nenhum formato de shader suportado (formats=" & $formats & ")")
+    logMsg("no supported shader format (formats=" & $formats & ")")
     return nil
   createGPUShader(device, addr info)
 
@@ -247,12 +248,12 @@ proc pipelineFor(cmd: DrawCmd, seg: Segment): GPUGraphicsPipeline =
     hasDepthStencilTarget: true)
   result = createGPUGraphicsPipeline(device, addr info)
   if result == nil:
-    logMsg("pipeline falhou (" & key & "): " & $getError())
+    logMsg("pipeline failed (" & key & "): " & $getError())
     discard fatal("SDL_CreateGPUGraphicsPipeline")
   pipelines[key] = result
 
-# Bindings tipam GPUSampler como objeto (deveria ser ponteiro); declaramos
-# as nossas versoes com ponteiro, como no projeto 3d-nim-sdl-vulkan-test.
+# The bindings type GPUSampler as an object (it should be a pointer); we
+# declare our own pointer versions, as in the 3d-nim-sdl-vulkan-test project.
 proc createSamplerPtr(device: GPUDevice,
                       info: ptr GPUSamplerCreateInfo): pointer
   {.importc: "SDL_CreateGPUSampler", cdecl, dynlib: LibName.}
@@ -281,8 +282,8 @@ proc samplerFor*(filter, wrap: int): pointer =
       of TEXTURE_FILTER_ANISOTROPIC_16X.ord: 16.0'f32
       else: 1.0'f32),
     enableAnisotropy: filter >= TEXTURE_FILTER_ANISOTROPIC_4X.ord)
-  # Anisotropia foi desligada na criacao do device (feature opcional);
-  # pedir no sampler pode falhar em alguns drivers: tenta sem, se falhar.
+  # Anisotropy was disabled at device creation (optional feature);
+  # requesting it in the sampler may fail on some drivers: retry without.
   var s = createSamplerPtr(device, addr info)
   if s == nil and info.enableAnisotropy:
     info.enableAnisotropy = false
@@ -291,7 +292,7 @@ proc samplerFor*(filter, wrap: int): pointer =
   result = s
   samplers[key] = result
 
-# ------------------------------------------------------------ texturas GPU
+# ------------------------------------------------------------ GPU textures
 proc createGpuTexture*(w, h: int, format: GPUTextureFormat,
                        usage: uint32, samples: GPUSampleCount =
                          GPU_SAMPLECOUNT_1,
@@ -322,7 +323,7 @@ proc uploadPixels*(tex: GPUTexture, pixels: pointer, w, h, bpp: int) =
   releaseGPUTransferBuffer(device, tb)
 
 proc downloadPixels*(tex: GPUTexture, w, h: int): seq[uint8] =
-  ## Download sincrono (fora do frame ou apos submit com fence).
+  ## Synchronous download (outside the frame, or after submit+fence).
   let size = (w * h * 4).uint32
   var tbInfo = GPUTransferBufferCreateInfo(
     usage: GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, size: size)
@@ -402,14 +403,14 @@ proc initBackend*(width, height: int, title: string): bool =
     flags = flags or WINDOW_METAL
   elif not defined(android):
     flags = flags or WINDOW_VULKAN
-  # Janela ANTES do device (licao dos projetos anteriores no Android).
+  # Window BEFORE the device (lesson from earlier Android projects).
   sdlWindow = createWindow(title.cstring, width.cint, height.cint, flags)
   if sdlWindow == nil: return fatal("SDL_CreateWindow")
   let forced = when defined(macosx): "metal" else: "vulkan"
   device = createDevice(forced)
   if device == nil:
-    logMsg("driver forcado \"" & forced & "\" falhou (" & $getError() &
-           "); tentando o padrao do SDL")
+    logMsg("forced driver \"" & forced & "\" failed (" & $getError() &
+           "); trying SDL default")
     device = createDevice("")
   if device == nil: return fatal("SDL_CreateGPUDevice")
   driverName = $getGPUDeviceDriver(device)
@@ -485,7 +486,7 @@ proc curTarget*(): Target =
                format: swapFormat, samples: sampleCount, isScreen: true)
 
 proc toScreen*(p: Vector2): Vector2 =
-  ## Aplica a Camera2D ativa (se houver): offset + zoom*R(rotation)*(p-target)
+  ## Applies the active Camera2D (if any): offset + zoom*R(rotation)*(p-target)
   if cam2dStack.len == 0: return p
   let c = cam2dStack[^1]
   let a = c.rotation * DEG2RAD
@@ -496,7 +497,7 @@ proc toScreen*(p: Vector2): Vector2 =
   vec2(c.offset.x + rx * c.zoom, c.offset.y + ry * c.zoom)
 
 proc screenScale*(): float32 =
-  ## Fator de escala do zoom 2D (para espessuras/raios em pixels).
+  ## 2D zoom scale factor (for thicknesses/radii in pixels).
   if cam2dStack.len == 0: 1.0'f32 else: abs(cam2dStack[^1].zoom)
 
 proc clip2d*(screen: Vector2): array[4, float32] =
@@ -520,7 +521,7 @@ proc transformPoint*(m: Mat4, p: Vector3): array[4, float32] =
                   m[12 + row]
 
 proc viewMatrix*(cam: Camera3D): Mat4 =
-  ## LookAt right-handed (convencao do raylib): forward = -Z no view space.
+  ## Right-handed LookAt (raylib convention): forward = -Z in view space.
   let f = normalize(cam.target - cam.position)
   var r = cross(f, cam.up)
   if r.length < 1e-6: r = vec3(1, 0, 0) else: r = normalize(r)
@@ -577,7 +578,7 @@ proc pushSegmentForTarget*() =
 proc batchBegin*(prim: PrimKind, texKind: TexKind = tkNone,
                  tex: pointer = nil, sampler: pointer = nil,
                  depth: bool = false) =
-  ## Garante um DrawCmd compativel no fim do segmento atual.
+  ## Ensures a compatible DrawCmd at the end of the current segment.
   var seg = addr curSegment()
   let sc = if scissorStack.len > 0: scissorStack[^1]
            else: [-1, -1, -1, -1]
@@ -604,7 +605,7 @@ proc vert2d*(p: Vector2, col: Color, uv: Vector2 = vec2(0, 0)) =
   batchVert(clip2d(toScreen(p)), col, uv)
 
 proc vertScreen*(p: Vector2, col: Color, uv: Vector2 = vec2(0, 0)) =
-  ## Sem Camera2D (coordenadas ja em pixels do alvo).
+  ## No Camera2D (coordinates already in target pixels).
   batchVert(clip2d(p), col, uv)
 
 proc vert3d*(p: Vector3, col: Color, uv: Vector2 = vec2(0, 0)) =
@@ -619,7 +620,7 @@ proc tri2dC*(a, b, c: Vector2, ca, cb, cc: Color) =
   vert2d(a, ca); vert2d(b, cb); vert2d(c, cc)
 
 proc quad2d*(a, b, c, d: Vector2, col: Color) =
-  ## a-b-c-d em ordem (perimetro).
+  ## a-b-c-d in order (perimeter).
   tri2d(a, b, c, col); tri2d(a, c, d, col)
 
 proc line2d*(a, b: Vector2, col: Color) =
@@ -627,7 +628,7 @@ proc line2d*(a, b: Vector2, col: Color) =
   vert2d(a, col); vert2d(b, col)
 
 proc thickLine2d*(a, b: Vector2, thick: float32, col: Color) =
-  ## Linha grossa como quad, espessura em unidades do mundo 2D.
+  ## Thick line as a quad, thickness in 2D world units.
   let d = b - a
   let len = d.length
   if len < 1e-6: return
@@ -654,9 +655,9 @@ proc ensureScreenTextures() =
   logMsg(fmt"swapchain {swapW}x{swapH}")
 
 proc beginFrame*() =
-  # Nao limpa verts/segments: o padrao do raylib desenha na render
-  # texture ANTES do BeginDrawing, e isso precisa sobreviver ao frame.
-  # A limpeza acontece no fim do endFrame.
+  # Does not clear verts/segments: the raylib pattern draws into a render
+  # texture BEFORE BeginDrawing, and that must survive into the frame.
+  # Clearing happens at the end of endFrame.
   frameSkipped = false
   inFrame = true
   cmdBuf = acquireGPUCommandBuffer(device)
@@ -676,8 +677,8 @@ proc beginFrame*() =
       if msaaTex != nil: msaaTex else: offscreenTex),
     depth: cast[pointer](depthTex), w: offscreenW, h: offscreenH,
     format: swapFormat, samples: sampleCount, isScreen: true)
-  # Atualiza segmentos de tela criados antes do frame (ponteiros podem
-  # ter mudado com resize) e descarta segmentos vazios.
+  # Refresh screen segments created before the frame (pointers may have
+  # changed on resize) and drop empty segments.
   var kept: seq[Segment]
   for seg in segments:
     if seg.cmds.len == 0 and not seg.doClear:
@@ -709,7 +710,7 @@ proc endFrame*() =
     discard cancelGPUCommandBuffer(cmdBuf)
     cmdBuf = nil
     return
-  # Upload de todos os vertices do frame de uma vez.
+  # Upload all of the frame's vertices at once.
   if verts.len > 0:
     if verts.len > vertCapacity:
       discard waitForGPUIdle(device)
@@ -735,7 +736,7 @@ proc endFrame*() =
                               size: size)
     uploadToGPUBuffer(copy, addr src, addr dst, true)
     endGPUCopyPass(copy)
-  # Segmentos (tela / render textures) na ordem em que foram desenhados.
+  # Segments (screen / render textures) in the order they were drawn.
   for seg in segments:
     if seg.targetTex == nil: continue
     let isMsaaScreen = msaaTex != nil and
@@ -762,7 +763,7 @@ proc endFrame*() =
       stencilStoreOp: GPU_STOREOP_DONT_CARE, cycle: true)
     let pass = beginGPURenderPass(cmdBuf, addr color, 1, addr depth)
     if pass == nil:
-      logMsg("beginGPURenderPass falhou: " & $getError())
+      logMsg("beginGPURenderPass failed: " & $getError())
       continue
     var binding = GPUBufferBinding(
       buffer: cast[ptr GPUBuffer](vertBuffer))
@@ -794,7 +795,7 @@ proc endFrame*() =
   blit.loadOp = GPU_LOADOP_DONT_CARE
   blit.filter = GPU_FILTER_NEAREST
   blitGPUTexture(cmdBuf, addr blit)
-  # Screenshot: download da offscreen no mesmo command buffer.
+  # Screenshot: download the offscreen texture in the same command buffer.
   var shotTb: GPUTransferBuffer
   if screenshotPath.len > 0 or screenshotToImage:
     let size = (offscreenW * offscreenH * 4).uint32
@@ -821,7 +822,7 @@ proc endFrame*() =
     copyMem(addr pixels[0], mapped, size)
     unmapGPUTransferBuffer(device, shotTb)
     releaseGPUTransferBuffer(device, shotTb)
-    # swapFormat pode ser BGRA: detecta pelo nome do formato.
+    # swapFormat may be BGRA: detect it from the format name.
     let swapRB = swapFormat == GPU_TEXTUREFORMAT_B8G8R8A8_UNORM or
                  swapFormat == GPU_TEXTUREFORMAT_B8G8R8A8_UNORM_SRGB
     if screenshotToImage:
@@ -833,7 +834,7 @@ proc endFrame*() =
       screenshotToImage = false
     if screenshotPath.len > 0:
       if savePng(screenshotPath, pixels, offscreenW, offscreenH, swapRB):
-        logMsg("screenshot salvo: " & screenshotPath)
+        logMsg("screenshot saved: " & screenshotPath)
       screenshotPath = ""
   else:
     discard submitGPUCommandBuffer(cmdBuf)
@@ -844,7 +845,7 @@ proc endFrame*() =
   depthClearedTargets.setLen(0)
 
 proc captureScreenImage*(): Image =
-  ## Fora do frame: baixa a offscreen do ultimo frame apresentado.
+  ## Outside the frame: downloads the last presented frame's offscreen.
   if offscreenTex == nil: return Image()
   var pixels = downloadPixels(offscreenTex, offscreenW, offscreenH)
   if swapFormat == GPU_TEXTUREFORMAT_B8G8R8A8_UNORM or
@@ -853,7 +854,7 @@ proc captureScreenImage*(): Image =
   Image(data: pixels, width: offscreenW, height: offscreenH, mipmaps: 1,
         format: PIXELFORMAT_UNCOMPRESSED_R8G8B8A8.ord)
 
-# stb_image_write (vendor) para salvar PNG.
+# stb_image_write (vendor) to save PNGs.
 {.compile: "vendor/stb_image_write_impl.c".}
 proc stbiWritePng(filename: cstring, w, h, comp: cint, data: pointer,
                   stride: cint): cint

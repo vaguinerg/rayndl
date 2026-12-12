@@ -1,5 +1,5 @@
-## textures — textura gerada + render texture (equivalente aos exemplos
-## textures_* do raylib). Sem arquivos externos: a imagem e gerada.
+## textures — generated texture + render texture (equivalent to raylib's
+## textures_* examples). No external files: the image is generated.
 import rayndl
 
 proc run() =
@@ -25,7 +25,7 @@ proc run() =
                    WHITE)
     DrawTextureRec(target.texture, rect(0, 0, 400, 300),
                    vec2(380, 75), WHITE)
-    DrawText("DrawTexturePro girando + RenderTexture", 10, 10, 20,
+    DrawText("Rotating DrawTexturePro + RenderTexture", 10, 10, 20,
              DARKGRAY)
     EndDrawing()
   UnloadRenderTexture(target)

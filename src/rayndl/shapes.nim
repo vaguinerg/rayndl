@@ -1,6 +1,6 @@
-## shapes.nim — formas 2D e colisoes, API e semantica do raylib.
-## Angulos em graus, 0 = eixo +X, crescendo no sentido horario na tela
-## (y para baixo), como no raylib.
+## shapes.nim — 2D shapes and collisions, raylib API and semantics.
+## Angles in degrees, 0 = +X axis, increasing clockwise on screen
+## (y pointing down), as in raylib.
 
 import std/math
 import ./types
@@ -26,8 +26,8 @@ proc DrawLineEx*(startPos, endPos: Vector2, thick: float32, color: Color) =
   thickLine2d(startPos, endPos, thick, color)
 proc DrawLineBezier*(startPos, endPos: Vector2, thick: float32,
                      color: Color) =
-  ## Bezier cubica com pontos de controle como no raylib
-  ## (start + (end-start)/2 em x, etc. — ver rshapes.c).
+  ## Cubic Bezier with control points as in raylib
+  ## (start + (end-start)/2 in x, etc. — see rshapes.c).
   let c1 = vec2(startPos.x + (endPos.x - startPos.x) / 2, startPos.y)
   let c2 = vec2(endPos.x - (endPos.x - startPos.x) / 2, endPos.y)
   const Steps = 24
@@ -229,7 +229,7 @@ proc DrawRectangleLinesEx*(rec: Rectangle, lineThick: float32,
 
 proc roundedPoints(rec: Rectangle, roundness: float32,
                    segments: int): seq[Vector2] =
-  ## Pontos do perimetro (sentido horario a partir do canto sup. esquerdo).
+  ## Perimeter points (clockwise from the top-left corner).
   let r = min(rec.width, rec.height) / 2 * clamp(roundness, 0, 1)
   let segs = max(segments, 1)
   let corners = [
@@ -300,7 +300,7 @@ proc DrawPolyLines*(center: Vector2, sides: int, radius, rotation: float32,
     line2d(polyPoint(center, radius, rotation, i, sides),
            polyPoint(center, radius, rotation, i + 1, sides), color)
 
-# ---------------------------------------------------------------- colisoes
+# -------------------------------------------------------------- collisions
 proc CheckCollisionRecs*(rec1, rec2: Rectangle): bool =
   rec1.x < rec2.x + rec2.width and rec1.x + rec1.width > rec2.x and
   rec1.y < rec2.y + rec2.height and rec1.y + rec1.height > rec2.y

@@ -1,4 +1,4 @@
-## basic_shapes — equivalente ao shapes_basic_shapes do raylib.
+## basic_shapes — equivalent to raylib's shapes_basic_shapes example.
 import rayndl
 
 proc run() =
@@ -9,7 +9,7 @@ proc run() =
     rotation += 0.2'f32
     BeginDrawing()
     ClearBackground(RAYWHITE)
-    DrawText("Algumas formas basicas do raylib, via SDL_GPU", 20, 20, 20,
+    DrawText("Some basic raylib shapes, via SDL_GPU", 20, 20, 20,
              DARKGRAY)
     DrawCircleGradient(200, 220, 80, SKYBLUE, DARKBLUE)
     DrawCircleLines(200, 220, 80, DARKBLUE)

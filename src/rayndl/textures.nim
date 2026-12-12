@@ -1,5 +1,5 @@
-## textures.nim — imagens (CPU) e texturas (GPU), API do raylib.
-## PNG/JPG/BMP/etc. via stb_image vendorizado (dominio publico).
+## textures.nim — images (CPU) and textures (GPU), raylib API.
+## PNG/JPG/BMP/etc. via vendored stb_image (public domain).
 
 import std/math
 import ./types
@@ -24,7 +24,7 @@ proc LoadImage*(fileName: string): Image =
   var w, h, comp: cint
   let data = stbiLoad(fileName.cstring, addr w, addr h, addr comp, 4)
   if data == nil:
-    logMsg("LoadImage falhou: " & fileName)
+    logMsg("LoadImage failed: " & fileName)
     return Image()
   result = imageFromRgba(data, w.int, h.int)
   stbiImageFree(data)
@@ -147,13 +147,13 @@ proc UnloadRenderTexture*(target: RenderTexture2D) =
 proc IsRenderTextureReady*(target: RenderTexture2D): bool =
   target.texture.internalTex != nil
 
-# ------------------------------------------------------------------ desenho
+# ----------------------------------------------------------------- drawing
 proc drawTexQuad(texture: Texture2D, source, dest: Rectangle,
                  origin: Vector2, rotation: float32, tint: Color) =
   if texture.internalTex == nil: return
   var src = source
   var dst = dest
-  # source com largura/altura negativa = espelhar (semantica do raylib).
+  # negative source width/height = mirroring (raylib semantics).
   var flipX = false
   var flipY = false
   if src.width < 0:

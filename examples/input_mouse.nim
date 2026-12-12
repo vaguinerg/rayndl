@@ -1,4 +1,4 @@
-## input_mouse — equivalente ao core_input_mouse do raylib.
+## input_mouse — equivalent to raylib's core_input_mouse example.
 import rayndl
 
 proc run() =
@@ -14,7 +14,7 @@ proc run() =
     BeginDrawing()
     ClearBackground(RAYWHITE)
     DrawCircleV(ballPosition, 40, ballColor)
-    DrawText("Mova a bola com o mouse e clique para trocar a cor",
+    DrawText("Move the ball with the mouse and click to change color",
              10, 10, 20, DARKGRAY)
     EndDrawing()
   CloseWindow()

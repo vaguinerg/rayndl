@@ -1,4 +1,4 @@
-## rayndl — biblioteca enxuta em Nim com a API do raylib sobre SDL_GPU.
+## rayndl — a lean Nim library with the raylib API on top of SDL_GPU.
 ##
 ## ```nim
 ## import rayndl
@@ -7,13 +7,13 @@
 ## while not WindowShouldClose():
 ##   BeginDrawing()
 ##   ClearBackground(RAYWHITE)
-##   DrawText("Ola, rayndl!", 190, 200, 20, LIGHTGRAY)
+##   DrawText("Hello, rayndl!", 190, 200, 20, LIGHTGRAY)
 ##   EndDrawing()
 ## CloseWindow()
 ## ```
 ##
-## Backend: SDL_GPU (Vulkan no Linux/Android/Windows, Metal no macOS),
-## sem OpenGL obrigatorio. Ver README.md para plataformas e limitacoes.
+## Backend: SDL_GPU (Vulkan on Linux/Android/Windows, Metal on macOS),
+## with no mandatory OpenGL. See README.md for platforms and limitations.
 
 import std/math
 import rayndl/types
@@ -26,7 +26,7 @@ import rayndl/camera3d
 
 export types, window, input, shapes, textures, text, camera3d
 
-# ---------------------------------------------------------- cores (raylib)
+# ---------------------------------------------------------- colors (raylib)
 proc Fade*(color: Color, alpha: float32): Color =
   Color(r: color.r, g: color.g, b: color.b,
         a: uint8(clamp(alpha, 0, 1) * 255))
@@ -59,9 +59,9 @@ proc ColorLerp*(color1, color2: Color, factor: float32): Color =
         b: mix(color1.b, color2.b), a: mix(color1.a, color2.a))
 
 template rayndlMain*(body: untyped) =
-  ## Ponto de entrada multiplataforma: no Android exporta SDL_main
-  ## (chamando NimMain antes); no desktop vira um main comum.
-  ## Uso: `rayndlMain: run()` onde run() e um proc sem retorno.
+  ## Cross-platform entry point: on Android it exports SDL_main
+  ## (calling NimMain first); on desktop it becomes a plain main.
+  ## Usage: `rayndlMain: run()` where run() is a proc with no return value.
   when defined(android):
     proc NimMain() {.importc: "NimMain", cdecl.}
     proc SDL_main(argc: cint, argv: ptr cstring): cint

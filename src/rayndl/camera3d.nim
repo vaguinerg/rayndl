@@ -1,8 +1,8 @@
-## camera3d.nim — primitivas 3D e camera, API do raylib.
-## Convencao right-handed do raylib (Y para cima); projecao na CPU,
-## depth buffer de verdade no SDL_GPU. Sombreamento simples por face
-## nos solidos (como o raylib faz sem iluminacao: cor chapada com leve
-## variacao por face para dar volume).
+## camera3d.nim — 3D primitives and camera, raylib API.
+## raylib's right-handed convention (Y up); projection on the CPU,
+## a real depth buffer in SDL_GPU. Simple per-face shading on solids
+## (as raylib does without lighting: flat color with a slight per-face
+## variation to give a sense of volume).
 
 import std/math
 import ./types
@@ -26,7 +26,7 @@ proc line3d(a, b: Vector3, color: Color) =
 proc DrawLine3D*(startPos, endPos: Vector3, color: Color) =
   line3d(startPos, endPos, color)
 proc DrawPoint3D*(position: Vector3, color: Color) =
-  ## Ponto como cruz pequena de linhas (tamanho fixo em mundo).
+  ## Point drawn as a small line cross (fixed world size).
   let s = 0.05'f32
   line3d(position - vec3(s, 0, 0), position + vec3(s, 0, 0), color)
   line3d(position - vec3(0, s, 0), position + vec3(0, s, 0), color)
@@ -34,7 +34,7 @@ proc DrawPoint3D*(position: Vector3, color: Color) =
 proc DrawCircle3D*(center: Vector3, radius: float32,
                    rotationAxis: Vector3, rotationAngle: float32,
                    color: Color) =
-  ## Circulo no plano XY girado em torno de rotationAxis (graus).
+  ## Circle in the XY plane rotated around rotationAxis (degrees).
   let axis = normalize(rotationAxis)
   let a = rotationAngle * DEG2RAD
   proc rot(p: Vector3): Vector3 =
@@ -67,12 +67,12 @@ proc cubeCorners(position, size: Vector3): array[8, Vector3] =
 
 proc DrawCubeV*(position, size: Vector3, color: Color) =
   let c = cubeCorners(position, size)
-  quad3d(c[4], c[5], c[6], c[7], shade(color, 0.85)) # frente +Z
-  quad3d(c[1], c[0], c[3], c[2], shade(color, 0.55)) # tras -Z
-  quad3d(c[5], c[1], c[2], c[6], shade(color, 0.7))  # direita +X
-  quad3d(c[0], c[4], c[7], c[3], shade(color, 0.7))  # esquerda -X
-  quad3d(c[7], c[6], c[2], c[3], shade(color, 1.0))  # topo +Y
-  quad3d(c[0], c[1], c[5], c[4], shade(color, 0.4))  # baixo -Y
+  quad3d(c[4], c[5], c[6], c[7], shade(color, 0.85)) # front +Z
+  quad3d(c[1], c[0], c[3], c[2], shade(color, 0.55)) # back -Z
+  quad3d(c[5], c[1], c[2], c[6], shade(color, 0.7))  # right +X
+  quad3d(c[0], c[4], c[7], c[3], shade(color, 0.7))  # left -X
+  quad3d(c[7], c[6], c[2], c[3], shade(color, 1.0))  # top +Y
+  quad3d(c[0], c[1], c[5], c[4], shade(color, 0.4))  # bottom -Y
 proc DrawCube*(position: Vector3, width, height, length: float32,
                color: Color) =
   DrawCubeV(position, vec3(width, height, length), color)
@@ -209,8 +209,8 @@ proc rotateAroundAxis(v, axis: Vector3, angle: float32): Vector3 =
 
 proc UpdateCameraPro*(camera: var Camera3D, movement, rotation: Vector3,
                       zoom: float32) =
-  ## movement: x=frente/tras, y=direita/esquerda, z=cima/baixo.
-  ## rotation: x=pitch, y=yaw, z=roll (graus). zoom: aproxima do alvo.
+  ## movement: x=forward/back, y=right/left, z=up/down.
+  ## rotation: x=pitch, y=yaw, z=roll (degrees). zoom: moves toward target.
   let forward = cameraForward(camera)
   let right = cameraRight(camera)
   let up = cross(right, forward)
@@ -235,8 +235,8 @@ proc UpdateCameraPro*(camera: var Camera3D, movement, rotation: Vector3,
     camera.position = camera.target - normalize(view) * dist
 
 proc UpdateCamera*(camera: var Camera3D, mode: int) =
-  ## Modos do raylib: FREE/ORBITAL/FIRST_PERSON/THIRD_PERSON/CUSTOM.
-  ## WASD/setas movem, mouse (arrastar ou delta) gira, roda aproxima.
+  ## raylib modes: FREE/ORBITAL/FIRST_PERSON/THIRD_PERSON/CUSTOM.
+  ## WASD/arrows move, mouse (drag or delta) rotates, wheel zooms.
   let dt = max(frameTime, 0.001'f32)
   if mode == CAMERA_CUSTOM.ord:
     return
@@ -260,7 +260,7 @@ proc UpdateCamera*(camera: var Camera3D, mode: int) =
   let delta = GetMouseDelta()
   let rotateAroundTarget = mode == CAMERA_THIRD_PERSON.ord
   if rotateAroundTarget:
-    # Orbita a camera em torno do alvo com o mouse.
+    # Orbit the camera around the target with the mouse.
     var view = camera.position - camera.target
     view = rotateAroundAxis(view, camera.up, -delta.x * 0.003'f32)
     view = rotateAroundAxis(view, cameraRight(camera),

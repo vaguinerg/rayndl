@@ -1,6 +1,6 @@
-## types.nim — tipos publicos do rayndl, com os mesmos nomes e campos do
-## raylib 5.5 (raylib.h). Campos prefixados com `internal` sao detalhes
-## de implementacao (ponteiros SDL_GPU etc.); nao use no seu codigo.
+## types.nim — rayndl public types, with the same names and fields as
+## raylib 5.5 (raylib.h). Fields prefixed with `internal` are
+## implementation details (SDL_GPU pointers etc.); do not use them.
 
 import std/math
 
@@ -12,7 +12,7 @@ type
   Vector4* = object
     x*, y*, z*, w*: float32
   Quaternion* = Vector4
-  Matrix* = object ## column-major, estilo OpenGL (como no raylib)
+  Matrix* = object ## column-major, OpenGL-style (as in raylib)
     m0*, m4*, m8*, m12*: float32
     m1*, m5*, m9*, m13*: float32
     m2*, m6*, m10*, m14*: float32
@@ -23,7 +23,7 @@ type
     x*, y*, width*, height*: float32
 
   Image* = object
-    ## Pixels RGBA8 na CPU (linhas de cima para baixo).
+    ## RGBA8 pixels on the CPU (rows top to bottom).
     data*: seq[uint8]
     width*, height*: int
     mipmaps*: int
@@ -35,11 +35,11 @@ type
     mipmaps*: int
     format*: int ## PixelFormat
     internalTex*: pointer      ## SDL_GPUTexture*
-    internalSampler*: pointer  ## SDL_GPUSampler* (cache por filtro/wrap)
+    internalSampler*: pointer  ## SDL_GPUSampler* (cached per filter/wrap)
     internalFilter*: int
     internalWrap*: int
-    internalFlipY*: bool       ## RenderTexture: SDL_GPU ja entrega certo;
-                               ## mantido p/ compatibilidade de API
+    internalFlipY*: bool       ## RenderTexture: SDL_GPU already delivers it right;
+                               ## kept for API compatibility
   Texture* = Texture2D
 
   RenderTexture2D* = object
@@ -53,7 +53,7 @@ type
     value*: int
     offsetX*, offsetY*: int
     advanceX*: int
-    internalRec*: Rectangle  ## retangulo no atlas
+    internalRec*: Rectangle  ## rectangle in the atlas
     internalAdvance*: float32
 
   Font* = object
@@ -63,8 +63,8 @@ type
     texture*: Texture2D
     glyphs*: seq[GlyphInfo]
     internalIsDefault*: bool
-    internalAscent*: float32 ## distancia topo->baseline no baseSize
-    internalAlphaTex*: bool ## atlas R8 (shader de alpha)
+    internalAscent*: float32 ## top->baseline distance at baseSize
+    internalAlphaTex*: bool ## R8 atlas (alpha shader)
 
   Camera3D* = object
     position*, target*, up*: Vector3
@@ -74,7 +74,7 @@ type
 
   Camera2D* = object
     offset*, target*: Vector2
-    rotation*: float32 ## graus
+    rotation*: float32 ## degrees
     zoom*: float32
 
   Ray* = object
@@ -92,7 +92,7 @@ type
     layout*: int
 
 # ---------------------------------------------------------------- enums
-# Valores identicos aos do raylib.h.
+# Values identical to raylib.h.
 
 type ConfigFlags* = enum
   FLAG_VSYNC_HINT = 0x00000040
@@ -328,7 +328,7 @@ type BlendMode* = enum
   BLEND_CUSTOM = 6
   BLEND_CUSTOM_SEPARATE = 7
 
-# ----------------------------------------------------------------- cores
+# ---------------------------------------------------------------- colors
 proc color*(r, g, b, a: int): Color {.inline.} =
   Color(r: r.uint8, g: g.uint8, b: b.uint8, a: a.uint8)
 
@@ -365,7 +365,7 @@ const
   DEG2RAD* = PI_F / 180.0'f32
   RAD2DEG* = 180.0'f32 / PI_F
 
-# ------------------------------------------------------- construtores uteis
+# ----------------------------------------------------- handy constructors
 proc vec2*(x, y: float32): Vector2 {.inline.} = Vector2(x: x, y: y)
 proc vec3*(x, y, z: float32): Vector3 {.inline.} = Vector3(x: x, y: y, z: z)
 proc vec4*(x, y, z, w: float32): Vector4 {.inline.} =
@@ -373,7 +373,7 @@ proc vec4*(x, y, z, w: float32): Vector4 {.inline.} =
 proc rect*(x, y, w, h: float32): Rectangle {.inline.} =
   Rectangle(x: x, y: y, width: w, height: h)
 
-# Operadores basicos (equivalentes ao raymath, subconjunto).
+# Basic operators (raymath equivalents, a subset).
 proc `+`*(a, b: Vector2): Vector2 {.inline.} = vec2(a.x + b.x, a.y + b.y)
 proc `-`*(a, b: Vector2): Vector2 {.inline.} = vec2(a.x - b.x, a.y - b.y)
 proc `*`*(a: Vector2, s: float32): Vector2 {.inline.} = vec2(a.x * s, a.y * s)

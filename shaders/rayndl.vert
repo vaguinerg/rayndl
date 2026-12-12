@@ -1,6 +1,6 @@
 #version 450
-// rayndl vertex shader: posicao ja vem em clip space (a projecao 2D/3D
-// e feita na CPU), cor e uv por vertice. Sem uniform buffers.
+// rayndl vertex shader: position already arrives in clip space (2D/3D
+// projection happens on the CPU), color and uv per vertex. No uniforms.
 layout(location = 0) in vec4 inPos;
 layout(location = 1) in vec4 inColor;
 layout(location = 2) in vec2 inUV;

@@ -1,8 +1,8 @@
-## text.nim — fontes e texto, API do raylib.
-## Fonte padrao: procura uma fonte do sistema por plataforma e rasteriza
-## um atlas com a stb_truetype vendorizada (dominio publico). Sem fonte
-## do sistema, cai para uma fonte bitmap 3x5 embutida (maiusculas e
-## digitos) para nunca ficar sem texto.
+## text.nim — fonts and text, raylib API.
+## Default font: looks for a system font per platform and rasterizes
+## an atlas with vendored stb_truetype (public domain). With no system
+## font, it falls back to a built-in 3x5 bitmap font (uppercase and
+## digits) so text never disappears entirely.
 
 import std/[math, os, strutils, unicode]
 import ./types
@@ -119,7 +119,7 @@ proc loadFontFromData(data: string, fontSize: int,
       atlasW *= 2
       atlasH *= 2
   if not ok:
-    logMsg("LoadFont: nao coube no atlas")
+    logMsg("LoadFont: did not fit in the atlas")
     return Font()
   var ascent, descent, lineGap: cfloat
   getScaledFontVMetrics(cast[ptr uint8](unsafeAddr data[0]), 0,
@@ -136,7 +136,7 @@ proc loadFontFromData(data: string, fontSize: int,
                         (pc.x1 - pc.x0).float32, (pc.y1 - pc.y0).float32),
       internalAdvance: pc.xadvance)
 
-# ------------------------------------------------------ fonte bitmap 3x5
+# ------------------------------------------------------- 3x5 bitmap font
 const Glyph3x5: array[char, string] = block:
   var t: array[char, string]
   for c in char.low .. char.high: t[c] = "000000000000000"
@@ -169,7 +169,7 @@ const Glyph3x5: array[char, string] = block:
   t
 
 proc loadBitmapFallbackFont(): Font =
-  ## Atlas 128x64: cada glifo 3x5 com 1px de margem (celula 4x6).
+  ## 128x64 atlas: each glyph is 3x5 with a 1px margin (4x6 cell).
   let atlasW = 128
   let atlasH = 64
   var pixels = newSeq[uint8](atlasW * atlasH)
@@ -205,11 +205,11 @@ proc GetFontDefault*(): Font =
       let data = readFile(path)
       defaultFont = loadFontFromData(data, 32, [])
       if defaultFont.glyphCount > 0:
-        logMsg("fonte padrao: " & path)
+        logMsg("default font: " & path)
     except IOError:
       discard
   if defaultFont.glyphCount == 0:
-    logMsg("fonte padrao: nenhuma fonte do sistema, usando bitmap 3x5")
+    logMsg("default font: no system font found, using 3x5 bitmap")
     defaultFont = loadBitmapFallbackFont()
   defaultFont.internalIsDefault = true
   defaultFontLoaded = true
@@ -221,7 +221,7 @@ proc LoadFontEx*(fileName: string, fontSize: int,
     let data = readFile(fileName)
     result = loadFontFromData(data, fontSize, codepoints)
   except IOError:
-    logMsg("LoadFontEx falhou: " & fileName)
+    logMsg("LoadFontEx failed: " & fileName)
     result = Font()
 
 proc LoadFont*(fileName: string): Font =
@@ -308,17 +308,17 @@ proc DrawText*(text: string, posX, posY, fontSize: int, color: Color) =
 
 proc DrawTextPro*(font: Font, text: string, position, origin: Vector2,
                   rotation, fontSize, spacing: float32, tint: Color) =
-  ## Rotaciona em torno de position-origin (aproximacao via Camera2D
-  ## temporaria nao e possivel aqui; aplica transformacao manual).
-  ## Implementacao: desenha com DrawTextEx deslocado quando rotation==0;
-  ## com rotacao, usa uma Camera2D equivalente ao redor do ponto.
+  ## Rotates around position-origin (a temporary Camera2D is not
+  ## possible here; applies a manual transform instead).
+  ## Implementation: draws with an offset DrawTextEx when rotation==0;
+  ## with rotation, uses an equivalent Camera2D around the point.
   if rotation == 0:
     DrawTextEx(font, text, position - origin, fontSize, spacing, tint)
     return
-  # Camera2D com offset=position, target=position+origin... a transformacao
-  # desejada: p' = position + R(rotation)*(p - origin) onde p e a posicao
-  # do texto desenhado em (0,0). Com Camera2D: p' = offset + R(rot)*(p -
-  # target). Logo offset=position, target=origin, zoom=1.
+  # Camera2D with offset=position, target=position+origin... the desired
+  # transform: p' = position + R(rotation)*(p - origin), where p is the
+  # position of the text drawn at (0,0). With Camera2D: p' = offset +
+  # R(rot)*(p - target). So offset=position, target=origin, zoom=1.
   cam2dStack.add Camera2D(offset: position, target: origin,
                          rotation: rotation, zoom: 1)
   DrawTextEx(font, text, vec2(0, 0), fontSize, spacing, tint)

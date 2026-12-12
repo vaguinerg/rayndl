@@ -1,6 +1,6 @@
-## Exemplo Android do rayndl: cena 3D (cubo/esfera/cilindro/grid) com
-## camera orbital automatica; arrastar o dedo orbita manualmente.
-## Log de erro em tela/arquivo vem do backend (nunca fecha silencioso).
+## rayndl Android example: 3D scene (cube/sphere/cylinder/grid) with an
+## automatic orbital camera; dragging a finger orbits manually.
+## Error logging (screen/file) comes from the backend: never silent.
 import std/math
 import rayndl
 
@@ -41,7 +41,7 @@ proc run() =
     EndMode3D()
     DrawText("rayndl - SDL_GPU: " & GetGPUDriverName(), 24, 24, 36,
              DARKGRAY)
-    DrawText("Arraste para orbitar", 24, 72, 28, GRAY)
+    DrawText("Drag to orbit", 24, 72, 28, GRAY)
     DrawFPS(24, GetScreenHeight() - 48)
     EndDrawing()
   CloseWindow()

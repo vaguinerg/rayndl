@@ -1,6 +1,6 @@
-## input.nim — teclado, mouse, toque e gamepad com a API do raylib.
-## O estado e atualizado uma vez por frame (pollEvents, chamado no
-## EndDrawing, como no raylib): IsKeyPressed vale para o frame seguinte.
+## input.nim — keyboard, mouse, touch and gamepad with the raylib API.
+## State is updated once per frame (pollEvents, called from
+## EndDrawing, as in raylib): IsKeyPressed applies to the next frame.
 
 import std/[math, tables, unicode]
 import ./types
@@ -113,7 +113,7 @@ proc raylibKeyToScancode(key: int): Scancode =
       SCANCODE_UNKNOWN
 
 proc scancodeToRaylibKey(sc: Scancode): int =
-  ## Inverso aproximado (para GetKeyPressed / tecla de saida).
+  ## Approximate inverse (for GetKeyPressed / exit key).
   let o = sc.ord
   if o >= SCANCODE_A.ord and o <= SCANCODE_Z.ord:
     return KEY_A.ord + o - SCANCODE_A.ord
@@ -215,7 +215,7 @@ proc refreshGamepads() =
         let pad = openGamepad(ids[i])
         if pad != nil:
           gamepads.add (id, pad)
-          logMsg("gamepad conectado: " & $getGamepadName(pad))
+          logMsg("gamepad connected: " & $getGamepadName(pad))
     sdlFree(ids)
   var i = 0
   while i < gamepads.len:
@@ -317,7 +317,7 @@ proc pollEvents*() =
       discard
   refreshGamepads()
 
-# ------------------------------------------------------------------ teclado
+# ----------------------------------------------------------------- keyboard
 proc IsKeyPressed*(key: int): bool =
   key >= 0 and key < MaxKeys and keysPressed[key]
 proc IsKeyPressed*(key: KeyboardKey): bool = IsKeyPressed(key.ord)
@@ -411,7 +411,7 @@ proc DisableCursor*() =
   HideCursor()
 proc IsCursorOnScreen*(): bool = cursorOnScreen
 
-# -------------------------------------------------------------------- toque
+# -------------------------------------------------------------------- touch
 proc GetTouchPointCount*(): int = touches.len
 proc GetTouchPosition*(index: int): Vector2 =
   if index >= 0 and index < touches.len: touches[index].pos
@@ -427,7 +427,7 @@ proc padAt(gamepad: int): tuple[id: uint32, pad: Gamepad] =
   else: (0'u32, nil)
 
 proc sdlGamepadButton(button: int): int =
-  ## raylib GamepadButton -> SDL_GamepadButton (-1 = sem equivalente).
+  ## raylib GamepadButton -> SDL_GamepadButton (-1 = no equivalent).
   case button
   of GAMEPAD_BUTTON_LEFT_FACE_UP.ord: GAMEPAD_BUTTON_DPAD_UP.ord
   of GAMEPAD_BUTTON_LEFT_FACE_RIGHT.ord: GAMEPAD_BUTTON_DPAD_RIGHT.ord
@@ -444,7 +444,7 @@ proc sdlGamepadButton(button: int): int =
   of GAMEPAD_BUTTON_MIDDLE_RIGHT.ord: GAMEPAD_BUTTON_START.ord
   of GAMEPAD_BUTTON_LEFT_THUMB.ord: GAMEPAD_BUTTON_LEFT_STICK.ord
   of GAMEPAD_BUTTON_RIGHT_THUMB.ord: GAMEPAD_BUTTON_RIGHT_STICK.ord
-  else: -1 # triggers analogicos (LT2/RT2) nao sao botoes no SDL
+  else: -1 # analog triggers (LT2/RT2) are not buttons in SDL
 
 proc IsGamepadAvailable*(gamepad: int): bool = padAt(gamepad).pad != nil
 proc GetGamepadName*(gamepad: int): string =
@@ -486,7 +486,7 @@ proc GetGamepadAxisMovement*(gamepad, axis: int): float32 =
     else: return 0
   let v = getGamepadAxisNormalized(pad, sdlAxis)
   if axis >= 4:
-    # raylib: trigger em [-1..1] (repouso = -1); SDL: [0..1].
+    # raylib: trigger in [-1..1] (rest = -1); SDL: [0..1].
     v * 2 - 1
   else:
     v

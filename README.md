@@ -1,14 +1,14 @@
 # rayndl
 
-> **Projeto criado e desenvolvido com Muse, o agente pessoal da Meta, em
-> colaboração com Carlos ([vaguinerg](https://github.com/vaguinerg)).**
+> **Created and developed with Muse, Meta's personal AI agent, in
+> collaboration with Carlos ([vaguinerg](https://github.com/vaguinerg)).**
 
-**rayndl** = **ray**lib + **n**im + s**dl**. Uma biblioteca enxuta e
-simples em [Nim](https://nim-lang.org) com os mesmos nomes de comandos e
-a mesma API do [raylib](https://www.raylib.com) (`InitWindow`,
-`BeginDrawing`, `DrawText`, `DrawCircle`, `DrawCube`...), mas processando
-tudo via [SDL3](https://www.libsdl.org) com o backend **SDL_GPU** — para
-se desprender do OpenGL, que no raylib é obrigatório.
+**rayndl** = **ray**lib + **n**im + s**dl**. A lean, simple
+[Nim](https://nim-lang.org) library with the same command names and the
+same API as [raylib](https://www.raylib.com) (`InitWindow`,
+`BeginDrawing`, `DrawText`, `DrawCircle`, `DrawCube`...), but processing
+everything through [SDL3](https://www.libsdl.org) with the **SDL_GPU**
+backend — to break free from OpenGL, which is mandatory in raylib.
 
 ```nim
 import rayndl
@@ -19,7 +19,7 @@ proc run() =
   while not WindowShouldClose():
     BeginDrawing()
     ClearBackground(RAYWHITE)
-    DrawText("Ola, rayndl!", 190, 200, 20, LIGHTGRAY)
+    DrawText("Hello, rayndl!", 190, 200, 20, LIGHTGRAY)
     DrawCircle(400, 300, 50, MAROON)
     EndDrawing()
   CloseWindow()
@@ -27,120 +27,120 @@ proc run() =
 rayndlMain: run()
 ```
 
-## Por que SDL_GPU em vez de OpenGL?
+## Why SDL_GPU instead of OpenGL?
 
-- O raylib exige OpenGL em todas as plataformas. No Android moderno e no
-  macOS isso significa OpenGL ES antigo ou uma camada de compatibilidade
-  depreciada.
-- O SDL_GPU fala direto com a API gráfica moderna de cada plataforma:
-  **Vulkan** no Linux, Android e Windows; **Metal** no macOS. Se o driver
-  forçado falhar, o rayndl tenta o padrão do SDL (que no Windows pode ser
-  Direct3D 12) e registra no log qual foi usado.
-  `GetGPUDriverName()` (extra fora do raylib) retorna o driver ativo.
-- A janela, a entrada (teclado, mouse, toque, gamepad) e os monitores
-  também vêm do SDL3, via bindings oficiais
-  [nim-lang/sdl3](https://github.com/nim-lang/sdl3).
+- raylib requires OpenGL on every platform. On modern Android and macOS
+  that means legacy OpenGL ES or a deprecated compatibility layer.
+- SDL_GPU talks directly to each platform's modern graphics API:
+  **Vulkan** on Linux, Android and Windows; **Metal** on macOS. If the
+  forced driver fails, rayndl tries SDL's default (which on Windows may
+  be Direct3D 12) and logs which one was used. `GetGPUDriverName()` (an
+  extra beyond raylib) returns the active driver.
+- The window, input (keyboard, mouse, touch, gamepad) and monitors also
+  come from SDL3, via the official
+  [nim-lang/sdl3](https://github.com/nim-lang/sdl3) bindings.
 
-Detalhes do backend:
+Backend details:
 
-- Features opcionais de Vulkan **desligadas** na criação do device
+- Optional Vulkan features **disabled** at device creation
   (`shaderClipDistance`, `depthClamp`, `samplerAnisotropy`,
-  `drawIndirectFirstInstance`) — alguns GPUs mobile (ex.: Mali-G68)
-  não suportam `shaderClipDistance`, que o SDL exige por padrão.
-- Shaders triviais (cor por vértice + textura) com fontes em `shaders/`
-  (GLSL, MSL e HLSL) e blobs pré-compilados embutidos no código
-  (SPIR-V, DXIL e fonte MSL), sem compilador de shader em runtime.
-  `tools/build_shaders.sh` regenera os blobs.
-- Batching próprio de vértices, projeção 2D/3D na CPU e **depth buffer
-  de verdade** no modo 3D.
-- MSAA 4x quando `FLAG_MSAA_4X_HINT` é pedido e o formato suporta;
-  present mode MAILBOX quando suportado, senão VSYNC.
-- A tela é renderizada para uma textura offscreen e blitada para o
-  swapchain (custo de um blit por frame) para `TakeScreenshot` e
-  `LoadImageFromScreen` funcionarem de forma confiável em qualquer
-  driver.
+  `drawIndirectFirstInstance`) — some mobile GPUs (e.g. Mali-G68) do not
+  support `shaderClipDistance`, which SDL requires by default.
+- Trivial shaders (per-vertex color + texture) with sources in
+  `shaders/` (GLSL, MSL and HLSL) and precompiled blobs embedded in the
+  code (SPIR-V, DXIL and MSL source), no runtime shader compiler.
+  `tools/build_shaders.sh` regenerates the blobs.
+- Custom vertex batching, 2D/3D projection on the CPU and a **real
+  depth buffer** in 3D mode.
+- MSAA 4x when `FLAG_MSAA_4X_HINT` is requested and the format supports
+  it; MAILBOX present mode when supported, otherwise VSYNC.
+- The screen is rendered to an offscreen texture and blitted to the
+  swapchain (one blit per frame) so `TakeScreenshot` and
+  `LoadImageFromScreen` work reliably on any driver.
 
-## Plataformas
+## Platforms
 
-| Plataforma | Backend | Estado |
+| Platform | Backend | Status |
 |---|---|---|
-| Linux (X11 e Wayland) | Vulkan | verificado localmente (X11 + Vulkan via SwiftShader, testes de pixel); Wayland pelo SDL; CI |
-| Windows | Vulkan (fallback D3D12) | CI |
+| Linux (X11 and Wayland) | Vulkan | verified locally (X11 + Vulkan via SwiftShader, pixel tests); Wayland via SDL; CI |
+| Windows | Vulkan (D3D12 fallback) | CI |
 | macOS | Metal | CI |
-| Android (arm64) | Vulkan | APK de exemplo gerado; teste em aparelho pendente |
+| Android (arm64) | Vulkan | example APK built; on-device test pending |
 
-## O que já está implementado (v0.1)
+## What is implemented (v0.1)
 
-Escopo: os comandos necessários para os exemplos básicos do raylib, mas
-cada comando implementado é **completo**, com todas as opções
-equivalentes (ex.: `DrawTexturePro` com source/dest/origin/rotation/tint,
-`DrawCircleSector` com ângulos e segmentos, `DrawRectanglePro` com
-origin/rotation). São **225 comandos** públicos, incluindo:
+Scope: the commands needed for raylib's basic examples, but every
+implemented command is **complete**, with all equivalent options (e.g.
+`DrawTexturePro` with source/dest/origin/rotation/tint,
+`DrawCircleSector` with angles and segments, `DrawRectanglePro` with
+origin/rotation). That is **225 public commands**, including:
 
-- **Tipos e enums**: `Color`, `Vector2/3/4`, `Rectangle`, `Camera2D`,
+- **Types and enums**: `Color`, `Vector2/3/4`, `Rectangle`, `Camera2D`,
   `Camera3D`, `Texture2D`, `RenderTexture2D`, `Image`, `Font`, `Ray`,
-  `BoundingBox`, `KEY_*`, `MOUSE_BUTTON_*`, `FLAG_*`, cores padrão
+  `BoundingBox`, `KEY_*`, `MOUSE_BUTTON_*`, `FLAG_*`, default colors
   (`RAYWHITE`, `MAROON`, ...).
-- **Janela/core**: `InitWindow`, `CloseWindow`, `WindowShouldClose`,
-  estados da janela, fullscreen/borderless, monitores, clipboard,
-  cursor, `SetTargetFPS`, `GetFrameTime`, `GetTime`, `GetFPS`,
+- **Window/core**: `InitWindow`, `CloseWindow`, `WindowShouldClose`,
+  window states, fullscreen/borderless, monitors, clipboard, cursor,
+  `SetTargetFPS`, `GetFrameTime`, `GetTime`, `GetFPS`,
   `TakeScreenshot`.
-- **Desenho core**: `ClearBackground`, `BeginDrawing`/`EndDrawing`,
+- **Core drawing**: `ClearBackground`, `BeginDrawing`/`EndDrawing`,
   `BeginMode2D`, `BeginMode3D`, `BeginTextureMode`, `BeginScissorMode`,
   `BeginBlendMode`.
-- **Entrada**: teclado (pressed/down/released/repeat, `GetKeyPressed`,
-  `GetCharPressed`), mouse (botões, posição, delta, roda, cursor),
-  toque e gamepad básico.
-- **Formas 2D**: pixel, linhas (incl. Bézier), círculo/setor/anel/
-  elipse, retângulo (gradientes, arredondado, Pro), triângulo/fan/strip,
-  polígono — e as colisões 2D (`CheckCollision*`, `GetCollisionRec`).
-- **Texto**: `DrawText`, `DrawTextEx`, `DrawTextPro`, `MeasureText`,
+- **Input**: keyboard (pressed/down/released/repeat, `GetKeyPressed`,
+  `GetCharPressed`), mouse (buttons, position, delta, wheel, cursor),
+  touch and basic gamepad.
+- **2D shapes**: pixel, lines (including Bezier), circle/sector/ring/
+  ellipse, rectangle (gradients, rounded, Pro), triangle/fan/strip,
+  polygon — and the 2D collisions (`CheckCollision*`,
+  `GetCollisionRec`).
+- **Text**: `DrawText`, `DrawTextEx`, `DrawTextPro`, `MeasureText`,
   `MeasureTextEx`, `LoadFont`, `LoadFontEx`, `GetFontDefault`, `DrawFPS`.
-  A fonte padrão vem do sistema (busca por plataforma) rasterizada com
-  stb_truetype; sem fonte do sistema, usa uma fonte bitmap 3x5 embutida.
-- **Texturas/imagens**: `LoadImage` (PNG/JPG/BMP/... via stb_image),
+  The default font comes from the system (per-platform search)
+  rasterized with stb_truetype; with no system font, it uses a built-in
+  3x5 bitmap font.
+- **Textures/images**: `LoadImage` (PNG/JPG/BMP/... via stb_image),
   `GenImageColor`/`GenImageChecked`/`GenImageGradientLinear`,
   `LoadTexture`, `DrawTexture`/`V`/`Ex`/`Rec`/`Pro`,
   `SetTextureFilter`/`Wrap`, `LoadRenderTexture`.
-- **3D básico**: `DrawLine3D`, `DrawPoint3D`, `DrawCircle3D`,
+- **Basic 3D**: `DrawLine3D`, `DrawPoint3D`, `DrawCircle3D`,
   `DrawTriangle3D`, `DrawCube`, `DrawSphere`, `DrawCylinder`,
-  `DrawPlane`, `DrawRay`, `DrawGrid` (e variantes Wires/Ex),
+  `DrawPlane`, `DrawRay`, `DrawGrid` (and Wires/Ex variants),
   `UpdateCamera`, `UpdateCameraPro`, `GetWorldToScreen`,
   `GetScreenToWorldRay`.
 
-### Ainda não implementado
+### Not implemented yet
 
-Shaders customizados (`BeginShaderMode`), modelos 3D
-(`LoadModel`/`DrawModel`, meshes, materiais, animações), áudio
-(`InitAudioDevice`, sons, música), splines, gestos, `DrawBillboard`,
-`DrawTextureNPatch`, manipulação de imagens (`ImageResize`,
-`ImageDraw*` etc.), arquivos/texto utilitários e VR. A ideia é crescer
-comando a comando, sempre completos.
+Custom shaders (`BeginShaderMode`), 3D models
+(`LoadModel`/`DrawModel`, meshes, materials, animations), audio
+(`InitAudioDevice`, sounds, music), splines, gestures, `DrawBillboard`,
+`DrawTextureNPatch`, image manipulation (`ImageResize`, `ImageDraw*`
+etc.), file/text utilities and VR. The plan is to grow command by
+command, always complete.
 
-## Como compilar
+## Building
 
-Pré-requisitos: **Nim ≥ 2.2**, os bindings
-[nim-lang/sdl3](https://github.com/nim-lang/sdl3) e a biblioteca nativa
-**SDL3** (≥ 3.2, com SDL_GPU) acessível em runtime — os bindings carregam
-`libSDL3.so` / `SDL3.dll` / `libSDL3.dylib` dinamicamente.
+Requirements: **Nim ≥ 2.2**, the
+[nim-lang/sdl3](https://github.com/nim-lang/sdl3) bindings and the native
+**SDL3** library (≥ 3.2, with SDL_GPU) reachable at runtime — the
+bindings load `libSDL3.so` / `SDL3.dll` / `libSDL3.dylib` dynamically.
 
 ```bash
 nimble install https://github.com/nim-lang/sdl3   # bindings
 nimble install https://github.com/vaguinerg/rayndl
 ```
 
-Para desenvolver a partir deste repositório, clone os bindings como
-irmão do repo (`../nim-sdl3`) — os `config.nims` já apontam para lá — e
-compile os exemplos:
+To develop from this repository, clone the bindings as a sibling of the
+repo (`../nim-sdl3`) — the `config.nims` files already point there — and
+build the examples:
 
 ```bash
 nim c -d:release -o:build/examples/basic_window examples/basic_window.nim
 ```
 
-### Linux (X11 e Wayland)
+### Linux (X11 and Wayland)
 
-Instale o SDL3 da sua distribuição (ex.: `libsdl3-dev` nas distros
-recentes) ou compile do fonte:
+Install SDL3 from your distribution (e.g. `libsdl3-dev` on recent
+distros) or build it from source:
 
 ```bash
 git clone --depth 1 https://github.com/libsdl-org/SDL SDL3
@@ -150,14 +150,14 @@ cmake --build SDL3/build -j4
 LD_LIBRARY_PATH=$PWD/SDL3/build ./build/examples/basic_window
 ```
 
-O SDL escolhe X11 ou Wayland conforme a sessão (`SDL_VIDEODRIVER=x11` ou
-`wayland` força um deles). É preciso um driver Vulkan instalado
-(Mesa/RADV/ANV, NVIDIA ou Lavapipe para testes sem GPU).
+SDL picks X11 or Wayland according to the session (`SDL_VIDEODRIVER=x11`
+or `wayland` forces one). A Vulkan driver must be installed
+(Mesa/RADV/ANV, NVIDIA, or Lavapipe for GPU-less testing).
 
 ### Windows
 
-Compile o SDL3 com MinGW (ou baixe o pacote de desenvolvimento oficial) e
-coloque `SDL3.dll` ao lado do executável:
+Build SDL3 with MinGW (or download the official development package) and
+put `SDL3.dll` next to the executable:
 
 ```bash
 cmake -S SDL3 -B SDL3/build -G "MinGW Makefiles" \
@@ -176,84 +176,86 @@ nim c -d:release -o:build/examples/basic_window examples/basic_window.nim
 ./build/examples/basic_window
 ```
 
-O backend é Metal; os shaders MSL são compilados pelo SDL em runtime a
-partir da fonte embutida.
+The backend is Metal; the MSL shaders are compiled by SDL at runtime
+from the embedded source.
 
 ### Android
 
-APK de exemplo (arm64, sem Gradle) com `android/build.sh`. Requer JDK 17,
-Android SDK (platform 34, build-tools 34.0.0), NDK r27c, Nim, os bindings
-em `../nim-sdl3` e o fonte do SDL3 em `~/workspace/SDL3` (ou `$SDL3_SRC`):
+Example APK (arm64, no Gradle) via `android/build.sh`. Requires JDK 17,
+Android SDK (platform 34, build-tools 34.0.0), NDK r27c, Nim, the
+bindings at `../nim-sdl3` and the SDL3 source at `~/workspace/SDL3` (or
+`$SDL3_SRC`):
 
 ```bash
-android/build.sh            # gera build/android/rayndl-example.apk
+android/build.sh            # produces build/android/rayndl-example.apk
 ```
 
-O exemplo (`android/main.nim`) mostra a cena 3D com câmera orbital
-automática; arrastar o dedo orbita manualmente. Erros fatais aparecem em
-diálogo na tela e no log (`Android/data/com.carlos.rayndl/files/log.txt`),
-nunca fecham em silêncio.
+The example (`android/main.nim`) shows the 3D scene with an automatic
+orbital camera; dragging a finger orbits manually. Fatal errors show in
+an on-screen dialog and in the log
+(`Android/data/com.carlos.rayndl/files/log.txt`), never closing silently.
 
-## Exemplos
+## Examples
 
-Em `examples/`, limpos e no estilo dos exemplos C do raylib:
+In `examples/`, clean and in the style of raylib's C examples:
 `basic_window`, `input_keys`, `input_mouse`, `basic_shapes`, `basic_3d`
-(cubo + grid + câmera orbital) e `textures` (textura gerada girando +
-render texture).
+(cube + grid + orbital camera) and `textures` (rotating generated
+texture + render texture).
 
-## Testes
+## Tests
 
 ```bash
 nim c -r tests/test_rayndl.nim
 ```
 
-Asserts matemáticos/de colisão sempre rodam. Se houver GPU
-(Vulkan/Metal), o teste também desenha cenas 2D/3D e confere pixels
-(centro do círculo vermelho, fundo `RAYWHITE`, scissor, render texture,
-depth do cubo 3D) e salva `build/test_screenshot.png`. Sem GPU, ele
-imprime `SKIP` na parte visual em vez de fingir que testou.
+Math/collision asserts always run. If a GPU is available
+(Vulkan/Metal), the test also draws 2D/3D scenes and checks pixels (red
+circle center, `RAYWHITE` background, scissor, render texture, 3D cube
+depth) and saves `build/test_screenshot.png`. Without a GPU it prints
+`SKIP` for the visual part instead of pretending it tested.
 
-O CI (`.github/workflows/ci.yml`) compila exemplos e testes em Linux,
-Windows, macOS e gera o APK no job Android.
+CI (`.github/workflows/ci.yml`) builds examples and tests on Linux,
+Windows and macOS, and produces the APK in the Android job.
 
-## Limitações conhecidas
+## Known limitations
 
-- Sem shaders customizados, modelos 3D nem áudio nesta fase (ver acima).
-- A projeção é feita na CPU e os vértices vão em clip space; cores/UVs
-  são interpolados com correção de perspectiva pela GPU, mas não há
-  iluminação — os sólidos 3D usam sombreamento simples por face.
-- `ClearBackground` depois de já ter desenhado no mesmo segmento limpa a
-  cor com um quad em tela cheia, mas não limpa o depth nesse caso.
-- `GetMonitorPhysicalWidth/Height` são estimativas (~96 dpi): o SDL3 não
-  expõe o tamanho físico do monitor diretamente.
-- Triggers analógicos do gamepad (`GAMEPAD_BUTTON_LEFT_TRIGGER_2` etc.)
-  não são botões no SDL; use `GetGamepadAxisMovement` com
+- No custom shaders, 3D models or audio at this stage (see above).
+- Projection happens on the CPU and vertices go in clip space;
+  colors/UVs are interpolated with perspective correction by the GPU,
+  but there is no lighting — 3D solids use simple per-face shading.
+- `ClearBackground` after something was already drawn in the same
+  segment clears the color with a fullscreen quad, but does not clear
+  depth in that case.
+- `GetMonitorPhysicalWidth/Height` are estimates (~96 dpi): SDL3 does
+  not expose the monitor's physical size directly.
+- Analog gamepad triggers (`GAMEPAD_BUTTON_LEFT_TRIGGER_2` etc.) are
+  not buttons in SDL; use `GetGamepadAxisMovement` with
   `GAMEPAD_AXIS_LEFT_TRIGGER`/`RIGHT_TRIGGER`.
-- A fonte bitmap de fallback (sem fonte do sistema) só tem maiúsculas,
-  dígitos e pontuação básica.
+- The fallback bitmap font (no system font) only has uppercase, digits
+  and basic punctuation.
 
-## Estrutura
+## Layout
 
 ```
-src/rayndl.nim          API pública (re-exporta os módulos)
-src/rayndl/types.nim    tipos, enums e cores do raylib
+src/rayndl.nim          public API (re-exports the modules)
+src/rayndl/types.nim    raylib types, enums and colors
 src/rayndl/backend.nim  SDL_GPU: device, batching, pipelines, frame
-src/rayndl/window.nim   janela, tempo, modos de desenho, screenshot
-src/rayndl/input.nim    teclado, mouse, toque, gamepad
-src/rayndl/shapes.nim   formas 2D e colisões
-src/rayndl/textures.nim imagens e texturas (stb_image)
-src/rayndl/text.nim     fontes e texto (stb_truetype)
-src/rayndl/camera3d.nim primitivas 3D e câmera
-src/rayndl/shaders.nim  blobs de shader embutidos (gerado)
-src/rayndl/vendor/      stb_image, stb_image_write, stb_truetype (domínio público)
-shaders/                fontes GLSL/MSL/HLSL dos shaders
-tools/build_shaders.sh  regenera os blobs (glslc + dxc)
+src/rayndl/window.nim   window, timing, drawing modes, screenshot
+src/rayndl/input.nim    keyboard, mouse, touch, gamepad
+src/rayndl/shapes.nim   2D shapes and collisions
+src/rayndl/textures.nim images and textures (stb_image)
+src/rayndl/text.nim     fonts and text (stb_truetype)
+src/rayndl/camera3d.nim 3D primitives and camera
+src/rayndl/shaders.nim  embedded shader blobs (generated)
+src/rayndl/vendor/      stb_image, stb_image_write, stb_truetype (public domain)
+shaders/                GLSL/MSL/HLSL shader sources
+tools/build_shaders.sh  regenerates the blobs (glslc + dxc)
 examples/  tests/  android/
 ```
 
-## Licença
+## License
 
-MIT — veja [LICENSE](LICENSE). As bibliotecas stb vendorizadas são de
-domínio público (licenças nos próprios arquivos). O raylib é de Ramon
-Santamaria e contribuidores (zlib); o rayndl é uma reimplementação
-independente da API, sem código do raylib.
+MIT — see [LICENSE](LICENSE). The vendored stb libraries are public
+domain (licenses in the files themselves). raylib is by Ramon
+Santamaria and contributors (zlib); rayndl is an independent
+reimplementation of the API, with no raylib code.

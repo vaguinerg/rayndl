@@ -1,5 +1,5 @@
-## window.nim — janela, tempo, desenho core (Begin/End, modos, scissor,
-## blend), monitores, clipboard e screenshot. API igual a do raylib.
+## window.nim — window, timing, core drawing (Begin/End, modes, scissor,
+## blend), monitors, clipboard and screenshot. Same API as raylib.
 
 import std/math
 import ./types
@@ -82,7 +82,7 @@ proc applyWindowFlag(flag: uint32, on: bool) =
   of FLAG_WINDOW_TOPMOST.ord.uint32:
     discard setWindowAlwaysOnTop(sdlWindow, on)
   else:
-    discard # flags de criacao (MSAA, HIGHDPI...) valem no proximo InitWindow
+    discard # creation flags (MSAA, HIGHDPI...) apply on the next InitWindow
 
 proc SetWindowState*(flags: uint32) =
   for i in 0 ..< 32:
@@ -169,7 +169,7 @@ proc GetMonitorHeight*(monitor: int): int =
   let mode = getDesktopDisplayMode(displayAt(monitor))
   if mode == nil: 0 else: mode.h.int
 proc GetMonitorPhysicalWidth*(monitor: int): int =
-  ## SDL3 nao expoe tamanho fisico diretamente; estima pela escala.
+  ## SDL3 does not expose physical size directly; estimate from scale.
   let mode = getDesktopDisplayMode(displayAt(monitor))
   if mode == nil: 0 else: int(mode.w.float32 / 3.78'f32) # ~96dpi
 proc GetMonitorPhysicalHeight*(monitor: int): int =
@@ -200,7 +200,7 @@ proc GetClipboardText*(): string =
 proc SetConfigFlags*(flags: uint32) = configFlags = flags
 proc SetConfigFlags*(flags: ConfigFlags) = configFlags = flags.ord.uint32
 
-# -------------------------------------------------------------------- tempo
+# ------------------------------------------------------------------- timing
 proc SetTargetFPS*(fps: int) = targetFps = max(fps, 0)
 proc GetFrameTime*(): float32 = frameTime
 proc GetTime*(): float64 =
@@ -210,7 +210,7 @@ proc WaitTime*(seconds: float64) =
   if seconds > 0: delay((seconds * 1000).uint32)
 
 proc TakeScreenshot*(fileName: string) =
-  ## Dentro do frame: captura no EndDrawing. Fora: baixa o ultimo frame.
+  ## Inside the frame: captured at EndDrawing. Outside: last frame.
   if inFrame:
     screenshotPath = fileName
   else:
@@ -221,27 +221,27 @@ proc TakeScreenshot*(fileName: string) =
 proc LoadImageFromScreen*(): Image =
   if inFrame:
     screenshotToImage = true
-    Image() # preenchida no EndDrawing via GetScreenshotImage (extra)
+    Image() # filled at EndDrawing via GetScreenshotImage (extra)
   else:
     captureScreenImage()
 
 proc GetScreenshotImage*(): Image =
-  ## Extra do rayndl: imagem capturada por LoadImageFromScreen no frame.
+  ## rayndl extra: image captured by LoadImageFromScreen in the frame.
   screenshotImage
 
 proc GetGPUDriverName*(): string =
-  ## Extra do rayndl (fora do raylib): "vulkan", "metal", "direct3d12"...
+  ## rayndl extra (not in raylib): "vulkan", "metal", "direct3d12"...
   driverName
 
-# ------------------------------------------------------------- desenho core
+# ------------------------------------------------------------- core drawing
 proc ClearBackground*(color: Color) =
   var seg = addr curSegment()
   if seg.cmds.len == 0:
     seg.doClear = true
     seg.clearColor = color
   else:
-    # Ja desenhou algo neste segmento: limpa com um quad em tela cheia
-    # (o depth nao e limpo neste caso; ver README).
+    # Something was already drawn in this segment: clear with a fullscreen
+    # quad (depth is not cleared in this case; see README).
     let t = curTarget()
     batchBegin(pkTri)
     vertScreen(vec2(0, 0), color)
@@ -297,8 +297,8 @@ proc EndTextureMode*() =
     pushSegmentForTarget()
 
 proc BeginScissorMode*(x, y, width, height: int) =
-  ## Coordenadas em pixels da tela (como no raylib), convertidas para
-  ## pixels do alvo atual.
+  ## Coordinates in screen pixels (as in raylib), converted to pixels
+  ## of the current target.
   let t = curTarget()
   let sx = t.w.float32 / max(screenW, 1).float32
   let sy = t.h.float32 / max(screenH, 1).float32

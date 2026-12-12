@@ -1,4 +1,4 @@
-// SDL_GPU (D3D12): samplers de pixel shader em (t0/s0, space2).
+// SDL_GPU (D3D12): pixel shader samplers at (t0/s0, space2).
 Texture2D uTex : register(t0, space2);
 SamplerState uSampler : register(s0, space2);
 struct PSInput {

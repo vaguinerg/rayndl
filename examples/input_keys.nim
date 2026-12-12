@@ -1,4 +1,4 @@
-## input_keys — equivalente ao core_input_keys do raylib.
+## input_keys — equivalent to raylib's core_input_keys example.
 import rayndl
 
 proc run() =
@@ -12,7 +12,7 @@ proc run() =
     if IsKeyDown(KEY_DOWN): ballPosition.y += 2.0
     BeginDrawing()
     ClearBackground(RAYWHITE)
-    DrawText("Mova a bola com as setas do teclado", 10, 10, 20, DARKGRAY)
+    DrawText("Move the ball with the arrow keys", 10, 10, 20, DARKGRAY)
     DrawCircleV(ballPosition, 50, MAROON)
     EndDrawing()
   CloseWindow()
