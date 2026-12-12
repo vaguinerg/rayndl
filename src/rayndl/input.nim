@@ -1,11 +1,30 @@
-## input.nim — keyboard, mouse, touch and gamepad with the raylib API.
-## State is updated once per frame (pollEvents, called from
-## EndDrawing, as in raylib): IsKeyPressed applies to the next frame.
+## input.nim — keyboard, mouse, touch, gamepad and gestures with
+## the raylib API. State is updated once per frame (pollEvents,
+## called from EndDrawing, as in raylib): IsKeyPressed applies to
+## the next frame. PollInputEvents() (window.nim) polls manually
+## for custom frame control; EnableEventWaiting() makes the poll
+## block until at least one event arrives.
+##
+## The poll also feeds the gesture machine (gestures.nim: mouse as
+## one touch point, real touches as one/two points), registers
+## dropped files (coreutils IsFileDropped/LoadDroppedFiles) and
+## drives automation events (coreutils): one frame tick per poll,
+## recording of every translated input/window event while
+## recording, and a playback handler applying INPUT_* events to
+## this state (window.nim handles the WINDOW_*/ACTION_* events).
+##
+## Analog gamepad triggers also act as the
+## GAMEPAD_BUTTON_LEFT/RIGHT_TRIGGER_2 buttons, pressed while the
+## trigger axis is above 0.1 (as raylib's SDL platform does), with
+## consistent pressed/down/released/up transitions.
 
-import std/[math, tables, unicode]
+import std/[math, strutils, tables, unicode]
 import ./types
 import sdl3 except Color, GamepadButton, GamepadAxis, Texture, BlendMode, PixelFormat
 import ./backend
+import ./coreutils
+import ./gestures
+export gestures
 
 const MaxKeys = 512
 var
@@ -27,9 +46,26 @@ var
   cursorHiddenState: bool
   touches: seq[tuple[id: int64, pos: Vector2]]
   gamepads: seq[tuple[id: uint32, pad: Gamepad]]
-  gpPrev: Table[uint32, array[32, bool]]
-  gpCur: Table[uint32, array[32, bool]]
+  # Gamepad button state indexed by raylib GamepadButton (0..17),
+  # analog triggers included as buttons 10/12.
+  gpPrev: Table[uint32, array[18, bool]]
+  gpCur: Table[uint32, array[18, bool]]
+  gpAxisPrev: Table[uint32, array[6, float32]]
   cursors: Table[int, Cursor]
+  eventWaiting: bool
+  lastGestureRecorded: int
+  lastRecordedMousePos: Vector2
+  pendingTouchPositions: Table[int, Vector2]
+
+type VirtualGamepad = object
+  ## Automation playback gamepad: state injected by
+  ## PlayAutomationEvent, combined with any physical pad.
+  connected: bool
+  cur, prev: array[18, bool]   ## raylib GamepadButton index
+  axis: array[6, float32]      ## raylib GamepadAxis index
+  axisSet: array[6, bool]
+
+var virtualPads: Table[int, VirtualGamepad]
 
 proc raylibKeyToScancode(key: int): Scancode =
   case key
@@ -200,6 +236,46 @@ proc sdlButtonToRaylib(b: uint8): int =
   of BUTTON_X2: MOUSE_BUTTON_EXTRA.ord
   else: -1
 
+proc sdlGamepadButton(button: int): int =
+  ## raylib GamepadButton -> SDL_GamepadButton (-1 = no SDL button;
+  ## the analog triggers are axes in SDL, handled separately).
+  case button
+  of GAMEPAD_BUTTON_LEFT_FACE_UP.ord: GAMEPAD_BUTTON_DPAD_UP.ord
+  of GAMEPAD_BUTTON_LEFT_FACE_RIGHT.ord: GAMEPAD_BUTTON_DPAD_RIGHT.ord
+  of GAMEPAD_BUTTON_LEFT_FACE_DOWN.ord: GAMEPAD_BUTTON_DPAD_DOWN.ord
+  of GAMEPAD_BUTTON_LEFT_FACE_LEFT.ord: GAMEPAD_BUTTON_DPAD_LEFT.ord
+  of GAMEPAD_BUTTON_RIGHT_FACE_UP.ord: GAMEPAD_BUTTON_NORTH.ord
+  of GAMEPAD_BUTTON_RIGHT_FACE_RIGHT.ord: GAMEPAD_BUTTON_EAST.ord
+  of GAMEPAD_BUTTON_RIGHT_FACE_DOWN.ord: GAMEPAD_BUTTON_SOUTH.ord
+  of GAMEPAD_BUTTON_RIGHT_FACE_LEFT.ord: GAMEPAD_BUTTON_WEST.ord
+  of GAMEPAD_BUTTON_LEFT_TRIGGER_1.ord: GAMEPAD_BUTTON_LEFT_SHOULDER.ord
+  of GAMEPAD_BUTTON_RIGHT_TRIGGER_1.ord: GAMEPAD_BUTTON_RIGHT_SHOULDER.ord
+  of GAMEPAD_BUTTON_MIDDLE_LEFT.ord: GAMEPAD_BUTTON_BACK.ord
+  of GAMEPAD_BUTTON_MIDDLE.ord: GAMEPAD_BUTTON_GUIDE.ord
+  of GAMEPAD_BUTTON_MIDDLE_RIGHT.ord: GAMEPAD_BUTTON_START.ord
+  of GAMEPAD_BUTTON_LEFT_THUMB.ord: GAMEPAD_BUTTON_LEFT_STICK.ord
+  of GAMEPAD_BUTTON_RIGHT_THUMB.ord: GAMEPAD_BUTTON_RIGHT_STICK.ord
+  else: -1
+
+const TriggerButtonThreshold = 0.1'f32
+  ## Analog trigger axis value (SDL normalized 0..1) above which
+  ## GAMEPAD_BUTTON_LEFT/RIGHT_TRIGGER_2 counts as pressed, matching
+  ## raylib's SDL platform (axis > 0.1 of full travel).
+
+proc gamepadAxisValue(pad: Gamepad, axis: int): float32 =
+  ## raylib axis value: sticks in [-1..1], triggers in [-1..1]
+  ## with rest at -1 (SDL trigger axes are [0..1]).
+  let sdlAxis = case axis
+    of 0: sdl3.GAMEPAD_AXIS_LEFTX
+    of 1: sdl3.GAMEPAD_AXIS_LEFTY
+    of 2: sdl3.GAMEPAD_AXIS_RIGHTX
+    of 3: sdl3.GAMEPAD_AXIS_RIGHTY
+    of 4: sdl3.GAMEPAD_AXIS_LEFT_TRIGGER
+    of 5: sdl3.GAMEPAD_AXIS_RIGHT_TRIGGER
+    else: return 0
+  let v = getGamepadAxisNormalized(pad, sdlAxis)
+  if axis >= 4: v * 2 - 1 else: v
+
 proc refreshGamepads() =
   var count: cint
   let ids = getGamepads(count)
@@ -216,22 +292,227 @@ proc refreshGamepads() =
         if pad != nil:
           gamepads.add (id, pad)
           logMsg("gamepad connected: " & $getGamepadName(pad))
+          recordAutomationEvent(INPUT_GAMEPAD_CONNECT,
+                                gamepads.len - 1)
     sdlFree(ids)
   var i = 0
   while i < gamepads.len:
     if gamepads[i].id notin seen:
+      recordAutomationEvent(INPUT_GAMEPAD_DISCONNECT, i)
       closeGamepad(gamepads[i].pad)
+      gpPrev.del(gamepads[i].id)
+      gpCur.del(gamepads[i].id)
+      gpAxisPrev.del(gamepads[i].id)
       gamepads.delete(i)
     else:
       inc i
-  for g in gamepads:
+  for index, g in gamepads:
     gpPrev[g.id] = gpCur.getOrDefault(g.id)
-    var cur: array[32, bool]
-    for b in 0 ..< GAMEPAD_BUTTON_COUNT.ord:
-      cur[b] = getGamepadButton(g.pad, sdl3.GamepadButton(b))
+    var cur: array[18, bool]
+    for b in 1 .. GAMEPAD_BUTTON_RIGHT_THUMB.ord:
+      let sdlButton = sdlGamepadButton(b)
+      if sdlButton >= 0:
+        cur[b] = getGamepadButton(g.pad, sdl3.GamepadButton(sdlButton))
+    # Analog triggers as buttons (threshold on the axis).
+    cur[GAMEPAD_BUTTON_LEFT_TRIGGER_2.ord] =
+      getGamepadAxisNormalized(g.pad, sdl3.GAMEPAD_AXIS_LEFT_TRIGGER) >
+        TriggerButtonThreshold
+    cur[GAMEPAD_BUTTON_RIGHT_TRIGGER_2.ord] =
+      getGamepadAxisNormalized(g.pad, sdl3.GAMEPAD_AXIS_RIGHT_TRIGGER) >
+        TriggerButtonThreshold
     gpCur[g.id] = cur
+    # Automation recording: button transitions and axis motion.
+    let prev = gpPrev[g.id]
+    for b in 1 .. GAMEPAD_BUTTON_RIGHT_THUMB.ord:
+      if cur[b] and not prev[b]:
+        recordAutomationEvent(INPUT_GAMEPAD_BUTTON_DOWN, index, b)
+      elif prev[b] and not cur[b]:
+        recordAutomationEvent(INPUT_GAMEPAD_BUTTON_UP, index, b)
+    var axisPrev = gpAxisPrev.getOrDefault(g.id)
+    for axis in 0 .. 5:
+      let value = gamepadAxisValue(g.pad, axis)
+      if abs(value - axisPrev[axis]) > 1.0'f32 / 32768.0'f32:
+        recordAutomationEvent(INPUT_GAMEPAD_AXIS_MOTION, index, axis,
+                              int(value * 32768))
+        axisPrev[axis] = value
+    gpAxisPrev[g.id] = axisPrev
 
-proc pollEvents*() =
+proc EnableEventWaiting*() =
+  ## Enable waiting for events on EndDrawing(), no automatic event
+  ## polling: the poll blocks until at least one event arrives
+  ## (useful for mostly-static apps to save CPU).
+  eventWaiting = true
+
+proc DisableEventWaiting*() =
+  ## Disable waiting for events on EndDrawing(), automatic events
+  ## polling (the default).
+  eventWaiting = false
+
+proc normalizedPoint(pos: Vector2): Vector2 =
+  ## Gesture positions are normalized to the screen size.
+  vec2(pos.x / max(screenW, 1).float32,
+       pos.y / max(screenH, 1).float32)
+
+proc feedMouseGesture(action: TouchAction, pos: Vector2) =
+  ## Mouse as a single touch point for gestures, unless real
+  ## touches are active (then they own the gesture machine).
+  if touches.len == 0:
+    processGestureEvent(action, [normalizedPoint(pos)])
+
+proc feedTouchGesture(action: TouchAction) =
+  ## Real touches: one point for tap/hold/drag/swipe, two for
+  ## pinch. Extra points are not processed (as in rgestures.h).
+  var points: seq[Vector2]
+  for t in touches:
+    points.add normalizedPoint(t.pos)
+  if points.len > 0:
+    processGestureEvent(action, points)
+
+proc handleEvent(e: Event) =
+  case e.type
+  of EVENT_QUIT, EVENT_WINDOW_CLOSE_REQUESTED:
+    shouldClose = true
+    recordAutomationEvent(WINDOW_CLOSE)
+  of EVENT_DID_ENTER_BACKGROUND:
+    foreground = false
+  of EVENT_DID_ENTER_FOREGROUND:
+    foreground = true
+  of EVENT_WINDOW_RESIZED, EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+    resizedFlag = true
+    var w, h: cint
+    if sdlWindow != nil and getWindowSize(sdlWindow, w, h):
+      recordAutomationEvent(WINDOW_RESIZE, w.int, h.int)
+  of EVENT_WINDOW_MAXIMIZED:
+    recordAutomationEvent(WINDOW_MAXIMIZE)
+  of EVENT_WINDOW_MINIMIZED:
+    recordAutomationEvent(WINDOW_MINIMIZE)
+  of EVENT_WINDOW_MOUSE_ENTER:
+    cursorOnScreen = true
+  of EVENT_WINDOW_MOUSE_LEAVE:
+    cursorOnScreen = false
+  of EVENT_DROP_BEGIN:
+    clearDroppedFiles()
+  of EVENT_DROP_FILE:
+    if e.drop.data != nil:
+      registerDroppedFile($e.drop.data)
+  of EVENT_KEY_DOWN:
+    let k = scancodeToRaylibKey(e.key.scancode)
+    if k > 0 and k < MaxKeys:
+      if e.key.repeat:
+        keysRepeat[k] = true
+      elif not keysDown[k]:
+        keysPressed[k] = true
+        keyQueue.add k
+        recordAutomationEvent(INPUT_KEY_DOWN, k)
+      keysDown[k] = true
+      if k == exitKey:
+        shouldClose = true
+        recordAutomationEvent(WINDOW_CLOSE)
+  of EVENT_KEY_UP:
+    let k = scancodeToRaylibKey(e.key.scancode)
+    if k > 0 and k < MaxKeys:
+      if keysDown[k]:
+        recordAutomationEvent(INPUT_KEY_UP, k)
+      keysDown[k] = false
+      keysReleased[k] = true
+  of EVENT_TEXT_INPUT:
+    if e.text.text != nil:
+      for rune in ($e.text.text).runes:
+        charQueue.add rune.int
+  of EVENT_MOUSE_MOTION:
+    mousePos = vec2(e.motion.x, e.motion.y)
+    mouseDelta.x += e.motion.xrel
+    mouseDelta.y += e.motion.yrel
+    cursorOnScreen = true
+    # Mouse position is recorded once per poll (coalesced in
+    # pollEventsInternal), not per motion event.
+    feedMouseGesture(TOUCH_ACTION_MOVE, mousePos)
+  of EVENT_MOUSE_BUTTON_DOWN:
+    let b = sdlButtonToRaylib(e.button.button)
+    mousePos = vec2(e.button.x, e.button.y)
+    if b >= 0:
+      if not mouseDown[b]:
+        mousePressed[b] = true
+        recordAutomationEvent(INPUT_MOUSE_BUTTON_DOWN, b)
+      mouseDown[b] = true
+    feedMouseGesture(TOUCH_ACTION_DOWN, mousePos)
+  of EVENT_MOUSE_BUTTON_UP:
+    let b = sdlButtonToRaylib(e.button.button)
+    mousePos = vec2(e.button.x, e.button.y)
+    if b >= 0:
+      if mouseDown[b]:
+        recordAutomationEvent(INPUT_MOUSE_BUTTON_UP, b)
+      mouseDown[b] = false
+      mouseReleased[b] = true
+    feedMouseGesture(TOUCH_ACTION_UP, mousePos)
+  of EVENT_MOUSE_WHEEL:
+    mouseWheel.x += e.wheel.x
+    mouseWheel.y += e.wheel.y
+    recordAutomationEvent(INPUT_MOUSE_WHEEL_MOTION,
+                          int(e.wheel.x), int(e.wheel.y))
+  of EVENT_FINGER_DOWN:
+    let pos = vec2(e.tfinger.x * screenW.float32,
+                   e.tfinger.y * screenH.float32)
+    var found = false
+    for t in touches.mitems:
+      if t.id == e.tfinger.fingerID.int64:
+        t.pos = pos; found = true
+    if not found:
+      touches.add (e.tfinger.fingerID.int64, pos)
+    recordAutomationEvent(INPUT_TOUCH_DOWN,
+                          e.tfinger.fingerID.int)
+    pendingTouchPositions[e.tfinger.fingerID.int] = pos
+    feedTouchGesture(TOUCH_ACTION_DOWN)
+  of EVENT_FINGER_MOTION:
+    let pos = vec2(e.tfinger.x * screenW.float32,
+                   e.tfinger.y * screenH.float32)
+    var found = false
+    for t in touches.mitems:
+      if t.id == e.tfinger.fingerID.int64:
+        t.pos = pos; found = true
+    if not found:
+      touches.add (e.tfinger.fingerID.int64, pos)
+    pendingTouchPositions[e.tfinger.fingerID.int] = pos
+    feedTouchGesture(TOUCH_ACTION_MOVE)
+  of EVENT_FINGER_UP, EVENT_FINGER_CANCELED:
+    # Feed the gesture machine before removing the point, so a
+    # two-point pinch ends as a two-point up (GESTURE_NONE) and a
+    # one-point release can become a swipe. The lifted point's
+    # final position comes from this event.
+    let upPos = vec2(e.tfinger.x * screenW.float32,
+                     e.tfinger.y * screenH.float32)
+    for t in touches.mitems:
+      if t.id == e.tfinger.fingerID.int64:
+        t.pos = upPos
+    let action = if e.type == EVENT_FINGER_CANCELED:
+                   TOUCH_ACTION_CANCEL
+                 else:
+                   TOUCH_ACTION_UP
+    if touches.len > 0:
+      feedTouchGesture(action)
+    if e.tfinger.fingerID.int in pendingTouchPositions:
+      let pos = pendingTouchPositions[e.tfinger.fingerID.int]
+      recordAutomationEvent(INPUT_TOUCH_POSITION,
+                            e.tfinger.fingerID.int,
+                            int(pos.x), int(pos.y))
+      pendingTouchPositions.del(e.tfinger.fingerID.int)
+    var i = 0
+    while i < touches.len:
+      if touches[i].id == e.tfinger.fingerID.int64:
+        touches.delete(i)
+      else:
+        inc i
+    recordAutomationEvent(INPUT_TOUCH_UP, e.tfinger.fingerID.int)
+  else:
+    discard
+
+proc pollEventsInternal*(waitForEvent: bool) =
+  ## Internal poll: update gestures, reset per-frame pressed/
+  ## released state, drain SDL events, refresh gamepads and tick
+  ## the automation frame counter. With `waitForEvent` (and a
+  ## window), blocks until at least one event arrives first.
+  updateGestures()
+  automationFrameTick()
   for i in 0 ..< MaxKeys:
     keysPressed[i] = false
     keysReleased[i] = false
@@ -242,80 +523,36 @@ proc pollEvents*() =
   mouseDelta = vec2(0, 0)
   mouseWheel = vec2(0, 0)
   resizedFlag = false
+  for index in virtualPads.keys:
+    virtualPads[index].prev = virtualPads[index].cur
   var e: Event
+  if waitForEvent and ready and sdlWindow != nil:
+    if waitEvent(e):
+      handleEvent(e)
   while pollEvent(e):
-    case e.type
-    of EVENT_QUIT, EVENT_WINDOW_CLOSE_REQUESTED:
-      shouldClose = true
-    of EVENT_DID_ENTER_BACKGROUND:
-      foreground = false
-    of EVENT_DID_ENTER_FOREGROUND:
-      foreground = true
-    of EVENT_WINDOW_RESIZED, EVENT_WINDOW_PIXEL_SIZE_CHANGED:
-      resizedFlag = true
-    of EVENT_WINDOW_MOUSE_ENTER:
-      cursorOnScreen = true
-    of EVENT_WINDOW_MOUSE_LEAVE:
-      cursorOnScreen = false
-    of EVENT_KEY_DOWN:
-      let k = scancodeToRaylibKey(e.key.scancode)
-      if k > 0 and k < MaxKeys:
-        if e.key.repeat:
-          keysRepeat[k] = true
-        elif not keysDown[k]:
-          keysPressed[k] = true
-          keyQueue.add k
-        keysDown[k] = true
-        if k == exitKey:
-          shouldClose = true
-    of EVENT_KEY_UP:
-      let k = scancodeToRaylibKey(e.key.scancode)
-      if k > 0 and k < MaxKeys:
-        keysDown[k] = false
-        keysReleased[k] = true
-    of EVENT_TEXT_INPUT:
-      if e.text.text != nil:
-        for rune in ($e.text.text).runes:
-          charQueue.add rune.int
-    of EVENT_MOUSE_MOTION:
-      mousePos = vec2(e.motion.x, e.motion.y)
-      mouseDelta.x += e.motion.xrel
-      mouseDelta.y += e.motion.yrel
-      cursorOnScreen = true
-    of EVENT_MOUSE_BUTTON_DOWN:
-      let b = sdlButtonToRaylib(e.button.button)
-      mousePos = vec2(e.button.x, e.button.y)
-      if b >= 0:
-        if not mouseDown[b]: mousePressed[b] = true
-        mouseDown[b] = true
-    of EVENT_MOUSE_BUTTON_UP:
-      let b = sdlButtonToRaylib(e.button.button)
-      mousePos = vec2(e.button.x, e.button.y)
-      if b >= 0:
-        mouseDown[b] = false
-        mouseReleased[b] = true
-    of EVENT_MOUSE_WHEEL:
-      mouseWheel.x += e.wheel.x
-      mouseWheel.y += e.wheel.y
-    of EVENT_FINGER_DOWN, EVENT_FINGER_MOTION:
-      let pos = vec2(e.tfinger.x * screenW.float32,
-                     e.tfinger.y * screenH.float32)
-      var found = false
-      for t in touches.mitems:
-        if t.id == e.tfinger.fingerID.int64:
-          t.pos = pos; found = true
-      if not found:
-        touches.add (e.tfinger.fingerID.int64, pos)
-    of EVENT_FINGER_UP, EVENT_FINGER_CANCELED:
-      var i = 0
-      while i < touches.len:
-        if touches[i].id == e.tfinger.fingerID.int64:
-          touches.delete(i)
-        else:
-          inc i
-    else:
-      discard
+    handleEvent(e)
+  # Automation recording: coalesced mouse/touch positions, once
+  # per poll when they changed.
+  if mousePos != lastRecordedMousePos:
+    recordAutomationEvent(INPUT_MOUSE_POSITION,
+                          int(mousePos.x), int(mousePos.y))
+    lastRecordedMousePos = mousePos
+  for id, pos in pendingTouchPositions:
+    recordAutomationEvent(INPUT_TOUCH_POSITION, id,
+                          int(pos.x), int(pos.y))
+  pendingTouchPositions.clear()
   refreshGamepads()
+  # Automation recording: gesture changes (once per change, not
+  # every frame like raylib's snapshot recorder).
+  let gesture = currentGesture()
+  if gesture != GESTURE_NONE.ord and gesture != lastGestureRecorded:
+    recordAutomationEvent(INPUT_GESTURE, gesture)
+  lastGestureRecorded = gesture
+
+proc pollEvents*() =
+  ## Internal: poll input events (EndDrawing / PollInputEvents),
+  ## honouring EnableEventWaiting.
+  pollEventsInternal(eventWaiting)
 
 # ----------------------------------------------------------------- keyboard
 proc IsKeyPressed*(key: int): bool =
@@ -426,67 +663,208 @@ proc padAt(gamepad: int): tuple[id: uint32, pad: Gamepad] =
   if gamepad >= 0 and gamepad < gamepads.len: gamepads[gamepad]
   else: (0'u32, nil)
 
-proc sdlGamepadButton(button: int): int =
-  ## raylib GamepadButton -> SDL_GamepadButton (-1 = no equivalent).
-  case button
-  of GAMEPAD_BUTTON_LEFT_FACE_UP.ord: GAMEPAD_BUTTON_DPAD_UP.ord
-  of GAMEPAD_BUTTON_LEFT_FACE_RIGHT.ord: GAMEPAD_BUTTON_DPAD_RIGHT.ord
-  of GAMEPAD_BUTTON_LEFT_FACE_DOWN.ord: GAMEPAD_BUTTON_DPAD_DOWN.ord
-  of GAMEPAD_BUTTON_LEFT_FACE_LEFT.ord: GAMEPAD_BUTTON_DPAD_LEFT.ord
-  of GAMEPAD_BUTTON_RIGHT_FACE_UP.ord: GAMEPAD_BUTTON_NORTH.ord
-  of GAMEPAD_BUTTON_RIGHT_FACE_RIGHT.ord: GAMEPAD_BUTTON_EAST.ord
-  of GAMEPAD_BUTTON_RIGHT_FACE_DOWN.ord: GAMEPAD_BUTTON_SOUTH.ord
-  of GAMEPAD_BUTTON_RIGHT_FACE_LEFT.ord: GAMEPAD_BUTTON_WEST.ord
-  of GAMEPAD_BUTTON_LEFT_TRIGGER_1.ord: GAMEPAD_BUTTON_LEFT_SHOULDER.ord
-  of GAMEPAD_BUTTON_RIGHT_TRIGGER_1.ord: GAMEPAD_BUTTON_RIGHT_SHOULDER.ord
-  of GAMEPAD_BUTTON_MIDDLE_LEFT.ord: GAMEPAD_BUTTON_BACK.ord
-  of GAMEPAD_BUTTON_MIDDLE.ord: GAMEPAD_BUTTON_GUIDE.ord
-  of GAMEPAD_BUTTON_MIDDLE_RIGHT.ord: GAMEPAD_BUTTON_START.ord
-  of GAMEPAD_BUTTON_LEFT_THUMB.ord: GAMEPAD_BUTTON_LEFT_STICK.ord
-  of GAMEPAD_BUTTON_RIGHT_THUMB.ord: GAMEPAD_BUTTON_RIGHT_STICK.ord
-  else: -1 # analog triggers (LT2/RT2) are not buttons in SDL
+proc virtualPad(gamepad: int): VirtualGamepad =
+  virtualPads.getOrDefault(gamepad)
 
-proc IsGamepadAvailable*(gamepad: int): bool = padAt(gamepad).pad != nil
+proc gamepadButtonState(gamepad, button: int):
+    tuple[cur, prev: bool] =
+  ## Combined physical + automation-virtual button state.
+  if button < 0 or button >= 18:
+    return (false, false)
+  let (id, pad) = padAt(gamepad)
+  if pad != nil:
+    result.cur = gpCur.getOrDefault(id)[button]
+    result.prev = gpPrev.getOrDefault(id)[button]
+  let virtual = virtualPad(gamepad)
+  result.cur = result.cur or virtual.cur[button]
+  result.prev = result.prev or virtual.prev[button]
+
+proc IsGamepadAvailable*(gamepad: int): bool =
+  ## Check if a gamepad is available (physical, or injected by
+  ## automation playback).
+  padAt(gamepad).pad != nil or virtualPad(gamepad).connected
 proc GetGamepadName*(gamepad: int): string =
+  ## Get gamepad internal name id.
   let p = padAt(gamepad).pad
-  if p != nil: result = $getGamepadName(p)
+  if p != nil:
+    result = $getGamepadName(p)
+  elif virtualPad(gamepad).connected:
+    result = "Automation Gamepad"
 proc IsGamepadButtonPressed*(gamepad, button: int): bool =
-  let (id, pad) = padAt(gamepad)
-  let b = sdlGamepadButton(button)
-  pad != nil and b >= 0 and gpCur.getOrDefault(id)[b] and
-    not gpPrev.getOrDefault(id)[b]
+  ## Check if a gamepad button has been pressed once. The analog
+  ## triggers count as GAMEPAD_BUTTON_LEFT/RIGHT_TRIGGER_2 while
+  ## pulled past 0.1 of their travel.
+  let state = gamepadButtonState(gamepad, button)
+  state.cur and not state.prev
+proc IsGamepadButtonPressed*(gamepad: int,
+                             button: GamepadButton): bool =
+  IsGamepadButtonPressed(gamepad, button.ord)
 proc IsGamepadButtonDown*(gamepad, button: int): bool =
-  let (id, pad) = padAt(gamepad)
-  let b = sdlGamepadButton(button)
-  pad != nil and b >= 0 and gpCur.getOrDefault(id)[b]
+  ## Check if a gamepad button is being pressed.
+  gamepadButtonState(gamepad, button).cur
+proc IsGamepadButtonDown*(gamepad: int, button: GamepadButton): bool =
+  IsGamepadButtonDown(gamepad, button.ord)
 proc IsGamepadButtonReleased*(gamepad, button: int): bool =
-  let (id, pad) = padAt(gamepad)
-  let b = sdlGamepadButton(button)
-  pad != nil and b >= 0 and not gpCur.getOrDefault(id)[b] and
-    gpPrev.getOrDefault(id)[b]
+  ## Check if a gamepad button has been released once.
+  let state = gamepadButtonState(gamepad, button)
+  not state.cur and state.prev
+proc IsGamepadButtonReleased*(gamepad: int,
+                              button: GamepadButton): bool =
+  IsGamepadButtonReleased(gamepad, button.ord)
 proc IsGamepadButtonUp*(gamepad, button: int): bool =
+  ## Check if a gamepad button is NOT being pressed.
   not IsGamepadButtonDown(gamepad, button)
+proc IsGamepadButtonUp*(gamepad: int, button: GamepadButton): bool =
+  IsGamepadButtonUp(gamepad, button.ord)
 proc GetGamepadButtonPressed*(): int =
-  for i in 0 ..< gamepads.len:
+  ## Get the last gamepad button pressed (GamepadButton value).
+  var highest = gamepads.len - 1
+  for index in virtualPads.keys:
+    highest = max(highest, index)
+  for i in 0 .. highest:
     for b in 1 .. GAMEPAD_BUTTON_RIGHT_THUMB.ord:
       if IsGamepadButtonPressed(i, b): return b
   GAMEPAD_BUTTON_UNKNOWN.ord
 proc GetGamepadAxisCount*(gamepad: int): int =
-  if padAt(gamepad).pad == nil: 0 else: 6
+  ## Get gamepad axis count.
+  if IsGamepadAvailable(gamepad): 6 else: 0
 proc GetGamepadAxisMovement*(gamepad, axis: int): float32 =
+  ## Get axis movement value for a gamepad axis. Sticks are in
+  ## [-1..1]; triggers are in [-1..1] with rest at -1.
+  if axis < 0 or axis > 5:
+    return 0
+  let virtual = virtualPad(gamepad)
+  if virtual.axisSet[axis]:
+    return virtual.axis[axis]
   let pad = padAt(gamepad).pad
-  if pad == nil: return 0
-  let sdlAxis = case axis
-    of 0: sdl3.GAMEPAD_AXIS_LEFTX
-    of 1: sdl3.GAMEPAD_AXIS_LEFTY
-    of 2: sdl3.GAMEPAD_AXIS_RIGHTX
-    of 3: sdl3.GAMEPAD_AXIS_RIGHTY
-    of 4: sdl3.GAMEPAD_AXIS_LEFT_TRIGGER
-    of 5: sdl3.GAMEPAD_AXIS_RIGHT_TRIGGER
-    else: return 0
-  let v = getGamepadAxisNormalized(pad, sdlAxis)
-  if axis >= 4:
-    # raylib: trigger in [-1..1] (rest = -1); SDL: [0..1].
-    v * 2 - 1
+  if pad == nil:
+    return if axis >= 4: -1.0'f32 else: 0
+  gamepadAxisValue(pad, axis)
+proc GetGamepadAxisMovement*(gamepad: int,
+                             axis: GamepadAxis): float32 =
+  GetGamepadAxisMovement(gamepad, axis.ord)
+
+proc SetGamepadMappings*(mappings: string): int =
+  ## Set internal gamepad mappings (SDL_GameControllerDB format).
+  ## Accepts one mapping or several newline-separated mappings
+  ## (e.g. the contents of gamecontrollerdb.txt); returns how many
+  ## were added/updated, or -1 when none could be parsed. Needs
+  ## the gamepad subsystem, i.e. call it after InitWindow.
+  result = -1
+  for line in mappings.splitLines():
+    let mapping = line.strip()
+    if mapping.len == 0 or mapping.startsWith("#"):
+      continue
+    let added = addGamepadMapping(mapping.cstring).int
+    if added >= 0:
+      if result < 0: result = 0
+      inc result
+    elif result < 0:
+      logMsg("SetGamepadMappings: SDL rejected a mapping: " &
+             $getError())
+
+proc SetGamepadVibration*(gamepad: int, leftMotor, rightMotor,
+                          duration: float32) =
+  ## Set gamepad vibration for both motors (duration in seconds,
+  ## clamped to raylib's 2 s maximum; motors in [0..1]). No-op
+  ## without a physical gamepad or with duration <= 0.
+  let pad = padAt(gamepad).pad
+  if pad == nil or duration <= 0:
+    return
+  let left = clamp(leftMotor, 0.0'f32, 1.0'f32)
+  let right = clamp(rightMotor, 0.0'f32, 1.0'f32)
+  let seconds = min(duration, 2.0'f32)
+  discard rumbleGamepad(pad, uint16(left * 65535.0'f32),
+                        uint16(right * 65535.0'f32),
+                        uint32(seconds * 1000.0'f32))
+
+# ------------------------------------------------- automation playback
+proc applyAutomationInputEvent(event: AutomationEvent) =
+  ## Playback handler for INPUT_* automation events: applies them
+  ## to the real keyboard/mouse/touch/gamepad/gesture state, so
+  ## IsKeyPressed, GetMousePosition etc. observe them. Play events
+  ## from the update part of the frame, as in raylib's example.
+  let p = event.params
+  case event.`type`
+  of INPUT_KEY_DOWN.ord:
+    if p[0] > 0 and p[0] < MaxKeys:
+      if not keysDown[p[0]]:
+        keysPressed[p[0]] = true
+        keyQueue.add p[0]
+      keysDown[p[0]] = true
+      if p[0] == exitKey:
+        shouldClose = true
+  of INPUT_KEY_PRESSED.ord:
+    if p[0] > 0 and p[0] < MaxKeys:
+      keysPressed[p[0]] = true
+      keysDown[p[0]] = true
+      keyQueue.add p[0]
+  of INPUT_KEY_UP.ord, INPUT_KEY_RELEASED.ord:
+    if p[0] > 0 and p[0] < MaxKeys:
+      if keysDown[p[0]]:
+        keysReleased[p[0]] = true
+      keysDown[p[0]] = false
+  of INPUT_MOUSE_BUTTON_DOWN.ord:
+    if p[0] >= 0 and p[0] < 8:
+      if not mouseDown[p[0]]:
+        mousePressed[p[0]] = true
+      mouseDown[p[0]] = true
+  of INPUT_MOUSE_BUTTON_UP.ord:
+    if p[0] >= 0 and p[0] < 8:
+      if mouseDown[p[0]]:
+        mouseReleased[p[0]] = true
+      mouseDown[p[0]] = false
+  of INPUT_MOUSE_POSITION.ord:
+    let newPos = vec2(p[0].float32, p[1].float32)
+    mouseDelta = mouseDelta + (newPos - mousePos)
+    mousePos = newPos
+    cursorOnScreen = true
+  of INPUT_MOUSE_WHEEL_MOTION.ord:
+    mouseWheel = vec2(p[0].float32, p[1].float32)
+  of INPUT_TOUCH_DOWN.ord:
+    var found = false
+    for t in touches:
+      if t.id == p[0].int64: found = true
+    if not found:
+      touches.add (p[0].int64, vec2(0, 0))
+  of INPUT_TOUCH_POSITION.ord:
+    var found = false
+    for t in touches.mitems:
+      if t.id == p[0].int64:
+        t.pos = vec2(p[1].float32, p[2].float32)
+        found = true
+    if not found:
+      touches.add (p[0].int64, vec2(p[1].float32, p[2].float32))
+  of INPUT_TOUCH_UP.ord:
+    var i = 0
+    while i < touches.len:
+      if touches[i].id == p[0].int64:
+        touches.delete(i)
+      else:
+        inc i
+  of INPUT_GAMEPAD_CONNECT.ord:
+    if p[0] >= 0:
+      virtualPads.mgetOrPut(p[0], VirtualGamepad()).connected = true
+  of INPUT_GAMEPAD_DISCONNECT.ord:
+    if p[0] >= 0 and p[0] in virtualPads:
+      virtualPads.del(p[0])
+  of INPUT_GAMEPAD_BUTTON_DOWN.ord:
+    if p[0] >= 0 and p[1] >= 0 and p[1] < 18:
+      virtualPads.mgetOrPut(p[0], VirtualGamepad()).connected = true
+      virtualPads.mgetOrPut(p[0], VirtualGamepad()).cur[p[1]] = true
+  of INPUT_GAMEPAD_BUTTON_UP.ord:
+    if p[0] >= 0 and p[1] >= 0 and p[1] < 18 and
+        p[0] in virtualPads:
+      virtualPads[p[0]].cur[p[1]] = false
+  of INPUT_GAMEPAD_AXIS_MOTION.ord:
+    if p[0] >= 0 and p[1] >= 0 and p[1] <= 5:
+      virtualPads.mgetOrPut(p[0], VirtualGamepad()).connected = true
+      virtualPads.mgetOrPut(p[0], VirtualGamepad()).axis[p[1]] =
+        p[2].float32 / 32768.0'f32
+      virtualPads.mgetOrPut(p[0], VirtualGamepad()).axisSet[p[1]] = true
+  of INPUT_GESTURE.ord:
+    setGestureCurrent(p[0])
   else:
-    v
+    discard # WINDOW_*/ACTION_* are handled in window.nim
+
+registerAutomationEventHandler(applyAutomationInputEvent)

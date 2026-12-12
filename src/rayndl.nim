@@ -23,8 +23,20 @@ import rayndl/shapes
 import rayndl/textures
 import rayndl/text
 import rayndl/camera3d
+import rayndl/raymath
+import rayndl/coreutils
+import rayndl/audio
+import rayndl/images
+import rayndl/textutils
+import rayndl/models
+import rayndl/customshaders
+import rayndl/vr
+import rayndl/rlgl
 
 export types, window, input, shapes, textures, text, camera3d
+export raymath, coreutils, audio, images, textutils, models
+export customshaders, vr, rlgl
+# gestures is re-exported through input (export gestures there)
 
 # ---------------------------------------------------------- colors (raylib)
 proc Fade*(color: Color, alpha: float32): Color =

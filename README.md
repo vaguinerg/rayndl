@@ -27,6 +27,35 @@ proc run() =
 rayndlMain: run()
 ```
 
+## API coverage: 100% of the raylib cheat sheet
+
+rayndl implements **every function in raylib 5.5's `raylib.h`,
+`rlgl.h` and `raymath.h`** — the full cheat sheet, not a subset:
+
+```
+$ python3 tools/check_api_coverage.py
+raylib+rlgl+raymath functions: 880
+implemented in rayndl: 880
+missing: 0
+raylib+rlgl+raymath types/enums: 83 (1 Nim builtin: bool)
+implemented in rayndl: 82
+missing types: 0
+enum values: 415
+missing enum values: 0
+```
+
+That is 581 raylib + 156 rlgl + 143 raymath functions (880 total), all 82 public types/enums (plus Nim's builtin
+`bool`) and all 415 enum values. The script compares the C headers
+(expected at `~/workspace/raylib-5.5/src`) against rayndl's exported
+Nim names and exits non-zero if anything is missing. C-to-Nim
+adaptations keep the same names with Nim types: `seq[...]`/`string`
+instead of malloc'd pointers and static buffers (so the `Unload*`
+commands simply clear the value), `var` parameters instead of
+out-pointers, and `bool` where C returns `int` 0/1. Each module's
+header comment documents its adaptations and any platform difference
+precisely; the real remaining limitations are listed at the end of
+this README.
+
 ## Why SDL_GPU instead of OpenGL?
 
 - raylib requires OpenGL on every platform. On modern Android and macOS
@@ -65,60 +94,62 @@ Backend details:
 | Linux (X11 and Wayland) | Vulkan | verified locally (X11 + Vulkan via SwiftShader, pixel tests); Wayland via SDL; CI |
 | Windows | Vulkan (D3D12 fallback) | CI |
 | macOS | Metal | CI |
-| Android (arm64) | Vulkan | example APK built; on-device test pending |
+| Android (arm64) | Vulkan | example APK built (3.3 MB, full library included); on-device test pending |
 
-## What is implemented (v0.1)
+## Modules
 
-Scope: the commands needed for raylib's basic examples, but every
-implemented command is **complete**, with all equivalent options (e.g.
-`DrawTexturePro` with source/dest/origin/rotation/tint,
-`DrawCircleSector` with angles and segments, `DrawRectanglePro` with
-origin/rotation). That is **228 public commands**, including:
+Everything is reachable through `import rayndl`; the modules below are
+also importable individually as `rayndl/<module>`.
 
-- **Types and enums**: `Color`, `Vector2/3/4`, `Rectangle`, `Camera2D`,
-  `Camera3D`, `Texture2D`, `RenderTexture2D`, `Image`, `Font`, `Ray`,
-  `BoundingBox`, `KEY_*`, `MOUSE_BUTTON_*`, `FLAG_*`, default colors
-  (`RAYWHITE`, `MAROON`, ...).
-- **Window/core**: `InitWindow`, `CloseWindow`, `WindowShouldClose`,
-  window states, fullscreen/borderless, monitors, clipboard, cursor,
-  `SetTargetFPS`, `GetFrameTime`, `GetTime`, `GetFPS`,
-  `TakeScreenshot`.
-- **Core drawing**: `ClearBackground`, `BeginDrawing`/`EndDrawing`,
-  `BeginMode2D`, `BeginMode3D`, `BeginTextureMode`, `BeginScissorMode`,
-  `BeginBlendMode`.
-- **Input**: keyboard (pressed/down/released/repeat, `GetKeyPressed`,
-  `GetCharPressed`), mouse (buttons, position, delta, wheel, cursor),
-  touch and basic gamepad.
-- **2D shapes**: pixel, lines (including Bezier), circle/sector/ring/
-  ellipse, rectangle (gradients, rounded, Pro), triangle/fan/strip,
-  polygon — and the 2D collisions (`CheckCollision*`,
-  `GetCollisionRec`).
-- **Text**: `DrawText`, `DrawTextEx`, `DrawTextPro`, `MeasureText`,
-  `MeasureTextEx`, `LoadFont`, `LoadFontEx`, `GetFontDefault`, `DrawFPS`.
-  The default font comes from the system (per-platform search)
-  rasterized with stb_truetype; with no system font, it uses a built-in
-  3x5 bitmap font.
-- **Textures/images**: `LoadImage` (PNG/JPG/BMP/... via stb_image),
-  `GenImageColor`/`GenImageChecked`/`GenImageGradientLinear`,
-  `LoadTexture`, `DrawTexture`/`V`/`Ex`/`Rec`/`Pro`,
-  `SetTextureFilter`/`Wrap`, `LoadRenderTexture`.
-- **Basic 3D**: `DrawLine3D`, `DrawPoint3D`, `DrawCircle3D`,
-  `DrawTriangle3D`, `DrawCube`, `DrawSphere`, `DrawCylinder`,
-  `DrawPlane`, `DrawRay`, `DrawGrid` (and Wires/Ex variants),
-  `UpdateCamera`, `UpdateCameraPro`, `GetWorldToScreen`,
-  `GetScreenToWorldRay`, plus the rlgl clip-plane commands
-  `rlSetClipPlanes`, `rlGetCullDistanceNear`, `rlGetCullDistanceFar`
-  (added for the 3D Nim SDL Vulkan Test project, which needed tighter
-  near/far planes to avoid z-fighting on its 80 m ground plane).
+| Module | Contents |
+|---|---|
+| `types` | raylib types, enums and default colors (`Color`, `Vector2/3/4`, `Camera2D/3D`, `KEY_*`, `FLAG_*`, ...) |
+| `window` | window/core, timing, monitors, clipboard, cursor, drawing modes (`BeginDrawing`, `BeginMode2D/3D`, texture/scissor/blend/shader modes), screenshot |
+| `input` | keyboard, mouse, touch, gamepad; re-exports `gestures` |
+| `gestures` | touch/mouse gesture detection (`GESTURE_TAP`, pinch, swipe, ...), faithful port of rgestures |
+| `shapes` | 2D shapes (lines, circles, rectangles, splines, polygons, NPatch via textures) and 2D collisions |
+| `images` | CPU images and colors: load/export, generation, manipulation, drawing into images, all uncompressed pixel formats |
+| `textures` | GPU textures, render textures, cubemaps, `DrawTexture*`, `DrawBillboard*` |
+| `text` | fonts and text (`DrawText*`, `MeasureText*`, `LoadFont*`, glyph atlases) |
+| `textutils` | the `Text*` string-management family (exact, no static-buffer truncation) |
+| `camera3d` | 3D primitives (`DrawCube`, `DrawSphere`, `DrawGrid`, ...), camera update, world/screen conversion |
+| `models` | meshes, materials, models, animations, 3D collisions; `GenMesh*`, `LoadModel`, `DrawModel*` |
+| `customshaders` | custom shaders (`LoadShader*`, `BeginShaderMode`, uniforms) and the rlgl blend-factor commands |
+| `audio` | audio device, sounds, music streaming, audio streams and processors |
+| `coreutils` | file system/paths, compression and encoding, hashes, random, `TraceLog`, dropped files, automation events |
+| `raymath` | the complete raymath API: scalar, Vector2/3/4, Matrix and Quaternion math |
+| `rlgl` | the complete rlgl API: immediate mode, render batches, vertex buffers/VAOs, textures, framebuffers, shaders and compute (SSBOs) on SDL_GPU |
+| `vr` | VR stereo simulator (`VrDeviceInfo`, `VrStereoConfig`, lens distortion pass) |
+| `backend` | internal SDL_GPU layer: device, batching, pipelines, frame |
+| `shaders` | embedded shader blobs (generated) |
 
-### Not implemented yet
+### Supported file formats
 
-Custom shaders (`BeginShaderMode`), 3D models
-(`LoadModel`/`DrawModel`, meshes, materials, animations), audio
-(`InitAudioDevice`, sounds, music), splines, gestures, `DrawBillboard`,
-`DrawTextureNPatch`, image manipulation (`ImageResize`, `ImageDraw*`
-etc.), file/text utilities and VR. The plan is to grow command by
-command, always complete.
+- **Models** (`LoadModel`, own parsers, no external libraries): OBJ
+  (+MTL), glTF 2.0 / GLB (JSON + binary buffers, skins and
+  animations), IQM (Inter-Quake Model v2), VOX (MagicaVoxel, incl.
+  scene graph) and M3D (Model3D ASCII and binary, incl.
+  zlib-compressed). Mesh generation (`GenMeshCube`, `GenMeshSphere`,
+  heightmaps, ...) and model animations are included.
+- **Audio** (`LoadSound`, `LoadMusicStream`, `LoadWave`): WAV, MP3,
+  OGG Vorbis, FLAC, XM and MOD, via the same vendored single-header
+  decoders raudio uses (dr_wav/dr_mp3/dr_flac, stb_vorbis, jar_xm,
+  jar_mod). Music is decoded incrementally into a ring buffer; sounds,
+  music and custom audio streams are mixed by rayndl's own software
+  mixer (float32 stereo at 48 kHz) on one SDL audio device stream,
+  with per-voice volume/pan/pitch and stream/mix processors.
+- **Images/textures**: PNG/JPG/BMP/TGA/GIF/HDR and more via stb_image;
+  export to PNG/BMP/TGA/JPG and as C code. Compressed textures
+  (DXT/BC, ASTC) upload raw when the GPU supports them (see
+  limitations for ETC/PVRT).
+- **Fonts**: TTF/OTF via stb_truetype (default, bitmap and SDF
+  generation), plus raylib's image/font-atlas formats. The default
+  font comes from the system (per-platform search); with no system
+  font it falls back to a built-in 8x8 bitmap font (printable ASCII).
+- **Shaders** (`LoadShader`/`LoadShaderFromMemory`): raylib-style GLSL
+  (see limitations), SPIR-V binary (`.spv`, uniforms reflected),
+  MSL source (macOS), DXIL binary and HLSL source via an external
+  `dxc`. rlgl compute shaders accept the same formats.
 
 ## Building
 
@@ -155,7 +186,7 @@ LD_LIBRARY_PATH=$PWD/SDL3/build ./build/examples/basic_window
 
 SDL picks X11 or Wayland according to the session (`SDL_VIDEODRIVER=x11`
 or `wayland` forces one). A Vulkan driver must be installed
-(Mesa/RADV/ANV, NVIDIA, or Lavapipe for GPU-less testing).
+(Mesa/RADV/ANV, NVIDIA, or Lavapipe/SwiftShader for GPU-less testing).
 
 ### Windows
 
@@ -180,7 +211,8 @@ nim c -d:release -o:build/examples/basic_window examples/basic_window.nim
 ```
 
 The backend is Metal; the MSL shaders are compiled by SDL at runtime
-from the embedded source.
+from the embedded source, and raylib-style GLSL shaders are transpiled
+to MSL at runtime.
 
 ### Android
 
@@ -197,68 +229,180 @@ The example (`android/main.nim`) shows the 3D scene with an automatic
 orbital camera; dragging a finger orbits manually. Fatal errors show in
 an on-screen dialog and in the log
 (`Android/data/com.carlos.rayndl/files/log.txt`), never closing silently.
+The full library (including the audio decoders) is compiled into
+`libmain.so`; the APK is about 3.3 MB, most of it `libSDL3.so`.
 
 ## Examples
 
 In `examples/`, clean and in the style of raylib's C examples:
 `basic_window`, `input_keys`, `input_mouse`, `basic_shapes`, `basic_3d`
-(cube + grid + orbital camera) and `textures` (rotating generated
-texture + render texture).
+(cube + grid + orbital camera), `textures` (rotating generated
+texture + render texture), `audio_sound` (loads `sound.wav`/`.mp3`/
+`.ogg`/`.flac` if present, otherwise plays a generated beep),
+`models_basic` (`GenMeshCube`/`GenMeshSphere` + `DrawModel`, or
+`LoadModel` for a file passed as argument) and `shaders_basic`
+(raylib-style GLSL fragment shader with a time uniform; degrades with
+a clear on-screen message when no GLSL compiler is available, see
+limitations). `nimble examples` builds all of them into
+`build/examples/`.
 
-## Tests
+## Tests and coverage
 
 ```bash
-nim c -r tests/test_rayndl.nim
+python3 tools/check_api_coverage.py   # 880/880 functions, types, enum values
+nim c -r tests/test_rayndl.nim        # one test file
 ```
 
-Math/collision asserts always run. If a GPU is available
-(Vulkan/Metal), the test also draws 2D/3D scenes and checks pixels (red
-circle center, `RAYWHITE` background, scissor, render texture, 3D cube
-depth) and saves `build/test_screenshot.png`. Without a GPU it prints
-`SKIP` for the visual part instead of pretending it tested.
+The suite is eleven files in `tests/` (`test_rayndl`, `test_raymath`,
+`test_coreutils`, `test_images`, `test_models`, `test_audio`,
+`test_shaders`, `test_rlgl`, `test_shapes`, `test_text`,
+`test_window_input`), 964 checks in total at the time of writing.
+Math/CPU asserts always run; with a GPU available (Vulkan/Metal) the
+tests also draw 2D/3D scenes and check pixels (depth, scissor, render
+texture, text, screenshot, custom shaders, rlgl compute, ...).
+Headless, for example with SwiftShader:
 
-CI (`.github/workflows/ci.yml`) builds examples and tests on Linux,
-Windows and macOS, and produces the APK in the Android job.
+```bash
+export LD_LIBRARY_PATH=$PWD/build/sdl-linux   # a local SDL3 build
+export VK_ICD_FILENAMES=/opt/meta-chromium/vk_swiftshader_icd.json
+export SDL_AUDIODRIVER=dummy                  # audio tests, no device
+for t in tests/test_*.nim; do
+  n=$(basename $t .nim)
+  nim c --hints:off -o:build/tests/$n $t && xvfb-run -a ./build/tests/$n
+done
+```
+
+Without a GPU the visual parts print `SKIP` instead of pretending they
+tested. CI (`.github/workflows/ci.yml`) builds examples and tests on
+Linux, Windows and macOS, and produces the APK in the Android job.
 
 ## Known limitations
 
-- No custom shaders, 3D models or audio at this stage (see above).
+These are platform limits of SDL_GPU/Vulkan/Metal, not missing API:
+every command exists and does the closest real equivalent, logging a
+clear error where no equivalent exists. Each module's header comment
+has the precise details.
+
+- **GLSL shaders on Vulkan need an external compiler.** SDL_GPU has no
+  GLSL compiler (Vulkan wants SPIR-V, Metal wants MSL, D3D12 wants
+  DXIL) and vendoring glslang would add several MB. rayndl transpiles
+  the documented raylib-style GLSL subset: on Metal to MSL source
+  (works everywhere the Metal backend runs), on D3D12 to HLSL plus an
+  external `dxc`, and on Vulkan to GLSL 450 compiled with an external
+  `glslc`/`glslangValidator` when one is found (`$RAYNDL_GLSLC`, PATH,
+  or the Android NDK shader-tools). That covers development machines;
+  on a device without a compiler (an Android phone) GLSL loading
+  fails with a logged error telling you to precompile to `.spv` at
+  build time and ship the binary — SPIR-V (and MSL/DXIL) shaders load
+  everywhere with no compiler. Unsupported GLSL constructs
+  (textureSize/texelFetch, sampler arrays, struct uniforms, dynamic
+  loop indexing of uniforms, vertex texture fetch; on Metal, helper
+  functions referencing uniforms/samplers) also fail with a clear
+  error instead of silently misrendering. The same policy applies to
+  rlgl GLSL compute shaders.
+- **ETC1/ETC2/PVRT compressed textures** have no SDL_GPU format and
+  fail with a logged error (id 0). DXT1/3/5 and ASTC upload raw as
+  BC1/2/3 / ASTC when the GPU supports them. CPU manipulation of
+  compressed image data is not supported (same as raylib).
+- **Anisotropic filtering degrades to trilinear** while the device is
+  created with the optional anisotropy feature disabled (for GPUs
+  like Mali-G68; SDL asserts if a sampler asks for anisotropy the
+  device was created without). `SetTextureFilter` and
+  `rlTextureParameters` probe the device and degrade gracefully.
+  Mirror-clamp wrap maps to mirrored repeat (SDL_GPU has no
+  mirror-clamp).
+- **rlgl multiple render targets and stencil**: framebuffers are
+  attachment sets rendered through the backend (color channel 0 +
+  depth; cubemap faces and mip levels are real render targets), but
+  `rlActiveDrawBuffers > 1` is recorded with only channel 0 rendered
+  (the backend pipeline has a single color target, so deferred
+  shaders writing several outputs do not work), and stencil
+  attachments are recorded but not rendered into (the depth format
+  has no stencil and rlgl exposes no stencil state). Binding an SSBO
+  for a *graphics* shader is likewise recorded but not visible to it
+  (compute passes work; the raylib Game-of-Life fragment-SSBO read
+  does not). Smooth lines have no SDL_GPU equivalent (state tracked;
+  MSAA is the available antialiasing) and wireframe/point mode is
+  emulated on the CPU, because Vulkan line fill needs the
+  `fillModeNonSolid` feature that some target devices lack.
+- **Model lighting is on the CPU.** The batch carries clip position +
+  color + uv (no normals in the shader), so meshes are lit per vertex
+  (`ambient + diffuse * max(dot(normal, lightDir), 0)`, fixed light
+  direction) and multiplied by material diffuse color, vertex color,
+  tint and diffuse texture. Specular/normal/roughness maps are stored
+  in the material but do not affect the default rendering; use a
+  custom shader for real lighting. `UploadMesh` validates and assigns
+  ids but creates no GPU buffers (vertices are batched on the CPU
+  every frame, so drawing works with or without it).
+- **SDF fonts need an SDF shader to look right** (as in raylib):
+  `FONT_SDF` glyphs are generated correctly, but rayndl's text shader
+  samples the atlas as alpha, so an SDF font drawn directly looks
+  bloated; draw it through a custom SDF shader.
+- **Vertex shader inputs**: positions are transformed on the CPU, so
+  custom vertex shaders receive clip-space `vertexPosition` and `mvp`
+  (and `matModel`/`matView`/`matProjection`/`matNormal`) default to
+  identity — set them with `SetShaderValueMatrix` if needed.
+  `vertexNormal`/`vertexTangent` read as zero (the batcher has no such
+  attribute). DXIL shaders have no name reflection, so
+  `GetShaderLocation` returns -1 there (the shader still runs;
+  Windows forces Vulkan anyway, so SPIR-V is the practical path).
+- **VR is a simulator** (as in raylib): side-by-side stereo with lens
+  distortion, no headset runtime. rayndl's `BeginVrStereoMode` /
+  `EndVrStereoMode` pair already includes the distortion pass (raylib
+  leaves it to the user); scissor rectangles are not eye-aware inside
+  VR mode, and only one VR mode can be active at a time.
 - Projection happens on the CPU and vertices go in clip space;
-  colors/UVs are interpolated with perspective correction by the GPU,
-  but there is no lighting — 3D solids use simple per-face shading.
-- `ClearBackground` after something was already drawn in the same
-  segment clears the color with a fullscreen quad, but does not clear
-  depth in that case.
-- `GetMonitorPhysicalWidth/Height` are estimates (~96 dpi): SDL3 does
-  not expose the monitor's physical size directly.
-- Analog gamepad triggers (`GAMEPAD_BUTTON_LEFT_TRIGGER_2` etc.) are
-  not buttons in SDL; use `GetGamepadAxisMovement` with
-  `GAMEPAD_AXIS_LEFT_TRIGGER`/`RIGHT_TRIGGER`.
-- The fallback bitmap font (no system font) only has uppercase, digits
-  and basic punctuation.
+  colors/UVs are interpolated with perspective correction by the GPU.
+  3D solids use simple per-face shading (as raylib does without
+  lighting). `ClearBackground` after something was already drawn in
+  the same segment clears the color with a fullscreen quad, but does
+  not clear depth in that case.
+- `GetMonitorPhysicalWidth/Height` are estimates (~96 dpi adjusted by
+  the display scale): SDL3 does not expose the monitor's physical
+  size directly.
+- The fallback bitmap font (no system font) covers printable ASCII
+  only.
+- Audio callbacks run on the audio thread under the mixer lock: they
+  must not call rayndl audio functions or allocate Nim GC memory
+  unsafely. `LoadWave` normalizes to 16-bit samples (as raudio does
+  for mp3/ogg/flac; a wav's original bit depth is not preserved).
 
 ## Layout
 
 ```
-src/rayndl.nim          public API (re-exports the modules)
-src/rayndl/types.nim    raylib types, enums and colors
-src/rayndl/backend.nim  SDL_GPU: device, batching, pipelines, frame
-src/rayndl/window.nim   window, timing, drawing modes, screenshot
-src/rayndl/input.nim    keyboard, mouse, touch, gamepad
-src/rayndl/shapes.nim   2D shapes and collisions
-src/rayndl/textures.nim images and textures (stb_image)
-src/rayndl/text.nim     fonts and text (stb_truetype)
-src/rayndl/camera3d.nim 3D primitives and camera
-src/rayndl/shaders.nim  embedded shader blobs (generated)
-src/rayndl/vendor/      stb_image, stb_image_write, stb_truetype (public domain)
-shaders/                GLSL/MSL/HLSL shader sources
-tools/build_shaders.sh  regenerates the blobs (glslc + dxc)
+src/rayndl.nim            public API (re-exports every module)
+src/rayndl/types.nim      raylib types, enums and colors
+src/rayndl/backend.nim    SDL_GPU: device, batching, pipelines, frame
+src/rayndl/window.nim     window, timing, drawing modes, screenshot
+src/rayndl/input.nim      keyboard, mouse, touch, gamepad
+src/rayndl/gestures.nim   gesture detection (re-exported via input)
+src/rayndl/shapes.nim     2D shapes and collisions
+src/rayndl/images.nim     CPU images and colors (stb_image)
+src/rayndl/textures.nim   GPU textures, render textures, billboards
+src/rayndl/text.nim       fonts and text (stb_truetype)
+src/rayndl/textutils.nim  Text* string management
+src/rayndl/camera3d.nim   3D primitives and camera
+src/rayndl/models.nim     meshes, materials, models, animations
+src/rayndl/customshaders.nim  custom shaders (GLSL/SPIR-V/MSL/DXIL)
+src/rayndl/audio.nim      sounds, music, audio streams (own mixer)
+src/rayndl/coreutils.nim  files, compression, hashes, automation
+src/rayndl/raymath.nim    complete raymath API
+src/rayndl/rlgl.nim       complete rlgl API on SDL_GPU
+src/rayndl/vr.nim         VR stereo simulator
+src/rayndl/shaders.nim    embedded shader blobs (generated)
+src/rayndl/vendor/        stb_*, dr_libs, jar_xm/mod, miniz (see below)
+shaders/                  GLSL/MSL/HLSL shader sources
+tools/build_shaders.sh    regenerates the blobs (glslc + dxc)
+tools/check_api_coverage.py  880/880 API coverage check
 examples/  tests/  android/
 ```
 
 ## License
 
-MIT — see [LICENSE](LICENSE). The vendored stb libraries are public
-domain (licenses in the files themselves). raylib is by Ramon
-Santamaria and contributors (zlib); rayndl is an independent
-reimplementation of the API, with no raylib code.
+MIT — see [LICENSE](LICENSE). The vendored libraries keep their own
+licenses (in the files themselves): stb_image, stb_image_write,
+stb_truetype and stb_vorbis are public domain; dr_wav, dr_mp3 and
+dr_flac are public domain / MIT-0; jar_mod is public domain (CC0),
+jar_xm is WTFPL; miniz is MIT (see `src/rayndl/vendor/miniz_LICENSE.txt`).
+raylib is by Ramon Santamaria and contributors (zlib); rayndl is an
+independent reimplementation of the API, with no raylib code.

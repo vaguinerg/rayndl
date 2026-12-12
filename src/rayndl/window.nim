@@ -1,22 +1,37 @@
 ## window.nim — window, timing, core drawing (Begin/End, modes, scissor,
 ## blend), monitors, clipboard and screenshot. Same API as raylib.
+##
+## EndDrawing() is SwapScreenBuffer() + frame timing +
+## PollInputEvents(), as in raylib; the two steps are also public
+## for custom frame control. EnableEventWaiting() /
+## DisableEventWaiting() live in input.nim (they change how the
+## poll behaves). Automation playback for WINDOW_*/ACTION_* events
+## is registered here; input.nim handles the INPUT_* events.
 
-import std/math
+import std/[math, strformat, times]
 import ./types
 import sdl3 except Color, GamepadButton, GamepadAxis, Texture, BlendMode, PixelFormat
 import ./backend
 import ./input
+import ./coreutils
+import ./images
 
 var
   borderlessState: bool
   fpsFrames: int
   fpsTimerNS: uint64
+  screenshotCounter: int
 
 proc InitWindow*(width, height: int, title: string) =
   if not initBackend(width, height, title):
     shouldClose = true
     return
-  pollEvents()
+  # Seed the random generator with the current time, as raylib
+  # does; call SetRandomSeed() after InitWindow for deterministic
+  # sequences.
+  SetRandomSeed(int(epochTime()))
+  pollEventsInternal(false) # never block here, even if the app
+                            # enabled event waiting beforehand
   fpsTimerNS = getTicksNS()
 
 proc CloseWindow*() = shutdownBackend()
@@ -104,6 +119,82 @@ proc ToggleBorderlessWindowed*() =
 proc MaximizeWindow*() = discard maximizeWindow(sdlWindow)
 proc MinimizeWindow*() = discard minimizeWindow(sdlWindow)
 proc RestoreWindow*() = discard restoreWindow(sdlWindow)
+
+var retainedIconSurfaces: seq[ptr Surface]
+  ## Icon surfaces are kept alive until the next SetWindowIcon(s)
+  ## call, so the pixel data outlives any reference SDL keeps.
+
+proc retainIconSurfaces(surfaces: seq[ptr Surface]) =
+  for surface in retainedIconSurfaces:
+    destroySurface(surface)
+  retainedIconSurfaces = surfaces
+
+proc surfaceFromImage(image: Image): ptr Surface =
+  ## Owned RGBA8 SDL surface with a copy of the image pixels.
+  let pixels = imageToRgba8(image)
+  if pixels.len == 0:
+    return nil
+  result = createSurface(image.width.cint, image.height.cint,
+                         sdl3.PIXELFORMAT_RGBA32)
+  if result == nil:
+    return nil
+  let pitch = result.pitch.int
+  for y in 0 ..< image.height:
+    copyMem(addr result.pixels[y * pitch],
+            unsafeAddr pixels[y * image.width * 4],
+            image.width * 4)
+
+proc SetWindowIcon*(image: Image) =
+  ## Set icon for window (single image). Any uncompressed
+  ## PixelFormat is converted to RGBA8. No-op without a window or
+  ## with an invalid/compressed image.
+  if sdlWindow == nil or not IsImageValid(image):
+    return
+  let surface = surfaceFromImage(image)
+  if surface == nil:
+    logMsg("SetWindowIcon: SDL_CreateSurface failed: " & $getError())
+    return
+  if not setWindowIcon(sdlWindow, surface):
+    logMsg("SetWindowIcon failed: " & $getError())
+  retainIconSurfaces(@[surface])
+
+proc SetWindowIcons*(images: openArray[Image]) =
+  ## Set icon for window (multiple images, e.g. 16x16, 32x32,
+  ## 64x64). The smallest valid image is the 100%-scale icon and
+  ## the others become SDL alternate representations used for
+  ## high-DPI display scales.
+  if sdlWindow == nil or images.len == 0:
+    return
+  var baseIndex = -1
+  for i, image in images:
+    if IsImageValid(image) and
+        (baseIndex < 0 or
+         image.width * image.height <
+           images[baseIndex].width * images[baseIndex].height):
+      baseIndex = i
+  if baseIndex < 0:
+    return
+  var surfaces: seq[ptr Surface]
+  var base: ptr Surface
+  for i, image in images:
+    if not IsImageValid(image):
+      continue
+    let surface = surfaceFromImage(image)
+    if surface == nil:
+      continue
+    surfaces.add surface
+    if i == baseIndex:
+      base = surface
+  if base == nil:
+    for surface in surfaces:
+      destroySurface(surface)
+    return
+  for surface in surfaces:
+    if surface != base:
+      discard addSurfaceAlternateImage(base, surface)
+  if not setWindowIcon(sdlWindow, base):
+    logMsg("SetWindowIcons failed: " & $getError())
+  retainIconSurfaces(surfaces)
 proc SetWindowTitle*(title: string) = discard setWindowTitle(sdlWindow,
                                                             title.cstring)
 proc SetWindowPosition*(x, y: int) =
@@ -168,13 +259,35 @@ proc GetMonitorWidth*(monitor: int): int =
 proc GetMonitorHeight*(monitor: int): int =
   let mode = getDesktopDisplayMode(displayAt(monitor))
   if mode == nil: 0 else: mode.h.int
+proc monitorPhysicalSize(monitor: int): tuple[w, h: int] =
+  ## SDL3 exposes no physical-size display property (only HDR,
+  ## panel orientation and native handles; see
+  ## SDL_GetDisplayProperties), so estimate from the display
+  ## content scale: SDL derives it from the display DPI settings
+  ## with 1.0 == 96 dpi, hence mm = pixels / (96 * scale) * 25.4.
+  ## This matches raylib's SDL platform, which divided by the
+  ## display DPI the same way. It is exact when the OS knows the
+  ## panel size/DPI and a ~96 dpi estimate otherwise.
+  let display = displayAt(monitor)
+  let mode = getDesktopDisplayMode(display)
+  if mode == nil:
+    return (0, 0)
+  var scale = getDisplayContentScale(display)
+  if scale <= 0:
+    scale = 1.0
+  let mmPerPixel = 25.4'f32 / (96.0'f32 * scale)
+  (int(mode.w.float32 * mmPerPixel + 0.5'f32),
+   int(mode.h.float32 * mmPerPixel + 0.5'f32))
+
 proc GetMonitorPhysicalWidth*(monitor: int): int =
-  ## SDL3 does not expose physical size directly; estimate from scale.
-  let mode = getDesktopDisplayMode(displayAt(monitor))
-  if mode == nil: 0 else: int(mode.w.float32 / 3.78'f32) # ~96dpi
+  ## Get specified monitor physical width in millimetres
+  ## (estimated from the display content scale/DPI, see
+  ## monitorPhysicalSize).
+  monitorPhysicalSize(monitor).w
 proc GetMonitorPhysicalHeight*(monitor: int): int =
-  let mode = getDesktopDisplayMode(displayAt(monitor))
-  if mode == nil: 0 else: int(mode.h.float32 / 3.78'f32)
+  ## Get specified monitor physical height in millimetres
+  ## (estimated from the display content scale/DPI).
+  monitorPhysicalSize(monitor).h
 proc GetMonitorRefreshRate*(monitor: int): int =
   let mode = getDesktopDisplayMode(displayAt(monitor))
   if mode == nil: 0 else: int(mode.refreshRate + 0.5)
@@ -197,11 +310,42 @@ proc GetClipboardText*(): string =
     result = $text
     sdlFree(text)
 
+proc GetClipboardImage*(): Image =
+  ## Get clipboard image content. Tries the image mime types SDL
+  ## can hand over (PNG first, then BMP/JPEG/GIF) and decodes with
+  ## LoadImageFromMemory. Returns an empty Image (check with
+  ## IsImageValid) when the clipboard holds no image or SDL is not
+  ## initialized yet.
+  if not ready:
+    return Image()
+  const mimeTypes = [("image/png", ".png"), ("image/bmp", ".bmp"),
+                     ("image/jpeg", ".jpg"), ("image/jpg", ".jpg"),
+                     ("image/gif", ".gif")]
+  for (mimeType, extension) in mimeTypes:
+    if not hasClipboardData(mimeType.cstring):
+      continue
+    var size: csize_t
+    let data = getClipboardData(mimeType.cstring, size)
+    if data == nil or size == 0:
+      if data != nil: sdlFree(data)
+      continue
+    var bytes = newSeq[uint8](size.int)
+    copyMem(addr bytes[0], data, size.int)
+    sdlFree(data)
+    result = LoadImageFromMemory(extension, bytes)
+    if IsImageValid(result):
+      return
+  result = Image()
+
 proc SetConfigFlags*(flags: uint32) = configFlags = flags
 proc SetConfigFlags*(flags: ConfigFlags) = configFlags = flags.ord.uint32
 
 # ------------------------------------------------------------------- timing
-proc SetTargetFPS*(fps: int) = targetFps = max(fps, 0)
+proc SetTargetFPS*(fps: int) =
+  ## Set target FPS (maximum); 0 means no limit. Recorded as an
+  ## ACTION_SETTARGETFPS automation event while recording.
+  targetFps = max(fps, 0)
+  recordAutomationEvent(ACTION_SETTARGETFPS, targetFps)
 proc GetFrameTime*(): float32 = frameTime
 proc GetTime*(): float64 =
   (getTicksNS() - startNS).float64 / 1.0e9
@@ -210,7 +354,11 @@ proc WaitTime*(seconds: float64) =
   if seconds > 0: delay((seconds * 1000).uint32)
 
 proc TakeScreenshot*(fileName: string) =
+  ## Takes a screenshot of current screen (saved as PNG).
   ## Inside the frame: captured at EndDrawing. Outside: last frame.
+  ## Recorded as an ACTION_TAKE_SCREENSHOT automation event while
+  ## recording.
+  recordAutomationEvent(ACTION_TAKE_SCREENSHOT)
   if inFrame:
     screenshotPath = fileName
   else:
@@ -235,21 +383,7 @@ proc GetGPUDriverName*(): string =
 
 # ------------------------------------------------------------- core drawing
 proc ClearBackground*(color: Color) =
-  var seg = addr curSegment()
-  if seg.cmds.len == 0:
-    seg.doClear = true
-    seg.clearColor = color
-  else:
-    # Something was already drawn in this segment: clear with a fullscreen
-    # quad (depth is not cleared in this case; see README).
-    let t = curTarget()
-    batchBegin(pkTri)
-    vertScreen(vec2(0, 0), color)
-    vertScreen(vec2(t.w.float32, 0), color)
-    vertScreen(vec2(t.w.float32, t.h.float32), color)
-    vertScreen(vec2(0, 0), color)
-    vertScreen(vec2(t.w.float32, t.h.float32), color)
-    vertScreen(vec2(0, t.h.float32), color)
+  requestClear(color)
 
 proc BeginDrawing*() =
   let now = getTicksNS()
@@ -262,14 +396,33 @@ proc BeginDrawing*() =
     fpsTimerNS = now
   beginFrame()
 
+proc SwapScreenBuffer*() =
+  ## Swap back buffer with front buffer (screen drawing): presents
+  ## the current frame. EndDrawing() already does this, so calling
+  ## it after EndDrawing() is a no-op; with custom frame control,
+  ## call it instead of EndDrawing() to present without the frame
+  ## timing and event polling EndDrawing() also performs.
+  if inFrame:
+    endFrame()
+
+proc PollInputEvents*() =
+  ## Register all input events: poll SDL events and update the
+  ## keyboard/mouse/touch/gamepad/gesture state (blocking first
+  ## when EnableEventWaiting() is active). EndDrawing() already
+  ## does this; polling again in the same frame resets the
+  ## pressed/released state, as in raylib.
+  pollEvents()
+
 proc EndDrawing*() =
-  endFrame()
+  ## End canvas drawing and swap buffers (double buffering):
+  ## SwapScreenBuffer() + frame timing + PollInputEvents().
+  SwapScreenBuffer()
   if targetFps > 0:
     let targetNS = (1.0e9 / targetFps.float64).uint64
     let elapsed = getTicksNS() - lastFrameNS
     if elapsed < targetNS:
       delay(((targetNS - elapsed) div 1_000_000).uint32)
-  pollEvents()
+  PollInputEvents()
   if not foreground and
      (configFlags and FLAG_WINDOW_ALWAYS_RUN.ord.uint32) == 0:
     delay(16)
@@ -323,3 +476,61 @@ proc GetScreenToWorld2D*(position: Vector2, camera: Camera2D): Vector2 =
   let dy = (position.y - camera.offset.y) / camera.zoom
   vec2(camera.target.x + cos(a) * dx - sin(a) * dy,
        camera.target.y + sin(a) * dx + cos(a) * dy)
+
+proc mat4ToMatrix(m: Mat4): Matrix =
+  ## Backend column-major array -> raylib Matrix (same layout).
+  Matrix(m0: m[0], m1: m[1], m2: m[2], m3: m[3],
+         m4: m[4], m5: m[5], m6: m[6], m7: m[7],
+         m8: m[8], m9: m[9], m10: m[10], m11: m[11],
+         m12: m[12], m13: m[13], m14: m[14], m15: m[15])
+
+proc GetCameraMatrix*(camera: Camera3D): Matrix =
+  ## Get camera transform matrix (view matrix): the right-handed
+  ## look-at matrix from camera.position towards camera.target
+  ## with camera.up, as raylib's MatrixLookAt. Transforming the
+  ## target gives (0, 0, -distance) in view space.
+  mat4ToMatrix(viewMatrix(camera))
+
+proc GetCameraMatrix2D*(camera: Camera2D): Matrix =
+  ## Get camera 2d transform matrix: maps world coordinates to
+  ## screen coordinates exactly as GetWorldToScreen2D (and
+  ## BeginMode2D) does: offset + zoom * R(rotation) *
+  ## (position - target), rotation in degrees.
+  let a = camera.rotation * DEG2RAD
+  let c = cos(a) * camera.zoom
+  let s = sin(a) * camera.zoom
+  result.m0 = c
+  result.m1 = s
+  result.m4 = -s
+  result.m5 = c
+  result.m10 = 1
+  result.m12 = camera.offset.x -
+    (c * camera.target.x - s * camera.target.y)
+  result.m13 = camera.offset.y -
+    (s * camera.target.x + c * camera.target.y)
+  result.m15 = 1
+
+# ------------------------------------------------- automation playback
+proc applyAutomationWindowEvent(event: AutomationEvent) =
+  ## Playback handler for WINDOW_*/ACTION_* automation events
+  ## (input.nim handles the INPUT_* events).
+  case event.`type`
+  of WINDOW_CLOSE.ord:
+    shouldClose = true
+  of WINDOW_MAXIMIZE.ord:
+    MaximizeWindow()
+  of WINDOW_MINIMIZE.ord:
+    MinimizeWindow()
+  of WINDOW_RESIZE.ord:
+    if event.params[0] > 0 and event.params[1] > 0:
+      SetWindowSize(event.params[0], event.params[1])
+      resizedFlag = true
+  of ACTION_TAKE_SCREENSHOT.ord:
+    TakeScreenshot(fmt"screenshot{screenshotCounter:03}.png")
+    inc screenshotCounter
+  of ACTION_SETTARGETFPS.ord:
+    SetTargetFPS(event.params[0])
+  else:
+    discard
+
+registerAutomationEventHandler(applyAutomationWindowEvent)

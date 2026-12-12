@@ -22,6 +22,7 @@ echo "glslc: $GLSLC"
 "$GLSLC" -fshader-stage=frag shaders/rayndl_color.frag -o build/shaders/color.spv
 "$GLSLC" -fshader-stage=frag shaders/rayndl_tex.frag   -o build/shaders/tex.spv
 "$GLSLC" -fshader-stage=frag shaders/rayndl_alpha.frag -o build/shaders/alpha.spv
+"$GLSLC" -fshader-stage=frag shaders/rayndl_vr.frag    -o build/shaders/vr.spv
 
 DXC="${DXC:-$(command -v dxc || true)}"
 if [ -n "$DXC" ]; then
@@ -30,10 +31,12 @@ if [ -n "$DXC" ]; then
   "$DXC" -T ps_6_0 -E main shaders/rayndl_color.hlsl -Fo build/shaders/color.dxil
   "$DXC" -T ps_6_0 -E main shaders/rayndl_tex.hlsl   -Fo build/shaders/tex.dxil
   "$DXC" -T ps_6_0 -E main shaders/rayndl_alpha.hlsl -Fo build/shaders/alpha.dxil
+  "$DXC" -T ps_6_0 -E main shaders/rayndl_vr.hlsl    -Fo build/shaders/vr.dxil
 else
   echo "WARNING: dxc not found; DXIL blobs empty (Windows uses Vulkan)."
   : > build/shaders/vert.dxil; : > build/shaders/color.dxil
   : > build/shaders/tex.dxil;  : > build/shaders/alpha.dxil
+  : > build/shaders/vr.dxil
 fi
 
 python3 - <<'PYEOF'
@@ -57,13 +60,16 @@ with open("src/rayndl/shaders.nim", "w") as out:
     out.write("## Do not edit by hand; run the script to regenerate.\n\n")
     for name, f in [("vertSpirv", "vert.spv"), ("colorSpirv", "color.spv"),
                     ("texSpirv", "tex.spv"), ("alphaSpirv", "alpha.spv"),
+                    ("vrSpirv", "vr.spv"),
                     ("vertDxil", "vert.dxil"), ("colorDxil", "color.dxil"),
-                    ("texDxil", "tex.dxil"), ("alphaDxil", "alpha.dxil")]:
+                    ("texDxil", "tex.dxil"), ("alphaDxil", "alpha.dxil"),
+                    ("vrDxil", "vr.dxil")]:
         emit_bytes(name, "build/shaders/" + f, out)
     for name, f in [("vertMsl", "rayndl_vert.metal"),
                     ("colorMsl", "rayndl_color.metal"),
                     ("texMsl", "rayndl_tex.metal"),
-                    ("alphaMsl", "rayndl_alpha.metal")]:
+                    ("alphaMsl", "rayndl_alpha.metal"),
+                    ("vrMsl", "rayndl_vr.metal")]:
         emit_msl(name, "shaders/" + f, out)
 print("src/rayndl/shaders.nim ok")
 PYEOF

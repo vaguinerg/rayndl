@@ -28,6 +28,23 @@ type
     u*, v*: cfloat
   PrimKind* = enum pkTri, pkLine
   TexKind* = enum tkNone, tkColor, tkAlpha
+  ShaderTexBinding* = object
+    ## Extra sampler binding of a custom shader (slot >= 1; slot 0 is
+    ## the texture being drawn, as in raylib's texture0).
+    slot*: int
+    tex*, sampler*: pointer
+  CustomShader* = ref object
+    ## A user shader program (see customshaders.nim). The backend only
+    ## needs the SDL_GPUShader handles, the sampler count and a snapshot
+    ## of the uniform blocks, taken per DrawCmd so SetShaderValue
+    ## between two draws in the same frame affects only the second.
+    id*: uint32
+    vertShader*, fragShader*: pointer ## SDL_GPUShader* (nil = default)
+    fragSamplers*: int
+    vertUniformSize*, fragUniformSize*: int ## bytes, 0 = no block
+    vertUniformData*, fragUniformData*: seq[uint8]
+    extraTextures*: seq[ShaderTexBinding]
+    valid*: bool
   DrawCmd* = object
     first*, count*: int
     prim*: PrimKind
@@ -36,18 +53,36 @@ type
     sampler*: pointer
     depthTest*, depthWrite*: bool
     blend*: int
+    blendFactors*: array[6, int] ## GL srcRGB,dstRGB,srcA,dstA,eqRGB,eqA
     scissorOn*: bool
     scissor*: array[4, int]
+    # rlgl state (see rlgl.nim); defaults are the zero values below
+    # except colorMask, which batchBegin/batchBeginEx always set.
+    cullMode*: int               ## 0 = none, 1 = front, 2 = back
+    colorMask*: uint8            ## RGBA write mask bits (0xF = all)
+    viewportOn*: bool
+    viewport*: array[4, int]     ## SDL coords (origin top-left)
+    shader*: CustomShader        ## nil = default shaders
+    vertUniforms*, fragUniforms*: seq[uint8] ## snapshot at draw time
+    extraTex*: seq[ShaderTexBinding]
+  GpuAction* = proc(cmdBuf: GPUCommandBuffer) {.closure.}
+    ## A raw GPU operation queued between draw segments (rlgl blits,
+    ## compute dispatches, buffer/texture updates). It runs inside
+    ## the frame command buffer, in segment order, at EndDrawing.
   Segment* = object
     targetTex*: pointer
     targetDepth*: pointer
     targetW*, targetH*: int
     targetFormat*: GPUTextureFormat
     targetSamples*: GPUSampleCount
+    targetLayer*: int            ## cubemap face / array layer
+    targetMip*: int              ## mip level being rendered into
     clearColor*: Color
     doClear*: bool
+    clearDepth*: bool ## explicit depth clear (see requestClear)
     isScreen*: bool
     cmds*: seq[DrawCmd]
+    action*: GpuAction           ## non-nil: run instead of drawing
   Target* = object
     tex*: pointer
     depth*: pointer
@@ -55,6 +90,8 @@ type
     format*: GPUTextureFormat
     samples*: GPUSampleCount
     isScreen*: bool
+    layer*: int
+    mip*: int
   Mat4* = array[16, float32] ## column-major
 
 var
@@ -97,7 +134,24 @@ var
   cam2dStack*: seq[Camera2D]
   scissorStack*: seq[array[4, int]] ## w<0 = disabled
   blendMode*: int
+  # Custom blend factors in OpenGL constants (rlgl rlSetBlendFactors*).
+  customBlendSingle*: array[3, int] = [0x0302, 0x0303, 0x8006]
+  customBlendSeparate*: array[6, int] =
+    [0x0302, 0x0303, 0x0302, 0x0303, 0x8006, 0x8006]
+  activeShader*: CustomShader
+  shaderStack*: seq[CustomShader]
+  # VR stereo (see vr.nim): while active, vert2d/vert3d duplicate each
+  # primitive into the left/right halves of the current target.
+  vrActive*: bool
+  vrProj*: array[2, Mat4]       ## per-eye projection (Vulkan clip z)
+  vrViewOffset*: array[2, Mat4] ## per-eye view offset
   inMode3d*: bool
+  # rlgl hooks (see rlgl.nim): flush the pending rlgl render batch
+  # before a regular draw / target switch / at EndDrawing, so rlgl
+  # vertices keep their place in the drawing order. Nil when rlgl
+  # is not in use; the guard prevents recursion from rlgl's own emit.
+  beforeBatchHook*: proc() {.closure.}
+  hookBusy*: bool
   cam3d*: Camera3D
   viewProj*: Mat4
   cam3dNear* = 0.01'f32
@@ -109,6 +163,7 @@ var
   pipelines: Table[string, GPUGraphicsPipeline]
   samplers: Table[string, pointer]
   shaderVert, shaderColor, shaderTex, shaderAlpha: GPUShader
+  dummyTex: GPUTexture ## 1x1 white, fills unbound custom-shader samplers
   nextTexId*: uint32 = 1
   screenshotPath*: string
   screenshotImage*: Image
@@ -181,10 +236,126 @@ proc loadShader(kind: int, stage: GPUShaderStage,
     return nil
   createGPUShader(device, addr info)
 
+proc supportedShaderFormats*(): uint32 =
+  ## SDL_GPUShaderFormat bitmask of the device (0 before InitWindow).
+  if device == nil: 0'u32 else: getGPUShaderFormats(device)
+
+proc createGpuShader*(code: openArray[uint8], format: uint32,
+                      fragment: bool, numSamplers,
+                      numUniformBuffers: int,
+                      entrypoint = "main"): pointer =
+  ## Creates one SDL_GPUShader from raw code (SPIR-V/DXIL binary or
+  ## MSL source). Returns nil on failure (error logged, not fatal:
+  ## a bad user shader must not kill the app).
+  if device == nil or code.len == 0: return nil
+  var info: GPUShaderCreateInfo
+  info.codeSize = code.len.csize_t
+  info.code = cast[ptr UncheckedArray[uint8]](unsafeAddr code[0])
+  info.entrypoint = entrypoint.cstring
+  info.format = format
+  info.stage = if fragment: GPU_SHADERSTAGE_FRAGMENT
+               else: GPU_SHADERSTAGE_VERTEX
+  info.numSamplers = numSamplers.uint32
+  info.numUniformBuffers = numUniformBuffers.uint32
+  result = cast[pointer](createGPUShader(device, addr info))
+  if result == nil:
+    logMsg("SDL_CreateGPUShader failed: " & $getError())
+
+proc releaseGpuShader*(shader: pointer) =
+  if shader != nil and device != nil:
+    releaseGPUShader(device, cast[GPUShader](shader))
+
+proc releaseShaderPipelines*(shaderId: uint32) =
+  ## Drops cached pipelines built with a custom shader; must run
+  ## before its SDL_GPUShader handles are released.
+  if device == nil: return
+  let suffix = "|sh" & $shaderId
+  var dead: seq[string]
+  for key in pipelines.keys:
+    if key.len >= suffix.len and
+       key[key.len - suffix.len .. ^1] == suffix:
+      dead.add key
+  for key in dead:
+    releaseGPUGraphicsPipeline(device, pipelines[key])
+    pipelines.del(key)
+
+proc blendFactorsForMode*(mode: int): array[6, int] =
+  ## Resolves a raylib BlendMode to GL factors
+  ## [srcRGB, dstRGB, srcAlpha, dstAlpha, eqRGB, eqAlpha], exactly as
+  ## rlgl's rlSetBlendMode does (glBlendFunc applies to both channels).
+  const
+    ONE = 1
+    SRC_ALPHA = 0x0302
+    ONE_MINUS_SRC_ALPHA = 0x0303
+    DST_COLOR = 0x0306
+    ADD = 0x8006
+    SUBTRACT = 0x800A
+  case mode
+  of BLEND_ADDITIVE.ord:
+    [SRC_ALPHA, ONE, SRC_ALPHA, ONE, ADD, ADD]
+  of BLEND_MULTIPLIED.ord:
+    [DST_COLOR, ONE_MINUS_SRC_ALPHA, DST_COLOR, ONE_MINUS_SRC_ALPHA,
+     ADD, ADD]
+  of BLEND_ADD_COLORS.ord:
+    [ONE, ONE, ONE, ONE, ADD, ADD]
+  of BLEND_SUBTRACT_COLORS.ord:
+    [ONE, ONE, ONE, ONE, SUBTRACT, SUBTRACT]
+  of BLEND_ALPHA_PREMULTIPLY.ord:
+    [ONE, ONE_MINUS_SRC_ALPHA, ONE, ONE_MINUS_SRC_ALPHA, ADD, ADD]
+  of BLEND_CUSTOM.ord:
+    [customBlendSingle[0], customBlendSingle[1], customBlendSingle[0],
+     customBlendSingle[1], customBlendSingle[2], customBlendSingle[2]]
+  of BLEND_CUSTOM_SEPARATE.ord:
+    customBlendSeparate
+  else: # BLEND_ALPHA
+    [SRC_ALPHA, ONE_MINUS_SRC_ALPHA, SRC_ALPHA, ONE_MINUS_SRC_ALPHA,
+     ADD, ADD]
+
+proc glBlendFactor(f: int): GPUBlendFactor =
+  case f
+  of 0: GPU_BLENDFACTOR_ZERO
+  of 1: GPU_BLENDFACTOR_ONE
+  of 0x0300: GPU_BLENDFACTOR_SRC_COLOR
+  of 0x0301: GPU_BLENDFACTOR_ONE_MINUS_SRC_COLOR
+  of 0x0302: GPU_BLENDFACTOR_SRC_ALPHA
+  of 0x0303: GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA
+  of 0x0304: GPU_BLENDFACTOR_DST_ALPHA
+  of 0x0305: GPU_BLENDFACTOR_ONE_MINUS_DST_ALPHA
+  of 0x0306: GPU_BLENDFACTOR_DST_COLOR
+  of 0x0307: GPU_BLENDFACTOR_ONE_MINUS_DST_COLOR
+  of 0x0308: GPU_BLENDFACTOR_SRC_ALPHA_SATURATE
+  of 0x8001, 0x8003: GPU_BLENDFACTOR_CONSTANT_COLOR
+  of 0x8002, 0x8004: GPU_BLENDFACTOR_ONE_MINUS_CONSTANT_COLOR
+  else:
+    logMsg("unknown GL blend factor " & $f & "; using ONE")
+    GPU_BLENDFACTOR_ONE
+
+proc glBlendOp(eq: int): GPUBlendOp =
+  case eq
+  of 0x8006: GPU_BLENDOP_ADD
+  of 0x8007: GPU_BLENDOP_MIN
+  of 0x8008: GPU_BLENDOP_MAX
+  of 0x800A: GPU_BLENDOP_SUBTRACT
+  of 0x800B: GPU_BLENDOP_REVERSE_SUBTRACT
+  else:
+    logMsg("unknown GL blend equation " & $eq & "; using ADD")
+    GPU_BLENDOP_ADD
+
+proc setCustomBlendFactors*(srcFactor, dstFactor, equation: int) =
+  ## Backend hook for rlSetBlendFactors (BLEND_CUSTOM).
+  customBlendSingle = [srcFactor, dstFactor, equation]
+
+proc setCustomBlendFactorsSeparate*(srcRGB, dstRGB, srcAlpha, dstAlpha,
+                                    eqRGB, eqAlpha: int) =
+  ## Backend hook for rlSetBlendFactorsSeparate (BLEND_CUSTOM_SEPARATE).
+  customBlendSeparate = [srcRGB, dstRGB, srcAlpha, dstAlpha, eqRGB, eqAlpha]
+
 proc pipelineFor(cmd: DrawCmd, seg: Segment): GPUGraphicsPipeline =
+  let shaderId = if cmd.shader != nil: cmd.shader.id else: 0'u32
   let key = $cmd.prim & "|" & $cmd.texKind & "|" & $cmd.depthTest & "|" &
-            $cmd.depthWrite & "|" & $cmd.blend & "|" & $seg.targetFormat &
-            "|" & $seg.targetSamples
+            $cmd.depthWrite & "|" & $cmd.blendFactors & "|" &
+            $cmd.cullMode & "|" & $cmd.colorMask & "|" &
+            $seg.targetFormat & "|" & $seg.targetSamples & "|sh" & $shaderId
   if key in pipelines: return pipelines[key]
   var bufDesc = GPUVertexBufferDescription(slot: 0,
     pitch: sizeof(Vert).uint32, inputRate: GPU_VERTEXINPUTRATE_VERTEX)
@@ -198,33 +369,30 @@ proc pipelineFor(cmd: DrawCmd, seg: Segment): GPUGraphicsPipeline =
       format: GPU_VERTEXELEMENTFORMAT_FLOAT2,
       offset: 8 * sizeof(cfloat).uint32)]
   var colorDesc = GPUColorTargetDescription(format: seg.targetFormat)
-  var blend = GPUColorTargetBlendState(enableBlend: true,
-    srcColorBlendfactor: GPU_BLENDFACTOR_SRC_ALPHA,
-    dstColorBlendfactor: GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
-    colorBlendOp: GPU_BLENDOP_ADD,
-    srcAlphaBlendfactor: GPU_BLENDFACTOR_ONE,
-    dstAlphaBlendfactor: GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
-    alphaBlendOp: GPU_BLENDOP_ADD)
-  case cmd.blend
-  of BLEND_ADDITIVE.ord, BLEND_ADD_COLORS.ord:
-    blend.srcColorBlendfactor = GPU_BLENDFACTOR_SRC_ALPHA
-    blend.dstColorBlendfactor = GPU_BLENDFACTOR_ONE
-  of BLEND_MULTIPLIED.ord:
-    blend.srcColorBlendfactor = GPU_BLENDFACTOR_DST_COLOR
-    blend.dstColorBlendfactor = GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA
-  of BLEND_SUBTRACT_COLORS.ord:
-    blend.colorBlendOp = GPU_BLENDOP_REVERSE_SUBTRACT
-  of BLEND_ALPHA_PREMULTIPLY.ord:
-    blend.srcColorBlendfactor = GPU_BLENDFACTOR_ONE
-  else: discard
-  colorDesc.blendState = blend
+  let bf = cmd.blendFactors
+  colorDesc.blendState = GPUColorTargetBlendState(enableBlend: true,
+    srcColorBlendfactor: glBlendFactor(bf[0]),
+    dstColorBlendfactor: glBlendFactor(bf[1]),
+    colorBlendOp: glBlendOp(bf[4]),
+    srcAlphaBlendfactor: glBlendFactor(bf[2]),
+    dstAlphaBlendfactor: glBlendFactor(bf[3]),
+    alphaBlendOp: glBlendOp(bf[5]),
+    colorWriteMask: cmd.colorMask,
+    enableColorWriteMask: cmd.colorMask != 0xF)
   var info: GPUGraphicsPipelineCreateInfo
-  info.vertexShader = cast[ptr GPUShader](shaderVert)
+  info.vertexShader = cast[ptr GPUShader](
+    if cmd.shader != nil and cmd.shader.vertShader != nil:
+      cmd.shader.vertShader
+    else:
+      cast[pointer](shaderVert))
   info.fragmentShader = cast[ptr GPUShader](
-    case cmd.texKind
-    of tkNone: shaderColor
-    of tkColor: shaderTex
-    of tkAlpha: shaderAlpha)
+    if cmd.shader != nil and cmd.shader.fragShader != nil:
+      cmd.shader.fragShader
+    else:
+      cast[pointer](case cmd.texKind
+        of tkNone: shaderColor
+        of tkColor: shaderTex
+        of tkAlpha: shaderAlpha))
   info.vertexInputState = GPUVertexInputState(
     vertexBufferDescriptions:
       cast[ptr UncheckedArray[GPUVertexBufferDescription]](addr bufDesc),
@@ -234,8 +402,19 @@ proc pipelineFor(cmd: DrawCmd, seg: Segment): GPUGraphicsPipeline =
     numVertexAttributes: 3)
   info.primitiveType = if cmd.prim == pkTri:
       GPU_PRIMITIVETYPE_TRIANGLELIST else: GPU_PRIMITIVETYPE_LINELIST
+  # Fill mode stays FILL: wireframe/point mode are emulated with
+  # lines/quads by rlgl.nim, because SDL_GPU's GPU_FILLMODE_LINE
+  # needs Vulkan's fillModeNonSolid feature, which is not present
+  # on every device rayndl targets (pipeline creation would fail).
+  # Front face: verified empirically (tests/test_rlgl.nim) that a
+  # counter-clockwise triangle in rayndl's +Y-up clip space is
+  # also counter-clockwise in SDL_GPU framebuffer coordinates, so
+  # OpenGL's default front face applies unchanged.
   info.rasterizerState = GPURasterizerState(fillMode: GPU_FILLMODE_FILL,
-    cullMode: GPU_CULLMODE_NONE,
+    cullMode: (case cmd.cullMode
+      of 1: GPU_CULLMODE_FRONT
+      of 2: GPU_CULLMODE_BACK
+      else: GPU_CULLMODE_NONE),
     frontFace: GPU_FRONTFACE_COUNTER_CLOCKWISE, enableDepthClip: true)
   info.multisampleState.sampleCount = seg.targetSamples
   info.depthStencilState = GPUDepthStencilState(
@@ -443,6 +622,11 @@ proc initBackend*(width, height: int, title: string): bool =
   if shaderVert == nil or shaderColor == nil or shaderTex == nil or
      shaderAlpha == nil:
     return fatal("SDL_CreateGPUShader")
+  dummyTex = createGpuTexture(1, 1, GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+                              GPU_TEXTUREUSAGE_SAMPLER.uint32)
+  if dummyTex != nil:
+    var white = [255'u8, 255, 255, 255]
+    uploadPixels(dummyTex, addr white[0], 1, 1, 4)
   discard startTextInput(sdlWindow)
   var w, h: cint
   discard getWindowSize(sdlWindow, w, h)
@@ -468,10 +652,14 @@ proc shutdownBackend*() =
   if offscreenTex != nil: releaseGPUTexture(device, offscreenTex)
   if msaaTex != nil: releaseGPUTexture(device, msaaTex)
   if depthTex != nil: releaseGPUTexture(device, depthTex)
+  if dummyTex != nil: releaseGPUTexture(device, dummyTex); dummyTex = nil
   releaseGPUShader(device, shaderVert)
   releaseGPUShader(device, shaderColor)
   releaseGPUShader(device, shaderTex)
   releaseGPUShader(device, shaderAlpha)
+  activeShader = nil
+  shaderStack.setLen(0)
+  vrActive = false
   releaseWindowFromGPUDevice(device, sdlWindow)
   destroyWindow(sdlWindow)
   destroyGPUDevice(device)
@@ -559,40 +747,141 @@ proc updateViewProj*() =
   viewProj = mulMat(projMatrix(cam3d, aspect), viewMatrix(cam3d))
 
 # ------------------------------------------------------------------ batch
+proc runBeforeBatchHook*() =
+  ## Flush pending rlgl vertices (see beforeBatchHook). Called by
+  ## batchBegin, pushSegmentForTarget, requestClear and endFrame.
+  if beforeBatchHook != nil and not hookBusy:
+    hookBusy = true
+    beforeBatchHook()
+    hookBusy = false
+
+proc segmentForTarget(t: Target, doClear: bool): Segment =
+  Segment(targetTex: t.tex, targetDepth: t.depth,
+    targetW: t.w, targetH: t.h, targetFormat: t.format,
+    targetSamples: t.samples, targetLayer: t.layer, targetMip: t.mip,
+    clearColor: BLACK, doClear: doClear, isScreen: t.isScreen)
+
 proc curSegment*(): var Segment =
-  if segments.len == 0:
-    let t = curTarget()
-    segments.add Segment(targetTex: t.tex, targetDepth: t.depth,
-      targetW: t.w, targetH: t.h, targetFormat: t.format,
-      targetSamples: t.samples, clearColor: BLACK, doClear: true,
-      isScreen: t.isScreen)
+  if segments.len == 0 or segments[^1].action != nil:
+    segments.add segmentForTarget(curTarget(), segments.len == 0)
   segments[^1]
 
-proc pushSegmentForTarget*() =
-  let t = curTarget()
-  segments.add Segment(targetTex: t.tex, targetDepth: t.depth,
-    targetW: t.w, targetH: t.h, targetFormat: t.format,
-    targetSamples: t.samples, clearColor: BLACK, doClear: false,
-    isScreen: t.isScreen)
+proc pushSegmentForTarget*(flushHook: bool = true) =
+  ## Starts a fresh segment for the current target. The rlgl hook
+  ## flushes pending rlgl vertices into the *previous* segment
+  ## first (target switches must not capture them); beginFrame
+  ## passes flushHook=false for its own screen segment.
+  if flushHook: runBeforeBatchHook()
+  segments.add segmentForTarget(curTarget(), false)
+
+proc queueGpuAction*(action: GpuAction) =
+  ## Queues a raw GPU operation in drawing order (rlgl blits,
+  ## compute dispatches, uploads). Runs at EndDrawing inside the
+  ## frame command buffer. Outside a frame the caller should run
+  ## the operation itself instead.
+  runBeforeBatchHook()
+  segments.add Segment(action: action, isScreen: curTarget().isScreen)
+
+proc screenTexture*(): pointer =
+  ## The offscreen screen texture (nil before the first frame).
+  ## Queued rlgl actions that target the screen resolve it at
+  ## execution time through this hook.
+  cast[pointer](offscreenTex)
+
+proc screenDepthTexture*(): pointer = cast[pointer](depthTex)
+
+proc flushVrPending*() # forward (defined with the vertex helpers)
+
+type BatchState* = object
+  ## Full draw state for batchBeginEx (rlgl). Zero values are the
+  ## defaults except colorMask (0 means "all", normalized to 0xF)
+  ## and scissor (w < 0 means disabled).
+  prim*: PrimKind
+  texKind*: TexKind
+  tex*: pointer
+  sampler*: pointer
+  depthTest*: bool
+  depthWrite*: bool
+  blendFactors*: array[6, int] ## all zero = current blend mode
+  scissor*: array[4, int]
+  cullMode*: int
+  colorMask*: uint8
+  viewportOn*: bool
+  viewport*: array[4, int]
+  extraTex*: seq[ShaderTexBinding] ## empty = shader's own bindings
+  useExtraTex*: bool
+
+proc batchBeginEx*(st: BatchState) =
+  ## batchBegin with explicit state (rlgl). Does not run the rlgl
+  ## hook: the caller is rlgl itself, flushing its render batch.
+  flushVrPending()
+  var seg = addr curSegment()
+  let bf = if st.blendFactors == [0, 0, 0, 0, 0, 0]:
+             blendFactorsForMode(blendMode)
+           else: st.blendFactors
+  let mask = if st.colorMask == 0: 0xF'u8 else: st.colorMask
+  let sh = activeShader
+  let extra = if st.useExtraTex: st.extraTex
+              elif sh != nil: sh.extraTextures
+              else: @[]
+  if seg.cmds.len > 0:
+    let last = seg.cmds[^1]
+    if last.prim == st.prim and last.texKind == st.texKind and
+       last.tex == st.tex and last.sampler == st.sampler and
+       last.depthTest == st.depthTest and
+       last.depthWrite == st.depthWrite and
+       last.blendFactors == bf and last.scissor == st.scissor and
+       last.cullMode == st.cullMode and last.colorMask == mask and
+       last.viewportOn == st.viewportOn and
+       last.viewport == st.viewport and last.shader == sh and
+       last.extraTex == extra and
+       (sh == nil or (last.vertUniforms == sh.vertUniformData and
+                      last.fragUniforms == sh.fragUniformData)) and
+       last.first + last.count == verts.len:
+      return
+  seg.cmds.add DrawCmd(first: verts.len, count: 0, prim: st.prim,
+    texKind: st.texKind, tex: st.tex, sampler: st.sampler,
+    depthTest: st.depthTest, depthWrite: st.depthWrite,
+    blend: blendMode, blendFactors: bf,
+    scissorOn: st.scissor[2] >= 0, scissor: st.scissor,
+    cullMode: st.cullMode, colorMask: mask,
+    viewportOn: st.viewportOn, viewport: st.viewport, shader: sh,
+    vertUniforms: if sh != nil: sh.vertUniformData else: @[],
+    fragUniforms: if sh != nil: sh.fragUniformData else: @[],
+    extraTex: extra)
 
 proc batchBegin*(prim: PrimKind, texKind: TexKind = tkNone,
                  tex: pointer = nil, sampler: pointer = nil,
                  depth: bool = false) =
   ## Ensures a compatible DrawCmd at the end of the current segment.
-  var seg = addr curSegment()
+  ## A partial VR primitive group is flushed into the previous cmd
+  ## first, so it keeps the state it was started with. Pending
+  ## rlgl vertices are flushed first, keeping drawing order.
+  runBeforeBatchHook()
   let sc = if scissorStack.len > 0: scissorStack[^1]
            else: [-1, -1, -1, -1]
-  if seg.cmds.len > 0:
-    let last = seg.cmds[^1]
-    if last.prim == prim and last.texKind == texKind and
-       last.tex == tex and last.sampler == sampler and
-       last.depthTest == depth and last.blend == blendMode and
-       last.scissor == sc and last.first + last.count == verts.len:
-      return
-  seg.cmds.add DrawCmd(first: verts.len, count: 0, prim: prim,
-    texKind: texKind, tex: tex, sampler: sampler, depthTest: depth,
-    depthWrite: depth, blend: blendMode, scissorOn: sc[2] >= 0,
-    scissor: sc)
+  batchBeginEx(BatchState(prim: prim, texKind: texKind, tex: tex,
+    sampler: sampler, depthTest: depth, depthWrite: depth,
+    scissor: sc))
+
+proc requestClear*(color: Color) =
+  ## ClearBackground implementation: clears color AND depth of the
+  ## current target, even after drawing. Starts a fresh segment with
+  ## a real GPU clear instead of painting a fullscreen quad (which
+  ## left the old depth behind). window.nim's ClearBackground should
+  ## call this; until it does, endFrame also recognises its quad.
+  runBeforeBatchHook()
+  flushVrPending()
+  var seg = addr curSegment()
+  if seg.cmds.len == 0:
+    seg.doClear = true
+    seg.clearDepth = true
+    seg.clearColor = color
+  else:
+    pushSegmentForTarget(flushHook = false)
+    segments[^1].doClear = true
+    segments[^1].clearDepth = true
+    segments[^1].clearColor = color
 
 proc batchVert*(clip: array[4, float32], col: Color,
                 uv: Vector2 = vec2(0, 0)) =
@@ -601,15 +890,62 @@ proc batchVert*(clip: array[4, float32], col: Color,
     b: col.b.float32 / 255, a: col.a.float32 / 255, u: uv.x, v: uv.y)
   segments[^1].cmds[^1].count += 1
 
+proc batchVertF*(clip: array[4, float32], r, g, b, a: float32,
+                 uv: Vector2 = vec2(0, 0)) =
+  ## batchVert with float color (rlgl rlColor4f / vertex buffers).
+  verts.add Vert(x: clip[0], y: clip[1], z: clip[2], w: clip[3],
+    r: r, g: g, b: b, a: a, u: uv.x, v: uv.y)
+  segments[^1].cmds[^1].count += 1
+
+# VR stereo duplication: primitives are buffered until complete
+# (3 verts for triangles, 2 for lines, from the current cmd's prim)
+# and then emitted once per eye, mapped into the left/right halves.
+type VrPendingVert = object
+  clip: array[2, array[4, float32]] ## per eye, before half mapping
+  col: Color
+  uv: Vector2
+var vrPending: seq[VrPendingVert]
+
+proc flushVrPending*() =
+  if vrPending.len == 0: return
+  let pending = vrPending
+  vrPending.setLen(0)
+  for eye in 0 .. 1:
+    for v in pending:
+      var clip = v.clip[eye]
+      # Map NDC x into the eye half: x/w -> x/(2w) -/+ 0.5, done in
+      # clip space by scaling x and offsetting by half of w.
+      clip[0] = clip[0] * 0.5'f32 +
+                (if eye == 0: -0.5'f32 else: 0.5'f32) * clip[3]
+      batchVert(clip, v.col, v.uv)
+
+proc vrVert(clipL, clipR: array[4, float32], col: Color, uv: Vector2) =
+  vrPending.add VrPendingVert(clip: [clipL, clipR], col: col, uv: uv)
+  let group = if segments.len > 0 and segments[^1].cmds.len > 0 and
+                 segments[^1].cmds[^1].prim == pkLine: 2 else: 3
+  if vrPending.len >= group: flushVrPending()
+
 proc vert2d*(p: Vector2, col: Color, uv: Vector2 = vec2(0, 0)) =
-  batchVert(clip2d(toScreen(p)), col, uv)
+  let clip = clip2d(toScreen(p))
+  if vrActive: vrVert(clip, clip, col, uv)
+  else: batchVert(clip, col, uv)
 
 proc vertScreen*(p: Vector2, col: Color, uv: Vector2 = vec2(0, 0)) =
-  ## No Camera2D (coordinates already in target pixels).
+  ## No Camera2D (coordinates already in target pixels). Never
+  ## duplicated per eye: fullscreen passes (clear, VR distortion)
+  ## use it directly.
   batchVert(clip2d(p), col, uv)
 
 proc vert3d*(p: Vector3, col: Color, uv: Vector2 = vec2(0, 0)) =
-  batchVert(transformPoint(viewProj, p), col, uv)
+  if vrActive:
+    let view = viewMatrix(cam3d)
+    var clips: array[2, array[4, float32]]
+    for eye in 0 .. 1:
+      let m = mulMat(vrProj[eye], mulMat(vrViewOffset[eye], view))
+      clips[eye] = transformPoint(m, p)
+    vrVert(clips[0], clips[1], col, uv)
+  else:
+    batchVert(transformPoint(viewProj, p), col, uv)
 
 proc tri2d*(a, b, c: Vector2, col: Color) =
   batchBegin(pkTri)
@@ -644,9 +980,20 @@ proc ensureScreenTextures() =
   if msaaTex != nil: releaseGPUTexture(device, msaaTex); msaaTex = nil
   if depthTex != nil: releaseGPUTexture(device, depthTex)
   offscreenW = swapW.int; offscreenH = swapH.int
+  # Storage usage lets rlgl blit/compute touch the screen texture;
+  # some swapchain formats (sRGB) do not support it, so probe first.
+  var offUsage = GPU_TEXTUREUSAGE_COLOR_TARGET.uint32 or
+    GPU_TEXTUREUSAGE_SAMPLER.uint32
+  # SDL forbids STORAGE_READ combined with SAMPLER, so the screen
+  # texture is compute-writable only (readonly image binds in
+  # rlgl go through a temporary copy).
+  let storageUsage = offUsage or
+    GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE.uint32
+  if gpuTextureSupportsFormat(device, swapFormat, GPU_TEXTURETYPE_2D,
+                              storageUsage):
+    offUsage = storageUsage
   offscreenTex = createGpuTexture(offscreenW, offscreenH, swapFormat,
-    GPU_TEXTUREUSAGE_COLOR_TARGET.uint32 or
-    GPU_TEXTUREUSAGE_SAMPLER.uint32)
+                                  offUsage)
   if sampleCount != GPU_SAMPLECOUNT_1:
     msaaTex = createGpuTexture(offscreenW, offscreenH, swapFormat,
       GPU_TEXTUREUSAGE_COLOR_TARGET.uint32, sampleCount)
@@ -681,10 +1028,10 @@ proc beginFrame*() =
   # changed on resize) and drop empty segments.
   var kept: seq[Segment]
   for seg in segments:
-    if seg.cmds.len == 0 and not seg.doClear:
+    if seg.cmds.len == 0 and not seg.doClear and seg.action == nil:
       continue
     var sg = seg
-    if sg.isScreen:
+    if sg.isScreen and sg.action == nil:
       sg.targetTex = screenTarget.tex
       sg.targetDepth = screenTarget.depth
       sg.targetW = screenTarget.w
@@ -696,16 +1043,70 @@ proc beginFrame*() =
   if targetStack.len == 0 or targetStack[^1].isScreen:
     targetStack.setLen(0)
     targetStack.add screenTarget
-    pushSegmentForTarget()
+    pushSegmentForTarget(flushHook = false)
     segments[^1].doClear = true
     segments[^1].clearColor = BLACK
 
 proc savePng*(path: string, pixels: seq[uint8], w, h: int,
               swapRB: bool): bool
 
+proc applyClearQuads() =
+  ## window.nim's ClearBackground (which this module cannot edit yet)
+  ## paints an opaque fullscreen quad when something was already
+  ## drawn, leaving the depth buffer untouched. Recognise that exact
+  ## quad here and turn it into a real clear (color + depth),
+  ## dropping everything drawn before it in the segment. A user
+  ## drawing the identical 6 vertices gets the same treatment, which
+  ## matches ClearBackground's intent. requestClear() is the direct
+  ## path and does not rely on this.
+  const corners: array[6, array[2, float32]] = [
+    [-1'f32, 1], [1'f32, 1], [1'f32, -1],
+    [-1'f32, 1], [1'f32, -1], [-1'f32, -1]]
+  for seg in segments.mitems:
+    var i = 0
+    while i < seg.cmds.len:
+      let cmd = seg.cmds[i]
+      var found = -1
+      if cmd.prim == pkTri and cmd.texKind == tkNone and
+         cmd.shader == nil and not cmd.depthTest and not cmd.scissorOn and
+         cmd.cullMode == 0 and cmd.colorMask == 0xF and
+         not cmd.viewportOn and
+         cmd.blendFactors == blendFactorsForMode(BLEND_ALPHA.ord):
+        var k = 0
+        while k + 6 <= cmd.count:
+          let v0 = verts[cmd.first + k]
+          var ok = v0.a == 1.0'f32
+          for j in 0 ..< 6:
+            let v = verts[cmd.first + k + j]
+            if v.x != corners[j][0] or v.y != corners[j][1] or
+               v.r != v0.r or v.g != v0.g or v.b != v0.b or v.a != 1.0'f32:
+              ok = false; break
+          if ok: found = k; break
+          k += 3
+      if found < 0:
+        inc i
+        continue
+      let v0 = verts[cmd.first + found]
+      seg.doClear = true
+      seg.clearDepth = true
+      seg.clearColor = Color(
+        r: uint8(v0.r * 255 + 0.5), g: uint8(v0.g * 255 + 0.5),
+        b: uint8(v0.b * 255 + 0.5), a: 255)
+      # Drop cmds before this one and the quad itself; keep the rest
+      # of this cmd (drawn after the clear) as a new first cmd.
+      var rest = cmd
+      rest.first = cmd.first + found + 6
+      rest.count = cmd.count - found - 6
+      seg.cmds = seg.cmds[i + 1 .. ^1]
+      if rest.count > 0: seg.cmds.insert(rest, 0)
+      i = 0 # a later clear in the same segment wins over this one
+
 proc endFrame*() =
   inFrame = false
   if cmdBuf == nil: return
+  runBeforeBatchHook() # flush pending rlgl vertices into the frame
+  flushVrPending()
+  applyClearQuads()
   if frameSkipped:
     discard cancelGPUCommandBuffer(cmdBuf)
     cmdBuf = nil
@@ -738,11 +1139,16 @@ proc endFrame*() =
     endGPUCopyPass(copy)
   # Segments (screen / render textures) in the order they were drawn.
   for seg in segments:
+    if seg.action != nil:
+      seg.action(cmdBuf) # queued rlgl GPU operation, in order
+      continue
     if seg.targetTex == nil: continue
     let isMsaaScreen = msaaTex != nil and
       seg.targetTex == cast[pointer](msaaTex)
     var color = GPUColorTargetInfo(
       texture: cast[ptr GPUTexture](seg.targetTex),
+      mipLevel: seg.targetMip.uint32,
+      layerOrDepthPlane: seg.targetLayer.uint32,
       clearColor: FColor(r: seg.clearColor.r.float32 / 255,
         g: seg.clearColor.g.float32 / 255,
         b: seg.clearColor.b.float32 / 255,
@@ -752,15 +1158,23 @@ proc endFrame*() =
                else: GPU_STOREOP_STORE,
       resolveTexture: cast[ptr GPUTexture](
         if isMsaaScreen: offscreenTex else: nil),
-      cycle: true)
+      # Cycling is only legal with LOADOP_CLEAR (SDL asserts
+      # otherwise); LOAD segments (VR distortion composite,
+      # returning from a render texture) must not cycle.
+      cycle: seg.doClear)
     let firstForTarget = seg.targetDepth notin depthClearedTargets
     if firstForTarget: depthClearedTargets.add seg.targetDepth
     var depth = GPUDepthStencilTargetInfo(
       texture: cast[ptr GPUTexture](seg.targetDepth), clearDepth: 1,
-      loadOp: if firstForTarget: GPU_LOADOP_CLEAR else: GPU_LOADOP_LOAD,
+      # A color clear also clears depth (raylib's ClearBackground is
+      # glClear(COLOR|DEPTH)); first use of a target clears too.
+      loadOp: if firstForTarget or seg.doClear or seg.clearDepth:
+                GPU_LOADOP_CLEAR
+              else: GPU_LOADOP_LOAD,
       storeOp: GPU_STOREOP_STORE,
       stencilLoadOp: GPU_LOADOP_DONT_CARE,
-      stencilStoreOp: GPU_STOREOP_DONT_CARE, cycle: true)
+      stencilStoreOp: GPU_STOREOP_DONT_CARE,
+      cycle: firstForTarget or seg.doClear or seg.clearDepth)
     let pass = beginGPURenderPass(cmdBuf, addr color, 1, addr depth)
     if pass == nil:
       logMsg("beginGPURenderPass failed: " & $getError())
@@ -770,14 +1184,64 @@ proc endFrame*() =
     for cmd in seg.cmds:
       if cmd.count == 0: continue
       bindGPUGraphicsPipeline(pass, pipelineFor(cmd, seg))
+      if cmd.viewportOn:
+        # Clamp to the target: SDL asserts on oversized viewports
+        # (e.g. a screen-sized rlViewport while rendering to a
+        # smaller framebuffer).
+        let vx = clamp(cmd.viewport[0], 0, seg.targetW)
+        let vy = clamp(cmd.viewport[1], 0, seg.targetH)
+        var vp = GPUViewport(x: vx.cfloat, y: vy.cfloat,
+          w: clamp(cmd.viewport[2], 0, seg.targetW - vx).cfloat,
+          h: clamp(cmd.viewport[3], 0, seg.targetH - vy).cfloat,
+          minDepth: 0, maxDepth: 1)
+        setGPUViewport(pass, addr vp)
+      else:
+        var vp = GPUViewport(x: 0, y: 0, w: seg.targetW.cfloat,
+          h: seg.targetH.cfloat, minDepth: 0, maxDepth: 1)
+        setGPUViewport(pass, addr vp)
       if cmd.scissorOn:
-        var r = Rect(x: cmd.scissor[0].cint, y: cmd.scissor[1].cint,
-                     w: cmd.scissor[2].cint, h: cmd.scissor[3].cint)
+        let sx = clamp(cmd.scissor[0], 0, seg.targetW)
+        let sy = clamp(cmd.scissor[1], 0, seg.targetH)
+        var r = Rect(x: sx.cint, y: sy.cint,
+          w: clamp(cmd.scissor[2], 0, seg.targetW - sx).cint,
+          h: clamp(cmd.scissor[3], 0, seg.targetH - sy).cint)
         setGPUScissor(pass, addr r)
       else:
         var r = Rect(x: 0, y: 0, w: seg.targetW.cint, h: seg.targetH.cint)
         setGPUScissor(pass, addr r)
-      if cmd.texKind != tkNone and cmd.tex != nil:
+      if cmd.shader != nil:
+        if cmd.vertUniforms.len > 0:
+          pushGPUVertexUniformData(cmdBuf, 0,
+            unsafeAddr cmd.vertUniforms[0], cmd.vertUniforms.len.uint32)
+        if cmd.fragUniforms.len > 0:
+          pushGPUFragmentUniformData(cmdBuf, 0,
+            unsafeAddr cmd.fragUniforms[0], cmd.fragUniforms.len.uint32)
+        # Bind every sampler the fragment shader declared: slot 0 is
+        # the drawn texture, extra slots come from
+        # SetShaderValueTexture, gaps get a 1x1 white dummy so the
+        # pipeline never sees an unbound sampler.
+        let nSamplers = cmd.shader.fragSamplers
+        if nSamplers > 0:
+          var bindings = newSeq[GPUTextureSamplerBinding](nSamplers)
+          for slot in 0 ..< nSamplers:
+            bindings[slot] = GPUTextureSamplerBinding(
+              texture: cast[ptr GPUTexture](dummyTex),
+              sampler: cast[ptr GPUSampler](
+                samplerFor(TEXTURE_FILTER_POINT.ord,
+                           TEXTURE_WRAP_CLAMP.ord)))
+          if cmd.tex != nil:
+            bindings[0] = GPUTextureSamplerBinding(
+              texture: cast[ptr GPUTexture](cmd.tex),
+              sampler: cast[ptr GPUSampler](cmd.sampler))
+          for extra in cmd.extraTex:
+            if extra.slot >= 0 and extra.slot < nSamplers and
+               extra.tex != nil:
+              bindings[extra.slot] = GPUTextureSamplerBinding(
+                texture: cast[ptr GPUTexture](extra.tex),
+                sampler: cast[ptr GPUSampler](extra.sampler))
+          bindGPUFragmentSamplers(pass, 0, addr bindings[0],
+                                  nSamplers.uint32)
+      elif cmd.texKind != tkNone and cmd.tex != nil:
         var sb = GPUTextureSamplerBinding(
           texture: cast[ptr GPUTexture](cmd.tex),
           sampler: cast[ptr GPUSampler](cmd.sampler))

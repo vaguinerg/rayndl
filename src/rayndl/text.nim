@@ -1,15 +1,33 @@
-## text.nim — fonts and text, raylib API.
+## text.nim — fonts and text, raylib API (module: text).
+##
 ## Default font: looks for a system font per platform and rasterizes
 ## an atlas with vendored stb_truetype (public domain). With no system
-## font, it falls back to a built-in 3x5 bitmap font (uppercase and
-## digits) so text never disappears entirely.
+## font, it falls back to a built-in 8x8 bitmap font covering the
+## full printable ASCII range (32..126, distinct lowercase and
+## punctuation) so text never disappears entirely.
+##
+## C-to-Nim adaptations (same names, Nim types): codepoint arrays are
+## `openArray[int]` / `seq[int]`, UTF-8 text is `string`, font file
+## data is `string` or `openArray[uint8]`, and the `Unload*`
+## functions take `var` so they can actually clear the value.
+## `GlyphInfo` has no per-glyph `image` field in rayndl's types, so
+## the bitmaps produced by `LoadFontData` are kept in a module-side
+## registry keyed by the glyph set and consumed by
+## `GenImageFontAtlas`; `UnloadFontData` releases them.
 
-import std/[math, os, strutils, unicode]
+import std/[math, os, strutils]
 import ./types
 import sdl3 except Color, GamepadButton, GamepadAxis, Texture, BlendMode, PixelFormat
 import ./backend
+import ./coreutils
 
 {.compile: "vendor/stb_truetype_impl.c".}
+
+type FontType* = enum
+  ## Font type, defines generation method (raylib.h FontType).
+  FONT_DEFAULT = 0 ## Default font generation, anti-aliased
+  FONT_BITMAP = 1  ## Bitmap font generation, no anti-aliasing
+  FONT_SDF = 2     ## SDF font generation, requires external shader
 
 type
   PackedChar {.bycopy.} = object
@@ -29,8 +47,16 @@ type
     numChars: cint
     chardata: ptr PackedChar
     hOversample, vOversample: uint8
-  AlignedQuad {.bycopy.} = object
-    x0, y0, s0, t0, x1, y1, s1, t1: cfloat
+  StbBuf {.bycopy.} = object
+    data: pointer
+    cursor, size: cint
+  FontInfo {.bycopy.} = object ## stbtt_fontinfo (opaque, mirrored size)
+    userdata: pointer
+    data: ptr uint8
+    fontstart, numGlyphs: cint
+    loca, head, glyf, hhea, hmtx, vhea, vmtx, kern, gpos, svg: cint
+    indexMap, indexToLocFormat: cint
+    cff, charstrings, gsubrs, subrs, fontdicts, fdselect: StbBuf
 
 proc packBegin(spc: ptr PackContext, pixels: ptr uint8, w, h, stride,
                padding: cint, alloc: pointer): cint
@@ -42,6 +68,196 @@ proc packFontRanges(spc: ptr PackContext, data: ptr uint8, index: cint,
 proc getScaledFontVMetrics(data: ptr uint8, index: cint, size: cfloat,
                            ascent, descent, lineGap: ptr cfloat)
   {.importc: "stbtt_GetScaledFontVMetrics", cdecl.}
+proc initFont(info: ptr FontInfo, data: ptr uint8, offset: cint): cint
+  {.importc: "stbtt_InitFont", cdecl.}
+proc getFontOffsetForIndex(data: ptr uint8, index: cint): cint
+  {.importc: "stbtt_GetFontOffsetForIndex", cdecl.}
+proc scaleForPixelHeight(info: ptr FontInfo, pixels: cfloat): cfloat
+  {.importc: "stbtt_ScaleForPixelHeight", cdecl.}
+proc getCodepointHMetrics(info: ptr FontInfo, codepoint: cint,
+                          advance, lsb: ptr cint)
+  {.importc: "stbtt_GetCodepointHMetrics", cdecl.}
+proc getCodepointBitmap(info: ptr FontInfo, scaleX, scaleY: cfloat,
+                        codepoint: cint, w, h, xoff, yoff: ptr cint):
+                        ptr uint8
+  {.importc: "stbtt_GetCodepointBitmap", cdecl.}
+proc getCodepointSDF(info: ptr FontInfo, scale: cfloat, codepoint,
+                     padding: cint, onEdge: uint8, pixelDistScale: cfloat,
+                     w, h, xoff, yoff: ptr cint): ptr uint8
+  {.importc: "stbtt_GetCodepointSDF", cdecl.}
+proc freeBitmap(bitmap: ptr uint8, userdata: pointer)
+  {.importc: "stbtt_FreeBitmap", cdecl.}
+proc freeSDF(bitmap: ptr uint8, userdata: pointer)
+  {.importc: "stbtt_FreeSDF", cdecl.}
+
+# ------------------------------------------------- UTF-8 codepoints
+# Strict RFC 3629 decoding, mirroring raylib's GetCodepoint: any
+# invalid sequence yields '?' (0x3f) and consumes the bytes raylib
+# would consume, so scanning never stalls or reads out of bounds.
+
+proc decodeUtf8(text: string, start: int, size: var int): int =
+  ## Decode the codepoint at byte offset `start`.
+  size = 1
+  if start < 0 or start >= text.len: return 0x3f
+  let octet = text[start].uint8
+  if octet <= 0x7f:
+    return octet.int
+  proc tailAt(pos: int): int =
+    if pos >= text.len: -1 else: text[pos].uint8.int
+  if (octet and 0xe0) == 0xc0:
+    let o1 = tailAt(start + 1)
+    if o1 < 0 or (o1 shr 6) != 2:
+      size = 2
+      return 0x3f
+    if octet >= 0xc2 and octet <= 0xdf:
+      size = 2
+      return ((octet.int and 0x1f) shl 6) or (o1 and 0x3f)
+    return 0x3f
+  if (octet and 0xf0) == 0xe0:
+    let o1 = tailAt(start + 1)
+    if o1 < 0 or (o1 shr 6) != 2:
+      size = 2
+      return 0x3f
+    let o2 = tailAt(start + 2)
+    if o2 < 0 or (o2 shr 6) != 2:
+      size = 3
+      return 0x3f
+    if (octet == 0xe0 and not (o1 >= 0xa0 and o1 <= 0xbf)) or
+       (octet == 0xed and not (o1 >= 0x80 and o1 <= 0x9f)):
+      size = 2
+      return 0x3f
+    size = 3
+    return ((octet.int and 0x0f) shl 12) or ((o1 and 0x3f) shl 6) or
+           (o2 and 0x3f)
+  if (octet and 0xf8) == 0xf0:
+    if octet > 0xf4: return 0x3f
+    let o1 = tailAt(start + 1)
+    if o1 < 0 or (o1 shr 6) != 2:
+      size = 2
+      return 0x3f
+    let o2 = tailAt(start + 2)
+    if o2 < 0 or (o2 shr 6) != 2:
+      size = 3
+      return 0x3f
+    let o3 = tailAt(start + 3)
+    if o3 < 0 or (o3 shr 6) != 2:
+      size = 4
+      return 0x3f
+    if (octet == 0xf0 and not (o1 >= 0x90 and o1 <= 0xbf)) or
+       (octet == 0xf4 and not (o1 >= 0x80 and o1 <= 0x8f)):
+      size = 2
+      return 0x3f
+    size = 4
+    result = ((octet.int and 0x07) shl 18) or ((o1 and 0x3f) shl 12) or
+             ((o2 and 0x3f) shl 6) or (o3 and 0x3f)
+    if result > 0x10ffff: result = 0x3f
+    return result
+  0x3f
+
+proc encodeUtf8(codepoint: int, into: var string) =
+  ## Append one codepoint as UTF-8; invalid values become '?'.
+  var cp = codepoint
+  if cp < 0 or cp > 0x10ffff or (cp >= 0xd800 and cp <= 0xdfff):
+    cp = 0x3f
+  if cp < 0x80:
+    into.add char(cp)
+  elif cp < 0x800:
+    into.add char(0xc0 or (cp shr 6))
+    into.add char(0x80 or (cp and 0x3f))
+  elif cp < 0x10000:
+    into.add char(0xe0 or (cp shr 12))
+    into.add char(0x80 or ((cp shr 6) and 0x3f))
+    into.add char(0x80 or (cp and 0x3f))
+  else:
+    into.add char(0xf0 or (cp shr 18))
+    into.add char(0x80 or ((cp shr 12) and 0x3f))
+    into.add char(0x80 or ((cp shr 6) and 0x3f))
+    into.add char(0x80 or (cp and 0x3f))
+
+proc LoadUTF8*(codepoints: openArray[int]): string =
+  ## Load UTF-8 text encoded from codepoints array.
+  result = newStringOfCap(codepoints.len)
+  for cp in codepoints: encodeUtf8(cp, result)
+
+proc UnloadUTF8*(text: var string) =
+  ## Unload UTF-8 text encoded from codepoints array.
+  text = ""
+
+proc LoadCodepoints*(text: string): seq[int] =
+  ## Load all codepoints from a UTF-8 text string.
+  var i = 0
+  while i < text.len:
+    var size = 1
+    result.add decodeUtf8(text, i, size)
+    i += max(size, 1)
+
+proc LoadCodepoints*(text: string, count: var int): seq[int] =
+  ## Load all codepoints from a UTF-8 text string, codepoints
+  ## count returned by parameter (raylib signature).
+  result = LoadCodepoints(text)
+  count = result.len
+
+proc UnloadCodepoints*(codepoints: var seq[int]) =
+  ## Unload codepoints data from memory.
+  codepoints = @[]
+
+proc GetCodepointCount*(text: string): int =
+  ## Get total number of codepoints in a UTF-8 encoded string.
+  var i = 0
+  while i < text.len:
+    var size = 1
+    discard decodeUtf8(text, i, size)
+    i += max(size, 1)
+    inc result
+
+proc GetCodepoint*(text: string, codepointSize: var int): int =
+  ## Get next codepoint in a UTF-8 encoded string, 0x3f('?') is
+  ## returned on failure; bytes consumed in `codepointSize`.
+  decodeUtf8(text, 0, codepointSize)
+
+proc GetCodepoint*(text: string): int =
+  ## Get the first codepoint in a UTF-8 encoded string.
+  var size = 1
+  decodeUtf8(text, 0, size)
+
+proc GetCodepointNext*(text: string, codepointSize: var int): int =
+  ## Get next codepoint in a UTF-8 encoded string, 0x3f('?') is
+  ## returned on failure; bytes consumed in `codepointSize`.
+  ## (In C the caller advances the pointer; in Nim pass a slice
+  ## such as `text[i .. ^1]`, or use LoadCodepoints.)
+  decodeUtf8(text, 0, codepointSize)
+
+proc GetCodepointPrevious*(text: string, codepointSize: var int): int =
+  ## Get previous codepoint in a UTF-8 encoded string: the last
+  ## codepoint of `text` (in C, the one before the pointer), with
+  ## its byte size in `codepointSize`. 0x3f('?') on failure/empty.
+  codepointSize = 0
+  if text.len == 0: return 0x3f
+  var start = text.len - 1
+  while start > 0 and (text[start].uint8 and 0xc0) == 0x80:
+    dec start
+  var size = 1
+  result = decodeUtf8(text, start, size)
+  # Only report the size if the sequence really ends at the end.
+  if start + size == text.len:
+    codepointSize = size
+  else:
+    codepointSize = text.len - start
+    if start + size > text.len: result = 0x3f
+
+proc CodepointToUTF8*(codepoint: int, utf8Size: var int): string =
+  ## Encode one codepoint into UTF-8 (byte length returned as
+  ## parameter). Invalid codepoints encode as '?'.
+  result = ""
+  encodeUtf8(codepoint, result)
+  utf8Size = result.len
+
+proc CodepointToUTF8*(codepoint: int): string =
+  ## Encode one codepoint into UTF-8.
+  var size = 0
+  CodepointToUTF8(codepoint, size)
+
+# ------------------------------------------------------------ fonts
 
 proc findSystemFont(): string =
   let dirs = when defined(android):
@@ -86,16 +302,286 @@ proc uploadAtlas(pixels: seq[uint8], w, h: int): Texture2D =
   inc nextTexId
   result.internalSampler = samplerFor(result.internalFilter,
                                       result.internalWrap)
-  if tex != nil:
+  if tex != nil and pixels.len > 0:
     uploadPixels(tex, unsafeAddr pixels[0], w, h, 1)
 
-proc loadFontFromData(data: string, fontSize: int,
-                      codepoints: openArray[int]): Font =
-  var cps: seq[int]
+proc defaultCodepoints(codepoints: openArray[int]): seq[int] =
   if codepoints.len > 0:
-    cps = @codepoints
+    @codepoints
   else:
+    var cps: seq[int]
     for cp in 32 .. 126: cps.add cp
+    cps
+
+# Per-glyph bitmaps from LoadFontData, kept module-side because
+# rayndl's GlyphInfo carries no image field (see module doc).
+type
+  GlyphBitmap = object
+    width, height: int
+    pixels: seq[uint8] ## grayscale, row-major, width*height bytes
+  GlyphSet = object
+    glyphs: seq[GlyphInfo] ## snapshot used as the registry key
+    bitmaps: seq[GlyphBitmap]
+
+var glyphRegistry: seq[GlyphSet]
+
+proc sameGlyphs(a, b: openArray[GlyphInfo]): bool =
+  if a.len != b.len: return false
+  for i in 0 ..< a.len:
+    if a[i].value != b[i].value or a[i].offsetX != b[i].offsetX or
+       a[i].offsetY != b[i].offsetY or a[i].advanceX != b[i].advanceX or
+       a[i].internalRec.width != b[i].internalRec.width or
+       a[i].internalRec.height != b[i].internalRec.height:
+      return false
+  true
+
+proc findGlyphSet(glyphs: openArray[GlyphInfo]): int =
+  for i, entry in glyphRegistry:
+    if sameGlyphs(entry.glyphs, glyphs): return i
+  -1
+
+proc loadFontDataImpl(data: string, fontSize: int,
+                      codepoints: openArray[int],
+                      fontType: FontType): seq[GlyphInfo] =
+  if data.len == 0 or fontSize <= 0:
+    logMsg("LoadFontData: empty data or invalid font size")
+    return @[]
+  let cps = defaultCodepoints(codepoints)
+  var info: FontInfo
+  let offset = getFontOffsetForIndex(
+    cast[ptr uint8](unsafeAddr data[0]), 0)
+  if offset < 0 or initFont(addr info,
+      cast[ptr uint8](unsafeAddr data[0]), offset) == 0:
+    logMsg("LoadFontData: stb_truetype could not parse the font data")
+    return @[]
+  let scale = scaleForPixelHeight(addr info, fontSize.cfloat)
+  var bitmaps: seq[GlyphBitmap]
+  for cp in cps:
+    var advance, lsb: cint
+    getCodepointHMetrics(addr info, cp.cint, addr advance, addr lsb)
+    var w, h, xoff, yoff: cint
+    var bitmap: ptr uint8 = nil
+    if fontType == FONT_SDF:
+      if cp != 32:
+        bitmap = getCodepointSDF(addr info, scale, cp.cint, 4, 128,
+                                 64.0'f32, addr w, addr h, addr xoff,
+                                 addr yoff)
+    else:
+      bitmap = getCodepointBitmap(addr info, scale, scale, cp.cint,
+                                  addr w, addr h, addr xoff, addr yoff)
+    var glyph = GlyphInfo(value: cp, offsetX: xoff.int,
+      offsetY: yoff.int,
+      advanceX: int(advance.float32 * scale),
+      internalAdvance: advance.float32 * scale)
+    var bmp = GlyphBitmap(width: max(w.int, 0), height: max(h.int, 0))
+    if bitmap != nil and w > 0 and h > 0:
+      bmp.pixels = newSeq[uint8](w * h)
+      copyMem(addr bmp.pixels[0], bitmap, w * h)
+      if fontType == FONT_BITMAP:
+        # Aliased black & white, raylib's alpha threshold is 80.
+        for p in bmp.pixels.mitems:
+          p = if p < 80: 0'u8 else: 255'u8
+    if bitmap != nil:
+      if fontType == FONT_SDF: freeSDF(bitmap, nil)
+      else: freeBitmap(bitmap, nil)
+    glyph.internalRec = rect(0, 0, bmp.width.float32, bmp.height.float32)
+    result.add glyph
+    bitmaps.add bmp
+  glyphRegistry.add GlyphSet(glyphs: result, bitmaps: bitmaps)
+
+proc LoadFontData*(fileData: string, fontSize: int,
+                   codepoints: openArray[int],
+                   fontType: FontType): seq[GlyphInfo] =
+  ## Load font data for further use (e.g. GenImageFontAtlas).
+  ## `fileData` is the raw TTF/OTF file content; empty
+  ## `codepoints` loads the default printable ASCII set (32..126).
+  loadFontDataImpl(fileData, fontSize, codepoints, fontType)
+
+proc LoadFontData*(fileData: openArray[uint8], fontSize: int,
+                   codepoints: openArray[int],
+                   fontType: FontType): seq[GlyphInfo] =
+  ## Load font data for further use, from a byte buffer.
+  var data = newString(fileData.len)
+  if fileData.len > 0:
+    copyMem(addr data[0], unsafeAddr fileData[0], fileData.len)
+  loadFontDataImpl(data, fontSize, codepoints, fontType)
+
+proc LoadFontData*(fileData: string, fontSize: int,
+                   codepoints: openArray[int], fontType: int):
+                   seq[GlyphInfo] =
+  ## Load font data for further use (`type` as int, raylib order).
+  loadFontDataImpl(fileData, fontSize, codepoints,
+                   FontType(clamp(fontType, 0, 2)))
+
+proc UnloadFontData*(glyphs: var seq[GlyphInfo]) =
+  ## Unload font chars info data (RAM), including the per-glyph
+  ## bitmaps kept for GenImageFontAtlas.
+  let idx = findGlyphSet(glyphs)
+  if idx >= 0: glyphRegistry.delete(idx)
+  glyphs = @[]
+
+proc UnloadFontData*(glyphs: seq[GlyphInfo], glyphCount: int) =
+  ## Unload font chars info data (RAM), raylib signature. Releases
+  ## the registered bitmaps; the caller's seq itself is a copy, so
+  ## prefer the `var` overload to also clear it.
+  let n = clamp(glyphCount, 0, glyphs.len)
+  if n == 0: return
+  let idx = findGlyphSet(glyphs.toOpenArray(0, n - 1))
+  if idx >= 0: glyphRegistry.delete(idx)
+
+proc GenImageFontAtlas*(glyphs: openArray[GlyphInfo],
+                        glyphRecs: var seq[Rectangle], fontSize,
+                        padding, packMethod: int): Image =
+  ## Generate image font atlas using chars info. The atlas is a
+  ## grayscale (PIXELFORMAT_UNCOMPRESSED_GRAYSCALE) image, one byte
+  ## per pixel; `glyphRecs` receives each glyph's rectangle in it.
+  ## packMethod 0: basic shelf packing (raylib); 1: skyline
+  ## best-fit packing. Glyph bitmaps come from LoadFontData's
+  ## registry; glyphs without registered bitmaps (e.g. built by
+  ## hand) are packed as blank boxes of their internalRec size.
+  glyphRecs = newSeq[Rectangle](glyphs.len)
+  if glyphs.len == 0:
+    return Image(width: 0, height: 0, mipmaps: 1,
+                 format: PIXELFORMAT_UNCOMPRESSED_GRAYSCALE.ord)
+  let setIdx = findGlyphSet(glyphs)
+  var glyphWs = newSeq[int](glyphs.len)
+  var glyphHs = newSeq[int](glyphs.len)
+  for i in 0 ..< glyphs.len:
+    if setIdx >= 0:
+      glyphWs[i] = glyphRegistry[setIdx].bitmaps[i].width
+      glyphHs[i] = glyphRegistry[setIdx].bitmaps[i].height
+    else:
+      glyphWs[i] = int(glyphs[i].internalRec.width)
+      glyphHs[i] = int(glyphs[i].internalRec.height)
+  template glyphW(i: int): int = glyphWs[i]
+  template glyphH(i: int): int = glyphHs[i]
+  let pad = max(padding, 0)
+  var totalWidth = 0
+  var maxGlyphH = max(fontSize, 1)
+  for i in 0 ..< glyphs.len:
+    totalWidth += glyphW(i) + 2 * pad
+    maxGlyphH = max(maxGlyphH, glyphH(i))
+  # Power-of-two atlas, sized from total area like raylib, then
+  # grown until every glyph fits (raylib drops the overflow).
+  let totalArea = float(totalWidth * (maxGlyphH + 2 * pad)) * 1.2
+  var atlasW = 16
+  while float(atlasW * atlasW) < totalArea: atlasW *= 2
+  var atlasH = if totalArea < float(atlasW * atlasW) / 2: atlasW div 2
+               else: atlasW
+  atlasH = max(atlasH, 16)
+  var placed: seq[tuple[x, y: int]]
+  while true:
+    placed = newSeq[tuple[x, y: int]](glyphs.len)
+    var fits = true
+    if packMethod == 1:
+      # Skyline best-fit: track the top profile per column.
+      var skyline = newSeq[int](atlasW)
+      for i in 0 ..< glyphs.len:
+        let w = glyphW(i) + 2 * pad
+        let h = glyphH(i) + 2 * pad
+        var bestX = -1
+        var bestY = int.high
+        var x = 0
+        while x + w <= atlasW:
+          var y = 0
+          for cx in x ..< x + w: y = max(y, skyline[cx])
+          if y < bestY:
+            bestY = y
+            bestX = x
+          inc x
+        if bestX < 0 or bestY + h > atlasH:
+          fits = false
+          break
+        placed[i] = (bestX + pad, bestY + pad)
+        for cx in bestX ..< bestX + w:
+          skyline[cx] = bestY + h
+    else:
+      var offsetX = pad
+      var offsetY = pad
+      var rowH = 0
+      for i in 0 ..< glyphs.len:
+        let w = glyphW(i)
+        let h = glyphH(i)
+        if offsetX + w + pad > atlasW:
+          offsetX = pad
+          offsetY += rowH + 2 * pad
+          rowH = 0
+        if offsetY + h + pad > atlasH or w + 2 * pad > atlasW:
+          fits = false
+          break
+        placed[i] = (offsetX, offsetY)
+        offsetX += w + 2 * pad
+        rowH = max(rowH, h)
+    if fits: break
+    if atlasW <= atlasH: atlasW *= 2
+    else: atlasH *= 2
+    if atlasW > 8192 or atlasH > 8192:
+      logMsg("GenImageFontAtlas: glyphs do not fit in 8192x8192")
+      return Image(width: 0, height: 0, mipmaps: 1,
+                   format: PIXELFORMAT_UNCOMPRESSED_GRAYSCALE.ord)
+  result = Image(data: newSeq[uint8](atlasW * atlasH), width: atlasW,
+                 height: atlasH, mipmaps: 1,
+                 format: PIXELFORMAT_UNCOMPRESSED_GRAYSCALE.ord)
+  for i in 0 ..< glyphs.len:
+    let w = glyphW(i)
+    let h = glyphH(i)
+    glyphRecs[i] = rect(placed[i].x.float32, placed[i].y.float32,
+                        w.float32, h.float32)
+    if setIdx >= 0:
+      let bmp = glyphRegistry[setIdx].bitmaps[i]
+      for y in 0 ..< h:
+        for x in 0 ..< w:
+          result.data[(placed[i].y + y) * atlasW + placed[i].x + x] =
+            bmp.pixels[y * w + x]
+
+proc GenImageFontAtlas*(glyphs: openArray[GlyphInfo], fontSize,
+                        padding, packMethod: int):
+                        tuple[image: Image, glyphRecs: seq[Rectangle]] =
+  ## Generate image font atlas, returning image and glyph
+  ## rectangles together.
+  var recs: seq[Rectangle]
+  let image = GenImageFontAtlas(glyphs, recs, fontSize, padding,
+                                packMethod)
+  (image, recs)
+
+
+proc fontFromGlyphs(glyphs: seq[GlyphInfo], fontSize, padding: int,
+                    ascent: float32): Font =
+  ## Build a GPU Font from LoadFontData glyphs via the atlas image.
+  var recs: seq[Rectangle]
+  let atlas = GenImageFontAtlas(glyphs, recs, fontSize, padding, 0)
+  if atlas.width == 0: return Font()
+  result = Font(baseSize: fontSize, glyphCount: glyphs.len,
+                glyphPadding: padding, internalAscent: ascent,
+                internalAlphaTex: true)
+  result.texture = uploadAtlas(atlas.data, atlas.width, atlas.height)
+  result.glyphs = glyphs
+  for i in 0 ..< result.glyphs.len:
+    result.glyphs[i].internalRec = recs[i]
+
+proc loadFontFromData(data: string, fontSize: int,
+                      codepoints: openArray[int],
+                      fontType: FontType = FONT_DEFAULT): Font =
+  if data.len == 0 or fontSize <= 0: return Font()
+  var probe: FontInfo
+  let probeOffset = getFontOffsetForIndex(
+    cast[ptr uint8](unsafeAddr data[0]), 0)
+  if probeOffset < 0 or initFont(addr probe,
+      cast[ptr uint8](unsafeAddr data[0]), probeOffset) == 0:
+    logMsg("LoadFont: stb_truetype could not parse the font data")
+    return Font()
+  var ascent, descent, lineGap: cfloat
+  getScaledFontVMetrics(cast[ptr uint8](unsafeAddr data[0]), 0,
+                        fontSize.cfloat, addr ascent, addr descent,
+                        addr lineGap)
+  if fontType == FONT_SDF:
+    # SDF glyphs carry their own padding; pack them via the atlas.
+    var glyphs = loadFontDataImpl(data, fontSize, codepoints, fontType)
+    if glyphs.len == 0: return Font()
+    result = fontFromGlyphs(glyphs, fontSize, 4, ascent)
+    UnloadFontData(glyphs)
+    return result
+  let cps = defaultCodepoints(codepoints)
   var packed = newSeq[PackedChar](cps.len)
   var cpInts = newSeq[cint](cps.len)
   for i, cp in cps: cpInts[i] = cp.cint
@@ -103,7 +589,7 @@ proc loadFontFromData(data: string, fontSize: int,
   var atlasH = 512
   var pixels: seq[uint8]
   var ok = false
-  while atlasW <= 2048 and not ok:
+  while atlasW <= 4096 and not ok:
     pixels = newSeq[uint8](atlasW * atlasH)
     var ctx: PackContext
     if packBegin(addr ctx, addr pixels[0], atlasW.cint, atlasH.cint, 0, 1,
@@ -121,10 +607,9 @@ proc loadFontFromData(data: string, fontSize: int,
   if not ok:
     logMsg("LoadFont: did not fit in the atlas")
     return Font()
-  var ascent, descent, lineGap: cfloat
-  getScaledFontVMetrics(cast[ptr uint8](unsafeAddr data[0]), 0,
-                        fontSize.cfloat, addr ascent, addr descent,
-                        addr lineGap)
+  if fontType == FONT_BITMAP:
+    for p in pixels.mitems:
+      p = if p < 80: 0'u8 else: 255'u8
   result = Font(baseSize: fontSize, glyphCount: cps.len, glyphPadding: 1,
                 internalAscent: ascent, internalAlphaTex: true)
   result.texture = uploadAtlas(pixels, atlasW, atlasH)
@@ -136,67 +621,150 @@ proc loadFontFromData(data: string, fontSize: int,
                         (pc.x1 - pc.x0).float32, (pc.y1 - pc.y0).float32),
       internalAdvance: pc.xadvance)
 
-# ------------------------------------------------------- 3x5 bitmap font
-const Glyph3x5: array[char, string] = block:
-  var t: array[char, string]
-  for c in char.low .. char.high: t[c] = "000000000000000"
-  t['A'] = "010101111101101"; t['B'] = "110101110101110"
-  t['C'] = "011100100100011"; t['D'] = "110101101101110"
-  t['E'] = "111100110100111"; t['F'] = "111100110100100"
-  t['G'] = "011100101101011"; t['H'] = "101101111101101"
-  t['I'] = "111010010010111"; t['J'] = "001001001101010"
-  t['K'] = "101101110101101"; t['L'] = "100100100100111"
-  t['M'] = "101111111101101"; t['N'] = "101111111111101"
-  t['O'] = "010101101101010"; t['P'] = "110101110100100"
-  t['Q'] = "010101101010001"; t['R'] = "110101110101101"
-  t['S'] = "011100010001110"; t['T'] = "111010010010010"
-  t['U'] = "101101101101111"; t['V'] = "101101101101010"
-  t['W'] = "101101111111101"; t['X'] = "101101010101101"
-  t['Y'] = "101101010010010"; t['Z'] = "111001010100111"
-  t['0'] = "111101101101111"; t['1'] = "010110010010111"
-  t['2'] = "111001111100111"; t['3'] = "111001011001111"
-  t['4'] = "101101111001001"; t['5'] = "111100111001111"
-  t['6'] = "111100111101111"; t['7'] = "111001001010010"
-  t['8'] = "111101111101111"; t['9'] = "111101111001111"
-  t[' '] = "000000000000000"; t['.'] = "000000000000010"
-  t[','] = "000000000010100"; t[':'] = "000010000010000"
-  t['-'] = "000000111000000"; t['+'] = "000010111010000"
-  t['/'] = "001001010100100"; t['('] = "001010010010001"
-  t[')'] = "100010010010100"; t['!'] = "010010010000010"
-  t['?'] = "110001011000010"; t['%'] = "101001010100101"
-  t['='] = "000111000111000"; t['<'] = "001010100010001"
-  t['>'] = "100010001010100"; t['_'] = "000000000000111"
-  t
+# ------------------------------------------------- 8x8 bitmap fallback
+# Full printable ASCII (32..126): distinct lowercase, digits and
+# punctuation, descenders included. One byte per row, MSB = leftmost
+# pixel. Glyphs were rasterized from DejaVu Sans Mono (free license,
+# Bitstream Vera / DejaVu) at 8px and thresholded; the '[' glyph was
+# hand-adjusted so it differs from 'l'. Cell is 8x8, advance 8,
+# baseline at row 6 (ascent 6, descenders use rows 6..7).
+
+const Glyph8x8: array[95, array[8, uint8]] = [
+    [0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8], #  
+    [0x10'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x00'u8, 0x10'u8, 0x00'u8, 0x00'u8], # !
+    [0x28'u8, 0x28'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8], # "
+    [0x18'u8, 0x7C'u8, 0x28'u8, 0x7C'u8, 0x30'u8, 0x70'u8, 0x00'u8, 0x00'u8], # hash
+    [0x10'u8, 0x38'u8, 0x30'u8, 0x38'u8, 0x1C'u8, 0x38'u8, 0x10'u8, 0x00'u8], # $
+    [0x60'u8, 0x50'u8, 0x78'u8, 0x7C'u8, 0x14'u8, 0x1C'u8, 0x00'u8, 0x00'u8], # %
+    [0x38'u8, 0x20'u8, 0x20'u8, 0x54'u8, 0x4C'u8, 0x3C'u8, 0x00'u8, 0x00'u8], # &
+    [0x10'u8, 0x10'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8], # '
+    [0x10'u8, 0x10'u8, 0x30'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x00'u8, 0x00'u8], # (
+    [0x10'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x20'u8, 0x00'u8, 0x00'u8], # )
+    [0x38'u8, 0x38'u8, 0x38'u8, 0x38'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8], # *
+    [0x00'u8, 0x10'u8, 0x10'u8, 0x7C'u8, 0x10'u8, 0x10'u8, 0x00'u8, 0x00'u8], # +
+    [0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x10'u8, 0x10'u8, 0x00'u8], # ,
+    [0x00'u8, 0x00'u8, 0x00'u8, 0x38'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8], # -
+    [0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x10'u8, 0x00'u8, 0x00'u8], # .
+    [0x08'u8, 0x08'u8, 0x10'u8, 0x10'u8, 0x20'u8, 0x20'u8, 0x60'u8, 0x00'u8], # /
+    [0x38'u8, 0x68'u8, 0x78'u8, 0x68'u8, 0x68'u8, 0x38'u8, 0x00'u8, 0x00'u8], # 0
+    [0x30'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x3C'u8, 0x00'u8, 0x00'u8], # 1
+    [0x78'u8, 0x08'u8, 0x08'u8, 0x10'u8, 0x20'u8, 0x78'u8, 0x00'u8, 0x00'u8], # 2
+    [0x78'u8, 0x08'u8, 0x08'u8, 0x38'u8, 0x08'u8, 0x78'u8, 0x00'u8, 0x00'u8], # 3
+    [0x18'u8, 0x18'u8, 0x28'u8, 0x28'u8, 0x7C'u8, 0x08'u8, 0x00'u8, 0x00'u8], # 4
+    [0x38'u8, 0x20'u8, 0x38'u8, 0x08'u8, 0x08'u8, 0x78'u8, 0x00'u8, 0x00'u8], # 5
+    [0x38'u8, 0x20'u8, 0x60'u8, 0x78'u8, 0x68'u8, 0x38'u8, 0x00'u8, 0x00'u8], # 6
+    [0x78'u8, 0x08'u8, 0x08'u8, 0x10'u8, 0x10'u8, 0x30'u8, 0x00'u8, 0x00'u8], # 7
+    [0x38'u8, 0x68'u8, 0x28'u8, 0x38'u8, 0x68'u8, 0x38'u8, 0x00'u8, 0x00'u8], # 8
+    [0x38'u8, 0x68'u8, 0x38'u8, 0x08'u8, 0x08'u8, 0x38'u8, 0x00'u8, 0x00'u8], # 9
+    [0x00'u8, 0x00'u8, 0x10'u8, 0x00'u8, 0x00'u8, 0x10'u8, 0x00'u8, 0x00'u8], # :
+    [0x00'u8, 0x00'u8, 0x10'u8, 0x00'u8, 0x00'u8, 0x10'u8, 0x10'u8, 0x00'u8], # ;
+    [0x00'u8, 0x00'u8, 0x0C'u8, 0x70'u8, 0x70'u8, 0x0C'u8, 0x00'u8, 0x00'u8], # <
+    [0x00'u8, 0x00'u8, 0x7C'u8, 0x00'u8, 0x7C'u8, 0x00'u8, 0x00'u8, 0x00'u8], # =
+    [0x00'u8, 0x00'u8, 0x60'u8, 0x18'u8, 0x18'u8, 0x60'u8, 0x00'u8, 0x00'u8], # >
+    [0x38'u8, 0x08'u8, 0x10'u8, 0x10'u8, 0x00'u8, 0x10'u8, 0x00'u8, 0x00'u8], # ?
+    [0x00'u8, 0x38'u8, 0x6C'u8, 0x5C'u8, 0x5C'u8, 0x60'u8, 0x38'u8, 0x00'u8], # @
+    [0x10'u8, 0x38'u8, 0x28'u8, 0x28'u8, 0x78'u8, 0x4C'u8, 0x00'u8, 0x00'u8], # A
+    [0x78'u8, 0x68'u8, 0x68'u8, 0x78'u8, 0x6C'u8, 0x78'u8, 0x00'u8, 0x00'u8], # B
+    [0x38'u8, 0x20'u8, 0x60'u8, 0x60'u8, 0x20'u8, 0x38'u8, 0x00'u8, 0x00'u8], # C
+    [0x78'u8, 0x68'u8, 0x68'u8, 0x68'u8, 0x68'u8, 0x78'u8, 0x00'u8, 0x00'u8], # D
+    [0x38'u8, 0x20'u8, 0x20'u8, 0x38'u8, 0x20'u8, 0x3C'u8, 0x00'u8, 0x00'u8], # E
+    [0x3C'u8, 0x20'u8, 0x20'u8, 0x38'u8, 0x20'u8, 0x20'u8, 0x00'u8, 0x00'u8], # F
+    [0x38'u8, 0x60'u8, 0x40'u8, 0x5C'u8, 0x6C'u8, 0x38'u8, 0x00'u8, 0x00'u8], # G
+    [0x6C'u8, 0x6C'u8, 0x6C'u8, 0x7C'u8, 0x6C'u8, 0x6C'u8, 0x00'u8, 0x00'u8], # H
+    [0x38'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x38'u8, 0x00'u8, 0x00'u8], # I
+    [0x38'u8, 0x08'u8, 0x08'u8, 0x08'u8, 0x08'u8, 0x78'u8, 0x00'u8, 0x00'u8], # J
+    [0x6C'u8, 0x78'u8, 0x70'u8, 0x70'u8, 0x68'u8, 0x6C'u8, 0x00'u8, 0x00'u8], # K
+    [0x20'u8, 0x20'u8, 0x20'u8, 0x20'u8, 0x20'u8, 0x3C'u8, 0x00'u8, 0x00'u8], # L
+    [0x6C'u8, 0x6C'u8, 0x7C'u8, 0x54'u8, 0x44'u8, 0x44'u8, 0x00'u8, 0x00'u8], # M
+    [0x6C'u8, 0x6C'u8, 0x7C'u8, 0x7C'u8, 0x7C'u8, 0x6C'u8, 0x00'u8, 0x00'u8], # N
+    [0x38'u8, 0x68'u8, 0x6C'u8, 0x6C'u8, 0x68'u8, 0x38'u8, 0x00'u8, 0x00'u8], # O
+    [0x38'u8, 0x2C'u8, 0x38'u8, 0x20'u8, 0x20'u8, 0x20'u8, 0x00'u8, 0x00'u8], # P
+    [0x38'u8, 0x68'u8, 0x6C'u8, 0x6C'u8, 0x68'u8, 0x38'u8, 0x08'u8, 0x00'u8], # Q
+    [0x78'u8, 0x68'u8, 0x78'u8, 0x68'u8, 0x68'u8, 0x64'u8, 0x00'u8, 0x00'u8], # R
+    [0x38'u8, 0x60'u8, 0x30'u8, 0x18'u8, 0x08'u8, 0x78'u8, 0x00'u8, 0x00'u8], # S
+    [0x7C'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x00'u8, 0x00'u8], # T
+    [0x68'u8, 0x68'u8, 0x68'u8, 0x68'u8, 0x68'u8, 0x38'u8, 0x00'u8, 0x00'u8], # U
+    [0x4C'u8, 0x68'u8, 0x28'u8, 0x28'u8, 0x38'u8, 0x10'u8, 0x00'u8, 0x00'u8], # V
+    [0x44'u8, 0x44'u8, 0x54'u8, 0x7C'u8, 0x68'u8, 0x28'u8, 0x00'u8, 0x00'u8], # W
+    [0x6C'u8, 0x28'u8, 0x10'u8, 0x30'u8, 0x28'u8, 0x4C'u8, 0x00'u8, 0x00'u8], # X
+    [0x4C'u8, 0x28'u8, 0x30'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x00'u8, 0x00'u8], # Y
+    [0x7C'u8, 0x08'u8, 0x10'u8, 0x10'u8, 0x20'u8, 0x7C'u8, 0x00'u8, 0x00'u8], # Z
+    [0x1C'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x1C'u8, 0x00'u8], # [
+    [0x60'u8, 0x20'u8, 0x20'u8, 0x10'u8, 0x10'u8, 0x08'u8, 0x08'u8, 0x00'u8], # backslash
+    [0x10'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x30'u8, 0x00'u8, 0x00'u8], # ]
+    [0x30'u8, 0x68'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8], # ^
+    [0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x7C'u8], # _
+    [0x30'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8], # `
+    [0x00'u8, 0x00'u8, 0x38'u8, 0x38'u8, 0x68'u8, 0x38'u8, 0x00'u8, 0x00'u8], # a
+    [0x20'u8, 0x20'u8, 0x38'u8, 0x28'u8, 0x28'u8, 0x38'u8, 0x00'u8, 0x00'u8], # b
+    [0x00'u8, 0x00'u8, 0x38'u8, 0x20'u8, 0x20'u8, 0x38'u8, 0x00'u8, 0x00'u8], # c
+    [0x08'u8, 0x08'u8, 0x38'u8, 0x68'u8, 0x68'u8, 0x38'u8, 0x00'u8, 0x00'u8], # d
+    [0x00'u8, 0x00'u8, 0x38'u8, 0x7C'u8, 0x60'u8, 0x38'u8, 0x00'u8, 0x00'u8], # e
+    [0x10'u8, 0x10'u8, 0x38'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x00'u8, 0x00'u8], # f
+    [0x00'u8, 0x00'u8, 0x38'u8, 0x68'u8, 0x68'u8, 0x38'u8, 0x08'u8, 0x38'u8], # g
+    [0x20'u8, 0x20'u8, 0x38'u8, 0x28'u8, 0x28'u8, 0x28'u8, 0x00'u8, 0x00'u8], # h
+    [0x00'u8, 0x00'u8, 0x30'u8, 0x10'u8, 0x10'u8, 0x78'u8, 0x00'u8, 0x00'u8], # i
+    [0x00'u8, 0x00'u8, 0x30'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x30'u8], # j
+    [0x20'u8, 0x20'u8, 0x28'u8, 0x30'u8, 0x38'u8, 0x2C'u8, 0x00'u8, 0x00'u8], # k
+    [0x10'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x18'u8, 0x00'u8, 0x00'u8], # l
+    [0x00'u8, 0x00'u8, 0x78'u8, 0x5C'u8, 0x54'u8, 0x54'u8, 0x00'u8, 0x00'u8], # m
+    [0x00'u8, 0x00'u8, 0x38'u8, 0x28'u8, 0x28'u8, 0x28'u8, 0x00'u8, 0x00'u8], # n
+    [0x00'u8, 0x00'u8, 0x38'u8, 0x68'u8, 0x68'u8, 0x38'u8, 0x00'u8, 0x00'u8], # o
+    [0x00'u8, 0x00'u8, 0x38'u8, 0x28'u8, 0x28'u8, 0x38'u8, 0x20'u8, 0x20'u8], # p
+    [0x00'u8, 0x00'u8, 0x38'u8, 0x68'u8, 0x68'u8, 0x38'u8, 0x08'u8, 0x08'u8], # q
+    [0x00'u8, 0x00'u8, 0x3C'u8, 0x30'u8, 0x20'u8, 0x20'u8, 0x00'u8, 0x00'u8], # r
+    [0x00'u8, 0x00'u8, 0x38'u8, 0x20'u8, 0x18'u8, 0x38'u8, 0x00'u8, 0x00'u8], # s
+    [0x00'u8, 0x30'u8, 0x78'u8, 0x30'u8, 0x30'u8, 0x18'u8, 0x00'u8, 0x00'u8], # t
+    [0x00'u8, 0x00'u8, 0x28'u8, 0x28'u8, 0x28'u8, 0x38'u8, 0x00'u8, 0x00'u8], # u
+    [0x00'u8, 0x00'u8, 0x68'u8, 0x28'u8, 0x38'u8, 0x10'u8, 0x00'u8, 0x00'u8], # v
+    [0x00'u8, 0x00'u8, 0x44'u8, 0x54'u8, 0x78'u8, 0x28'u8, 0x00'u8, 0x00'u8], # w
+    [0x00'u8, 0x00'u8, 0x28'u8, 0x30'u8, 0x38'u8, 0x68'u8, 0x00'u8, 0x00'u8], # x
+    [0x00'u8, 0x00'u8, 0x6C'u8, 0x28'u8, 0x38'u8, 0x10'u8, 0x10'u8, 0x60'u8], # y
+    [0x00'u8, 0x00'u8, 0x38'u8, 0x00'u8, 0x00'u8, 0x38'u8, 0x00'u8, 0x00'u8], # z
+    [0x10'u8, 0x10'u8, 0x30'u8, 0x10'u8, 0x10'u8, 0x18'u8, 0x00'u8, 0x00'u8], # {
+    [0x10'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x00'u8], # |
+    [0x10'u8, 0x10'u8, 0x18'u8, 0x10'u8, 0x10'u8, 0x30'u8, 0x00'u8, 0x00'u8], # }
+    [0x00'u8, 0x00'u8, 0x00'u8, 0x7C'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8], # ~
+]
 
 proc loadBitmapFallbackFont(): Font =
-  ## 128x64 atlas: each glyph is 3x5 with a 1px margin (4x6 cell).
+  ## 128x48 atlas: 16 columns of 8x8 cells (95 glyphs, 6 rows).
   let atlasW = 128
-  let atlasH = 64
+  let atlasH = 48
   var pixels = newSeq[uint8](atlasW * atlasH)
-  result = Font(baseSize: 5, glyphPadding: 1, internalAscent: 5,
+  result = Font(baseSize: 8, glyphPadding: 0, internalAscent: 6,
                 internalAlphaTex: true)
-  var idx = 0
-  for cp in 32 .. 126:
-    let ch = if cp >= 'a'.ord and cp <= 'z'.ord: char(cp - 32)
-             else: char(cp)
-    let bits = Glyph3x5[ch]
-    let cx = (idx mod 32) * 4
-    let cy = (idx div 32) * 6
-    for row in 0 ..< 5:
-      for col in 0 ..< 3:
-        if bits[row * 3 + col] == '1':
+  for idx in 0 ..< 95:
+    let cp = 32 + idx
+    let cx = (idx mod 16) * 8
+    let cy = (idx div 16) * 8
+    for row in 0 ..< 8:
+      let bits = Glyph8x8[idx][row]
+      for col in 0 ..< 8:
+        if (bits and (0x80'u8 shr col)) != 0:
           pixels[(cy + row) * atlasW + cx + col] = 255
-    result.glyphs.add GlyphInfo(value: cp, offsetX: 0, offsetY: -5,
-      advanceX: 4, internalRec: rect(cx.float32, cy.float32, 3, 5),
-      internalAdvance: 4)
-    inc idx
+    result.glyphs.add GlyphInfo(value: cp, offsetX: 0, offsetY: -6,
+      advanceX: 8, internalRec: rect(cx.float32, cy.float32, 8, 8),
+      internalAdvance: 8)
   result.glyphCount = result.glyphs.len
   result.texture = uploadAtlas(pixels, atlasW, atlasH)
 
 var defaultFont: Font
 var defaultFontLoaded: bool
+var textLineSpacing = 2 ## raylib default
+
+type FontAtlasData = object
+  ## CPU copy of a font atlas, kept for ExportFontAsCode (the GPU
+  ## texture alone cannot be read back before InitWindow).
+  texId: uint32
+  width, height, format: int
+  pixels: seq[uint8]
+
+var fontAtlasRegistry: seq[FontAtlasData]
 
 proc GetFontDefault*(): Font =
+  ## Get the default Font (system font, or the 8x8 bitmap fallback
+  ## when no system font exists).
   if defaultFontLoaded: return defaultFont
   if not ready: return Font()
   let path = findSystemFont()
@@ -209,7 +777,7 @@ proc GetFontDefault*(): Font =
     except IOError:
       discard
   if defaultFont.glyphCount == 0:
-    logMsg("default font: no system font found, using 3x5 bitmap")
+    logMsg("default font: no system font found, using 8x8 bitmap")
     defaultFont = loadBitmapFallbackFont()
   defaultFont.internalIsDefault = true
   defaultFontLoaded = true
@@ -217,6 +785,9 @@ proc GetFontDefault*(): Font =
 
 proc LoadFontEx*(fileName: string, fontSize: int,
                  codepoints: openArray[int]): Font =
+  ## Load font from file with extended parameters, use empty
+  ## codepoints to load the default character set; font size is
+  ## provided in pixels height.
   try:
     let data = readFile(fileName)
     result = loadFontFromData(data, fontSize, codepoints)
@@ -225,23 +796,101 @@ proc LoadFontEx*(fileName: string, fontSize: int,
     result = Font()
 
 proc LoadFont*(fileName: string): Font =
+  ## Load font from file into GPU memory (VRAM).
   LoadFontEx(fileName, 32, [])
 
+proc LoadFontFromMemory*(fileType: string, fileData: string,
+                         fontSize: int,
+                         codepoints: openArray[int]): Font =
+  ## Load font from memory buffer, fileType refers to extension:
+  ## i.e. '.ttf' ('.otf' and '.ttc' also accepted; stb_truetype
+  ## parses all of them). Unsupported types or unparseable data
+  ## return an empty Font (check with IsFontValid) instead of
+  ## raylib's silent default-font substitution.
+  let ext = fileType.toLowerAscii
+  if ext notin [".ttf", ".otf", ".ttc", "ttf", "otf", "ttc"]:
+    logMsg("LoadFontFromMemory: unsupported file type " & fileType)
+    return Font()
+  loadFontFromData(fileData, fontSize, codepoints)
+
+proc LoadFontFromMemory*(fileType: string,
+                         fileData: openArray[uint8], fontSize: int,
+                         codepoints: openArray[int]): Font =
+  ## Load font from a memory byte buffer (see the string overload).
+  var data = newString(fileData.len)
+  if fileData.len > 0:
+    copyMem(addr data[0], unsafeAddr fileData[0], fileData.len)
+  LoadFontFromMemory(fileType, data, fontSize, codepoints)
+
+proc LoadFontFromMemory*(fileType: string, fileData: string,
+                         fontSize: int, codepoints: openArray[int],
+                         fontType: FontType): Font =
+  ## Load font from memory with an explicit generation method
+  ## (FONT_DEFAULT / FONT_BITMAP / FONT_SDF). Note: SDF glyphs need
+  ## an SDF shader to look right; rayndl's text shader samples the
+  ## atlas as alpha, so an SDF font drawn directly looks bloated.
+  let ext = fileType.toLowerAscii
+  if ext notin [".ttf", ".otf", ".ttc", "ttf", "otf", "ttc"]:
+    logMsg("LoadFontFromMemory: unsupported file type " & fileType)
+    return Font()
+  loadFontFromData(fileData, fontSize, codepoints, fontType)
+
+proc IsFontValid*(font: Font): bool =
+  ## Check if a font is valid (font data loaded, WARNING: GPU
+  ## texture not checked).
+  font.baseSize > 0 and font.glyphCount > 0 and
+    font.glyphs.len >= font.glyphCount
+
+proc IsFontReady*(font: Font): bool =
+  ## rayndl's earlier name for IsFontValid, kept for compatibility.
+  IsFontValid(font)
+
 proc UnloadFont*(font: Font) =
+  ## Unload font from GPU memory (VRAM). The default font is owned
+  ## by rayndl and is not unloaded.
   if font.internalIsDefault: return
+  var i = 0
+  while i < fontAtlasRegistry.len:
+    if fontAtlasRegistry[i].texId == font.texture.id:
+      fontAtlasRegistry.delete(i)
+    else:
+      inc i
   if font.texture.internalTex != nil:
     releaseGPUTexture(device, cast[GPUTexture](font.texture.internalTex))
-proc IsFontReady*(font: Font): bool = font.glyphCount > 0
+
+proc GetGlyphIndex*(font: Font, codepoint: int): int =
+  ## Get glyph index position in font for a codepoint (unicode
+  ## character), fallback to '?' if not found.
+  var fallback = 0
+  for i, g in font.glyphs:
+    if g.value == '?'.ord: fallback = i
+    if g.value == codepoint: return i
+  fallback
+
+proc GetGlyphInfo*(font: Font, codepoint: int): GlyphInfo =
+  ## Get glyph font info data for a codepoint (unicode character),
+  ## fallback to '?' if not found.
+  if font.glyphs.len == 0:
+    return GlyphInfo(value: codepoint,
+                     internalAdvance: font.baseSize.float32 / 2)
+  font.glyphs[GetGlyphIndex(font, codepoint)]
+
+proc GetGlyphAtlasRec*(font: Font, codepoint: int): Rectangle =
+  ## Get glyph rectangle in font atlas for a codepoint (unicode
+  ## character), fallback to '?' if not found.
+  GetGlyphInfo(font, codepoint).internalRec
 
 proc glyphFor(font: Font, cp: int): GlyphInfo =
-  for g in font.glyphs:
-    if g.value == cp: return g
-  for g in font.glyphs:
-    if g.value == '?'.ord: return g
-  GlyphInfo(value: cp, internalAdvance: font.baseSize.float32 / 2)
+  GetGlyphInfo(font, cp)
+
+proc SetTextLineSpacing*(spacing: int) =
+  ## Set vertical line spacing when drawing with line-breaks
+  ## (extra pixels between lines; raylib default is 2).
+  textLineSpacing = spacing
 
 proc MeasureTextEx*(font: Font, text: string, fontSize,
                     spacing: float32): Vector2 =
+  ## Measure string size for Font.
   let f = if font.glyphCount > 0: font else: GetFontDefault()
   if f.baseSize == 0: return vec2(0, 0)
   let scale = fontSize / f.baseSize.float32
@@ -249,8 +898,11 @@ proc MeasureTextEx*(font: Font, text: string, fontSize,
   var lineW = 0.0'f32
   var lines = 1
   var first = true
-  for rune in text.runes:
-    let cp = rune.int
+  var i = 0
+  while i < text.len:
+    var size = 1
+    let cp = decodeUtf8(text, i, size)
+    i += max(size, 1)
     if cp == '\n'.ord:
       maxW = max(maxW, lineW)
       lineW = 0
@@ -261,13 +913,16 @@ proc MeasureTextEx*(font: Font, text: string, fontSize,
     first = false
     lineW += glyphFor(f, cp).internalAdvance * scale
   maxW = max(maxW, lineW)
-  vec2(maxW, fontSize * lines.float32)
+  vec2(maxW, fontSize + float32(lines - 1) *
+             (fontSize + textLineSpacing.float32))
 
 proc MeasureText*(text: string, fontSize: int): int =
+  ## Measure string width for default font.
   int(MeasureTextEx(GetFontDefault(), text, fontSize.float32, 1).x + 0.5)
 
-proc DrawTextEx*(font: Font, text: string, position: Vector2,
-                 fontSize, spacing: float32, tint: Color) =
+proc drawCodepoints(font: Font, codepoints: openArray[int],
+                    position: Vector2, fontSize, spacing: float32,
+                    tint: Color) =
   let f = if font.glyphCount > 0: font else: GetFontDefault()
   if f.baseSize == 0 or f.texture.internalTex == nil: return
   let scale = fontSize / f.baseSize.float32
@@ -275,13 +930,14 @@ proc DrawTextEx*(font: Font, text: string, position: Vector2,
   let th = f.texture.height.float32
   var cx = position.x
   var baseline = position.y + f.internalAscent * scale
-  batchBegin(pkTri, tkAlpha, f.texture.internalTex,
-             f.texture.internalSampler)
-  for rune in text.runes:
-    let cp = rune.int
+  # Grayscale atlases sample as alpha; color atlases (image fonts
+  # from LoadFontFromImage) sample as RGBA multiplied by the tint.
+  batchBegin(pkTri, if f.internalAlphaTex: tkAlpha else: tkColor,
+             f.texture.internalTex, f.texture.internalSampler)
+  for cp in codepoints:
     if cp == '\n'.ord:
       cx = position.x
-      baseline += fontSize
+      baseline += fontSize + textLineSpacing.float32
       continue
     let g = glyphFor(f, cp)
     let rec = g.internalRec
@@ -302,14 +958,20 @@ proc DrawTextEx*(font: Font, text: string, position: Vector2,
       vert2d(vec2(x0, y1), tint, vec2(u0, v1))
     cx += g.internalAdvance * scale + spacing
 
+proc DrawTextEx*(font: Font, text: string, position: Vector2,
+                 fontSize, spacing: float32, tint: Color) =
+  ## Draw text using font and additional parameters.
+  drawCodepoints(font, LoadCodepoints(text), position, fontSize,
+                 spacing, tint)
+
 proc DrawText*(text: string, posX, posY, fontSize: int, color: Color) =
+  ## Draw text (using default font).
   DrawTextEx(GetFontDefault(), text, vec2(posX.float32, posY.float32),
              fontSize.float32, 1, color)
 
 proc DrawTextPro*(font: Font, text: string, position, origin: Vector2,
                   rotation, fontSize, spacing: float32, tint: Color) =
-  ## Rotates around position-origin (a temporary Camera2D is not
-  ## possible here; applies a manual transform instead).
+  ## Draw text using Font and pro parameters (rotation).
   ## Implementation: draws with an offset DrawTextEx when rotation==0;
   ## with rotation, uses an equivalent Camera2D around the point.
   if rotation == 0:
@@ -326,7 +988,316 @@ proc DrawTextPro*(font: Font, text: string, position, origin: Vector2,
 
 proc DrawTextCodepoint*(font: Font, codepoint: int, position: Vector2,
                         fontSize: float32, tint: Color) =
-  DrawTextEx(font, $Rune(codepoint), position, fontSize, 0, tint)
+  ## Draw one character (codepoint).
+  drawCodepoints(font, [codepoint], position, fontSize, 0, tint)
+
+proc DrawTextCodepoints*(font: Font, codepoints: openArray[int],
+                         position: Vector2, fontSize, spacing: float32,
+                         tint: Color) =
+  ## Draw multiple characters (codepoints). '\n' starts a new line,
+  ## honouring SetTextLineSpacing.
+  drawCodepoints(font, codepoints, position, fontSize, spacing, tint)
 
 proc DrawFPS*(posX, posY: int) =
+  ## Draw current FPS.
   DrawText("FPS: " & $fps, posX, posY, 20, LIME)
+
+# ------------------------------------------------- image font (XNA style)
+proc imagePixelsRgba(image: Image): seq[uint8] =
+  ## Base level of an uncompressed 8/16-bit image as RGBA8 bytes;
+  ## empty for invalid, float or compressed formats. (images.nim
+  ## has the general converter, but it imports this module, so the
+  ## formats an image font realistically uses are handled here.)
+  if image.width <= 0 or image.height <= 0:
+    return @[]
+  let count = image.width * image.height
+  proc need(bytesPerPixel: int): bool =
+    image.data.len >= count * bytesPerPixel
+  result = newSeq[uint8](count * 4)
+  case image.format
+  of PIXELFORMAT_UNCOMPRESSED_GRAYSCALE.ord:
+    if not need(1): return @[]
+    for i in 0 ..< count:
+      let v = image.data[i]
+      result[i * 4] = v; result[i * 4 + 1] = v
+      result[i * 4 + 2] = v; result[i * 4 + 3] = 255
+  of PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA.ord:
+    if not need(2): return @[]
+    for i in 0 ..< count:
+      let v = image.data[i * 2]
+      result[i * 4] = v; result[i * 4 + 1] = v
+      result[i * 4 + 2] = v; result[i * 4 + 3] = image.data[i * 2 + 1]
+  of PIXELFORMAT_UNCOMPRESSED_R5G6B5.ord:
+    if not need(2): return @[]
+    for i in 0 ..< count:
+      let p = image.data[i * 2].uint16 or
+              (image.data[i * 2 + 1].uint16 shl 8)
+      result[i * 4] = uint8(((p shr 11) and 0x1F) * 255 div 31)
+      result[i * 4 + 1] = uint8(((p shr 5) and 0x3F) * 255 div 63)
+      result[i * 4 + 2] = uint8((p and 0x1F) * 255 div 31)
+      result[i * 4 + 3] = 255
+  of PIXELFORMAT_UNCOMPRESSED_R8G8B8.ord:
+    if not need(3): return @[]
+    for i in 0 ..< count:
+      result[i * 4] = image.data[i * 3]
+      result[i * 4 + 1] = image.data[i * 3 + 1]
+      result[i * 4 + 2] = image.data[i * 3 + 2]
+      result[i * 4 + 3] = 255
+  of PIXELFORMAT_UNCOMPRESSED_R5G5B5A1.ord:
+    if not need(2): return @[]
+    for i in 0 ..< count:
+      let p = image.data[i * 2].uint16 or
+              (image.data[i * 2 + 1].uint16 shl 8)
+      result[i * 4] = uint8(((p shr 11) and 0x1F) * 255 div 31)
+      result[i * 4 + 1] = uint8(((p shr 6) and 0x1F) * 255 div 31)
+      result[i * 4 + 2] = uint8(((p shr 1) and 0x1F) * 255 div 31)
+      result[i * 4 + 3] = if (p and 1) != 0: 255'u8 else: 0'u8
+  of PIXELFORMAT_UNCOMPRESSED_R4G4B4A4.ord:
+    if not need(2): return @[]
+    for i in 0 ..< count:
+      let p = image.data[i * 2].uint16 or
+              (image.data[i * 2 + 1].uint16 shl 8)
+      result[i * 4] = uint8(((p shr 12) and 0xF) * 17)
+      result[i * 4 + 1] = uint8(((p shr 8) and 0xF) * 17)
+      result[i * 4 + 2] = uint8(((p shr 4) and 0xF) * 17)
+      result[i * 4 + 3] = uint8((p and 0xF) * 17)
+  of PIXELFORMAT_UNCOMPRESSED_R8G8B8A8.ord:
+    if not need(4): return @[]
+    result = image.data[0 ..< count * 4]
+  else:
+    return @[]
+
+proc LoadFontFromImage*(image: Image, key: Color,
+                        firstChar: int): Font =
+  ## Load font from Image (XNA style): glyphs are separated by
+  ## `key`-colored spacing. The key color border at the top-left
+  ## gives the character/line spacing, the first glyph column
+  ## gives the character height, and glyphs are scanned left to
+  ## right, top to bottom, starting at codepoint `firstChar` (at
+  ## most 256 glyphs). Key pixels become transparent; glyph colors
+  ## are kept and multiplied by the DrawText tint. On a malformed
+  ## image the default font is returned, as in raylib. Load it
+  ## after InitWindow to draw with it (the atlas texture is only
+  ## uploaded when the GPU is ready, as in raylib); glyph data and
+  ## ExportFontAsCode work either way.
+  var pixels = imagePixelsRgba(image)
+  if pixels.len == 0:
+    logMsg("LoadFontFromImage: unsupported or invalid image format " &
+           $image.format)
+    return GetFontDefault()
+  proc pixelAt(x, y: int): Color =
+    let i = (y * image.width + x) * 4
+    Color(r: pixels[i], g: pixels[i + 1], b: pixels[i + 2],
+          a: pixels[i + 3])
+  # Character/line spacing: first non-key pixel, scanning rows.
+  var charSpacing = 0
+  var lineSpacing = 0
+  block findSpacing:
+    for y in 0 ..< image.height:
+      for x in 0 ..< image.width:
+        if pixelAt(x, y) != key:
+          charSpacing = x
+          lineSpacing = y
+          break findSpacing
+  if charSpacing == 0 or lineSpacing == 0:
+    logMsg("LoadFontFromImage: no key-color border found")
+    return GetFontDefault()
+  # Character height: first glyph column down to the next key row.
+  var charHeight = 0
+  while lineSpacing + charHeight < image.height and
+      pixelAt(charSpacing, lineSpacing + charHeight) != key:
+    inc charHeight
+  if charHeight == 0:
+    return GetFontDefault()
+  # Scan glyph rectangles.
+  const MaxGlyphsFromImage = 256
+  var recs: seq[Rectangle]
+  var line = 0
+  while lineSpacing + line * (charHeight + lineSpacing) <
+        image.height and recs.len < MaxGlyphsFromImage:
+    let y = lineSpacing + line * (charHeight + lineSpacing)
+    var x = charSpacing
+    while x < image.width and pixelAt(x, y) != key and
+        recs.len < MaxGlyphsFromImage:
+      var charWidth = 0
+      while x + charWidth < image.width and
+          pixelAt(x + charWidth, y) != key:
+        inc charWidth
+      recs.add rect(x.float32, y.float32, charWidth.float32,
+                    charHeight.float32)
+      x += charWidth + charSpacing
+    inc line
+  if recs.len == 0:
+    logMsg("LoadFontFromImage: no glyphs found")
+    return GetFontDefault()
+  # Remove the key color (transparent) to avoid scaling artifacts.
+  for i in 0 ..< image.width * image.height:
+    if Color(r: pixels[i * 4], g: pixels[i * 4 + 1],
+             b: pixels[i * 4 + 2], a: pixels[i * 4 + 3]) == key:
+      pixels[i * 4] = 0; pixels[i * 4 + 1] = 0
+      pixels[i * 4 + 2] = 0; pixels[i * 4 + 3] = 0
+  result = Font(baseSize: charHeight, glyphCount: recs.len,
+                glyphPadding: 0,
+                internalAscent: charHeight.float32,
+                internalAlphaTex: false)
+  result.texture = Texture2D(id: nextTexId, width: image.width,
+    height: image.height, mipmaps: 1,
+    format: PIXELFORMAT_UNCOMPRESSED_R8G8B8A8.ord,
+    internalFilter: TEXTURE_FILTER_POINT.ord,
+    internalWrap: TEXTURE_WRAP_CLAMP.ord)
+  inc nextTexId
+  fontAtlasRegistry.add FontAtlasData(texId: result.texture.id,
+    width: image.width, height: image.height,
+    format: PIXELFORMAT_UNCOMPRESSED_R8G8B8A8.ord, pixels: pixels)
+  if ready:
+    let tex = createGpuTexture(image.width, image.height,
+      GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+      GPU_TEXTUREUSAGE_SAMPLER.uint32)
+    result.texture.internalTex = cast[pointer](tex)
+    result.texture.internalSampler = samplerFor(
+      result.texture.internalFilter, result.texture.internalWrap)
+    if tex != nil:
+      uploadPixels(tex, addr pixels[0], image.width, image.height, 4)
+  for i, rec in recs:
+    result.glyphs.add GlyphInfo(value: firstChar + i, offsetX: 0,
+      offsetY: -charHeight, advanceX: rec.width.int,
+      internalRec: rec, internalAdvance: rec.width)
+
+# ------------------------------------------------------ export as code
+proc downloadFontAtlas(font: Font):
+    tuple[width, height, format: int, pixels: seq[uint8]] =
+  ## Atlas pixels for ExportFontAsCode: CPU copy when registered
+  ## (image fonts), otherwise a GPU download (grayscale for alpha
+  ## atlases, RGBA8 for color atlases).
+  for entry in fontAtlasRegistry:
+    if entry.texId == font.texture.id:
+      return (entry.width, entry.height, entry.format, entry.pixels)
+  if font.texture.internalTex == nil or not ready:
+    return (0, 0, 0, @[])
+  let grayscale = font.internalAlphaTex or
+    font.texture.format == PIXELFORMAT_UNCOMPRESSED_GRAYSCALE.ord
+  let bpp = if grayscale: 1 else: 4
+  let w = font.texture.width
+  let h = font.texture.height
+  let size = (w * h * bpp).uint32
+  var tbInfo = GPUTransferBufferCreateInfo(
+    usage: GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, size: size)
+  let tb = createGPUTransferBuffer(device, addr tbInfo)
+  let c = acquireGPUCommandBuffer(device)
+  let copy = beginGPUCopyPass(c)
+  var src = GPUTextureRegion(
+    texture: cast[ptr GPUTexture](font.texture.internalTex),
+    w: w.uint32, h: h.uint32, d: 1)
+  var dst = GPUTextureTransferInfo(
+    transferBuffer: cast[ptr GPUTransferBuffer](tb),
+    pixelsPerRow: w.uint32, rowsPerLayer: h.uint32)
+  downloadFromGPUTexture(copy, addr src, addr dst)
+  endGPUCopyPass(copy)
+  let fence = submitGPUCommandBufferAndAcquireFence(c)
+  var fences = [fence]
+  discard waitForGPUFences(device, true, fences)
+  releaseGPUFence(device, fence)
+  let mapped = mapGPUTransferBuffer(device, tb, false)
+  var pixels = newSeq[uint8](size.int)
+  copyMem(addr pixels[0], mapped, size.int)
+  unmapGPUTransferBuffer(device, tb)
+  releaseGPUTransferBuffer(device, tb)
+  (w, h, if grayscale: PIXELFORMAT_UNCOMPRESSED_GRAYSCALE.ord
+         else: PIXELFORMAT_UNCOMPRESSED_R8G8B8A8.ord, pixels)
+
+proc textToPascal(text: string): string =
+  var capitalizeNext = true
+  for ch in text:
+    if ch in {'a'..'z', 'A'..'Z', '0'..'9'}:
+      result.add(if capitalizeNext: ch.toUpperAscii
+                 else: ch)
+      capitalizeNext = false
+    else:
+      capitalizeNext = true
+  if result.len == 0:
+    result = "Font"
+  elif result[0] in {'0'..'9'}:
+    result = "Font" & result
+
+proc ExportFontAsCode*(font: Font, fileName: string): bool =
+  ## Export font as code file, returns true on success. Writes a C
+  ## header in raylib's FontAsCode format: the atlas pixels
+  ## DEFLATE-compressed (CompressData) as `fontData_<Name>`, glyph
+  ## rectangles, glyph info and a `LoadFont_<Name>()` loader. Note
+  ## rayndl's CompressData emits a zlib stream, which rayndl's
+  ## DecompressData (and raylib up to 5.0) reads; raylib 5.5's
+  ## raw-DEFLATE DecompressData does not. The file is written
+  ## through SaveFileText, so a SetSaveFileTextCallback applies.
+  if not IsFontValid(font):
+    logMsg("ExportFontAsCode: invalid font")
+    return false
+  let (atlasW, atlasH, atlasFormat, pixels) = downloadFontAtlas(font)
+  if pixels.len == 0:
+    logMsg("ExportFontAsCode: no atlas pixels available")
+    return false
+  let name = textToPascal(GetFileNameWithoutExt(fileName))
+  let upperName = name.toUpperAscii
+  let compressed = CompressData(pixels)
+  var txt = "////////////////////////////////////////////////////////////////////////////////////////\n" &
+    "// FontAsCode exporter v1.0 - Font data exported as an array of bytes                 //\n" &
+    "// more info and bugs-report:  github.com/raysan5/raylib                              //\n" &
+    "// feedback and support:       ray[at]raylib.com                                      //\n" &
+    "////////////////////////////////////////////////////////////////////////////////////////\n\n"
+  txt &= "#define COMPRESSED_DATA_SIZE_FONT_" & upperName & " " &
+         $compressed.len & "\n\n"
+  txt &= "// Font image pixels data compressed (DEFLATE, zlib stream)\n"
+  txt &= "// NOTE: Requires DecompressData() to uncompress\n"
+  txt &= "static unsigned char fontData_" & name &
+         "[COMPRESSED_DATA_SIZE_FONT_" & upperName & "] = { "
+  for i, byte in compressed:
+    if i > 0:
+      txt &= (if i mod 20 == 0: ",\n    " else: ", ")
+    txt &= "0x" & toHex(byte.int, 2).toLowerAscii
+  txt &= " };\n\n"
+  txt &= "// Font characters rectangles data\n"
+  txt &= "static Rectangle fontRecs_" & name & "[" &
+         $font.glyphCount & "] = {\n"
+  for i in 0 ..< font.glyphCount:
+    let rec = font.glyphs[i].internalRec
+    txt &= "    { " & $int(rec.x) & ", " & $int(rec.y) & ", " &
+           $int(rec.width) & " , " & $int(rec.height) & " },\n"
+  txt &= "};\n\n"
+  txt &= "// Font glyphs info data\n"
+  txt &= "// NOTE: No glyphs.image data provided\n"
+  txt &= "static GlyphInfo fontGlyphs_" & name & "[" &
+         $font.glyphCount & "] = {\n"
+  for i in 0 ..< font.glyphCount:
+    let glyph = font.glyphs[i]
+    txt &= "    { " & $glyph.value & ", " & $glyph.offsetX & ", " &
+           $glyph.offsetY & ", " & $glyph.advanceX & ", { 0 }},\n"
+  txt &= "};\n\n"
+  txt &= "// Font loading function: " & name & "\n"
+  txt &= "static Font LoadFont_" & name & "(void)\n{\n"
+  txt &= "    Font font = { 0 };\n\n"
+  txt &= "    font.baseSize = " & $font.baseSize & ";\n"
+  txt &= "    font.glyphCount = " & $font.glyphCount & ";\n"
+  txt &= "    font.glyphPadding = " & $font.glyphPadding & ";\n\n"
+  txt &= "    // Custom font loading\n"
+  txt &= "    // NOTE: Compressed font image data (DEFLATE), it requires DecompressData() function\n"
+  txt &= "    int fontDataSize_" & name & " = 0;\n"
+  txt &= "    unsigned char *data = DecompressData(fontData_" & name &
+         ", COMPRESSED_DATA_SIZE_FONT_" & upperName &
+         ", &fontDataSize_" & name & ");\n"
+  txt &= "    Image imFont = { data, " & $atlasW & ", " & $atlasH &
+         ", 1, " & $atlasFormat & " };\n\n"
+  txt &= "    // Load texture from image\n"
+  txt &= "    font.texture = LoadTextureFromImage(imFont);\n"
+  txt &= "    UnloadImage(imFont);  // Uncompressed data can be unloaded from memory\n\n"
+  txt &= "    // Assign glyph recs and info data directly\n"
+  txt &= "    // WARNING: This font data must not be unloaded\n"
+  txt &= "    font.recs = fontRecs_" & name & ";\n"
+  txt &= "    font.glyphs = fontGlyphs_" & name & ";\n\n"
+  txt &= "    return font;\n"
+  txt &= "}\n"
+  result = SaveFileText(fileName, txt)
+  if result:
+    TraceLog(LOG_INFO, "FILEIO: [%s] Font as code exported successfully",
+             fileName)
+  else:
+    TraceLog(LOG_WARNING, "FILEIO: [%s] Failed to export font as code",
+             fileName)

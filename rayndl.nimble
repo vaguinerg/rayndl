@@ -14,7 +14,8 @@ requires "sdl3 >= 1.1"
 task examples, "Build all examples into build/examples":
   exec "mkdir -p build/examples"
   for e in ["basic_window", "input_keys", "input_mouse", "basic_shapes",
-            "basic_3d", "textures"]:
+            "basic_3d", "textures", "audio_sound",
+            "models_basic", "shaders_basic"]:
     exec "nim c -d:release --hints:off -o:build/examples/" & e &
          " examples/" & e & ".nim"
 

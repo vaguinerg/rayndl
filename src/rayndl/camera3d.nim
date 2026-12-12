@@ -315,3 +315,177 @@ proc GetScreenToWorldRayEx*(position: Vector2, camera: Camera3D,
   Ray(position: camera.position, direction: dir)
 proc GetScreenToWorldRay*(position: Vector2, camera: Camera3D): Ray =
   GetScreenToWorldRayEx(position, camera, screenW, screenH)
+
+# ------------------------------------------------- capsule / billboard / box
+# (raylib module: models; kept here with the other 3D primitives)
+
+proc tri3dC(a, b, c: Vector3, ca, cb, cc: Color) =
+  batchBegin(pkTri, depth = true)
+  vert3d(a, ca); vert3d(b, cb); vert3d(c, cc)
+
+const LightDir3d = vec3(0.35, 0.85, 0.4) ## fixed CPU light (see models.nim)
+proc litColor(color: Color, normal: Vector3): Color =
+  ## Simple diffuse + ambient, matching models.nim mesh lighting so
+  ## primitives and meshes shade consistently.
+  let n = normalize(normal)
+  let d = max(dot(n, normalize(LightDir3d)), 0.0'f32)
+  shade(color, 0.45'f32 + 0.55'f32 * d)
+
+proc capsuleBasis(startPos, endPos: Vector3):
+    tuple[axis, u, v: Vector3, sphereCase: bool] =
+  var dir = endPos - startPos
+  let sphereCase = dir.length < 1e-9
+  if sphereCase: dir = vec3(0, 1, 0)
+  let axis = normalize(dir)
+  let (u, v) = cylinderBasis(axis)
+  (axis, u, v, sphereCase)
+
+proc DrawCapsule*(startPos, endPos: Vector3, radius: float32,
+                  slices, rings: int, color: Color) =
+  ## Capsule with the center of its sphere caps at startPos and endPos
+  ## (raylib semantics). rings = subdivisions per hemisphere cap.
+  let s = max(slices, 3)
+  let r = max(rings, 1)
+  let (axis, u, v, sphereCase) = capsuleBasis(startPos, endPos)
+  # Cap point: center + radius*(sin(a)*capAxis + cos(a)*(cos t*u + sin t*v))
+  # with a in [0, PI/2] from the equator to the pole.
+  proc capPoint(center, capAxis: Vector3, a, t: float32):
+      tuple[pos, normal: Vector3] =
+    let n = capAxis * sin(a) + u * (cos(a) * cos(t)) +
+            v * (cos(a) * sin(t))
+    (center + n * radius, n)
+  for (center, capAxis) in [(endPos, axis), (startPos, axis * -1.0'f32)]:
+    for i in 0 ..< r:
+      let a0 = (PI_F / 2) * i.float32 / r.float32
+      let a1 = (PI_F / 2) * (i + 1).float32 / r.float32
+      for j in 0 ..< s:
+        let t0 = 2 * PI_F * j.float32 / s.float32
+        let t1 = 2 * PI_F * (j + 1).float32 / s.float32
+        let p00 = capPoint(center, capAxis, a0, t0)
+        let p01 = capPoint(center, capAxis, a0, t1)
+        let p10 = capPoint(center, capAxis, a1, t0)
+        let p11 = capPoint(center, capAxis, a1, t1)
+        # Winding flipped for the start cap so faces point outwards.
+        if capAxis == axis:
+          tri3dC(p00.pos, p01.pos, p10.pos, litColor(color, p00.normal),
+                 litColor(color, p01.normal), litColor(color, p10.normal))
+          tri3dC(p01.pos, p11.pos, p10.pos, litColor(color, p01.normal),
+                 litColor(color, p11.normal), litColor(color, p10.normal))
+        else:
+          tri3dC(p00.pos, p10.pos, p01.pos, litColor(color, p00.normal),
+                 litColor(color, p10.normal), litColor(color, p01.normal))
+          tri3dC(p01.pos, p10.pos, p11.pos, litColor(color, p01.normal),
+                 litColor(color, p10.normal), litColor(color, p11.normal))
+  if not sphereCase:
+    for j in 0 ..< s:
+      let t0 = 2 * PI_F * j.float32 / s.float32
+      let t1 = 2 * PI_F * (j + 1).float32 / s.float32
+      let n0 = u * cos(t0) + v * sin(t0)
+      let n1 = u * cos(t1) + v * sin(t1)
+      let a0 = startPos + n0 * radius
+      let a1 = startPos + n1 * radius
+      let b0 = endPos + n0 * radius
+      let b1 = endPos + n1 * radius
+      tri3dC(a0, a1, b0, litColor(color, n0), litColor(color, n1),
+             litColor(color, n0))
+      tri3dC(a1, b1, b0, litColor(color, n1), litColor(color, n1),
+             litColor(color, n0))
+
+proc DrawCapsuleWires*(startPos, endPos: Vector3, radius: float32,
+                       slices, rings: int, color: Color) =
+  ## Capsule wireframe, cap centers at startPos and endPos.
+  let s = max(slices, 3)
+  let r = max(rings, 1)
+  let (axis, u, v, sphereCase) = capsuleBasis(startPos, endPos)
+  proc capPoint(center, capAxis: Vector3, a, t: float32): Vector3 =
+    center + (capAxis * sin(a) + u * (cos(a) * cos(t)) +
+              v * (cos(a) * sin(t))) * radius
+  for (center, capAxis) in [(endPos, axis), (startPos, axis * -1.0'f32)]:
+    for i in 0 .. r: # rings (including equator and pole)
+      let a = (PI_F / 2) * i.float32 / r.float32
+      var prev = capPoint(center, capAxis, a, 0)
+      for j in 1 .. s:
+        let p = capPoint(center, capAxis, a,
+                         2 * PI_F * j.float32 / s.float32)
+        line3d(prev, p, color)
+        prev = p
+    for j in 0 ..< s: # meridians over the cap
+      let t = 2 * PI_F * j.float32 / s.float32
+      var prev = capPoint(center, capAxis, 0, t)
+      for i in 1 .. r:
+        let p = capPoint(center, capAxis,
+                         (PI_F / 2) * i.float32 / r.float32, t)
+        line3d(prev, p, color)
+        prev = p
+  if not sphereCase:
+    for j in 0 ..< s:
+      let t = 2 * PI_F * j.float32 / s.float32
+      let n = u * cos(t) + v * sin(t)
+      line3d(startPos + n * radius, endPos + n * radius, color)
+
+proc DrawBoundingBox*(box: BoundingBox, color: Color) =
+  ## Draw bounding box (wires).
+  let size = vec3(abs(box.max.x - box.min.x), abs(box.max.y - box.min.y),
+                  abs(box.max.z - box.min.z))
+  let center = vec3(box.min.x + size.x / 2, box.min.y + size.y / 2,
+                    box.min.z + size.z / 2)
+  DrawCubeWires(center, size.x, size.y, size.z, color)
+
+proc DrawBillboardPro*(camera: Camera3D, texture: Texture2D,
+                       source: Rectangle, position, up: Vector3,
+                       size, origin: Vector2, rotation: float32,
+                       tint: Color) =
+  ## Billboard defined by source rectangle and rotation (degrees,
+  ## around the view axis through position). Same construction as
+  ## raylib: right vector from the camera view matrix, up as given.
+  if texture.internalTex == nil or texture.width == 0 or
+     texture.height == 0:
+    return
+  let forward = normalize(camera.target - camera.position)
+  var right = normalize(cross(forward, camera.up)) * size.x
+  var upv = up * size.y
+  var src = source
+  var org = origin
+  if size.x < 0:
+    src.width = -src.width
+    right = right * -1.0'f32
+    org.x = -org.x
+  if size.y < 0:
+    src.height = -src.height
+    upv = upv * -1.0'f32
+    org.y = -org.y
+  let origin3d = normalize(right) * org.x + normalize(upv) * org.y
+  var points = [vec3(0, 0, 0), right, right + upv, upv]
+  let rotAxis = cross(right, upv)
+  for i in 0 ..< 4:
+    points[i] = points[i] - origin3d
+    if rotation != 0 and rotAxis.length > 1e-9:
+      points[i] = rotateAroundAxis(points[i], rotAxis,
+                                   rotation * DEG2RAD)
+    points[i] = points[i] + position
+  let tw = texture.width.float32
+  let th = texture.height.float32
+  let uvs = [vec2(src.x / tw, (src.y + src.height) / th),
+             vec2((src.x + src.width) / tw, (src.y + src.height) / th),
+             vec2((src.x + src.width) / tw, src.y / th),
+             vec2(src.x / tw, src.y / th)]
+  batchBegin(pkTri, tkColor, texture.internalTex,
+             texture.internalSampler, depth = true)
+  for idx in [0, 1, 2, 0, 2, 3]:
+    vert3d(points[idx], tint, uvs[idx])
+
+proc DrawBillboardRec*(camera: Camera3D, texture: Texture2D,
+                       source: Rectangle, position: Vector3,
+                       size: Vector2, tint: Color) =
+  ## Billboard (part of a texture defined by a rectangle), locked on Y.
+  DrawBillboardPro(camera, texture, source, position, vec3(0, 1, 0),
+                   size, size * 0.5'f32, 0, tint)
+
+proc DrawBillboard*(camera: Camera3D, texture: Texture2D,
+                    position: Vector3, scale: float32, tint: Color) =
+  ## Billboard texture; scale is its height in world units.
+  let source = rect(0, 0, texture.width.float32, texture.height.float32)
+  let aspect = if texture.height != 0:
+      abs(texture.width.float32 / texture.height.float32) else: 1.0'f32
+  DrawBillboardRec(camera, texture, source, position,
+                   vec2(scale * aspect, scale), tint)

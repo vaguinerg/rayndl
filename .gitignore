@@ -3,3 +3,4 @@ nimcache/
 *.apk
 *.exe
 .DS_Store
+screenshot*.png
