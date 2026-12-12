@@ -29,6 +29,14 @@ rayndlMain: run()
 
 ## API coverage: 100% of the raylib cheat sheet
 
+The complete API reference is **[CHEATSHEET.md](CHEATSHEET.md)**:
+every exported function (raylib/rlgl/raymath, rlights, raygui,
+reasings, mobile and rayndl's own extensions), type, enum and
+constant, with Nim signatures, grouped like the raylib cheatsheet.
+It is generated from the sources by
+`tools/generate_cheatsheet.py` — rerun that script after any API
+change.
+
 rayndl implements **every function in raylib 5.5's `raylib.h`,
 `rlgl.h` and `raymath.h`** — the full cheat sheet, not a subset:
 
