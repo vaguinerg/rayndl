@@ -128,7 +128,6 @@ import ./images
 import ./textures
 import ./models
 import ./customshaders
-import ./rlightsshaders
 
 # ------------------------------------------------------------------ types
 const RLG_MAX_LIGHTS_PER_MATERIAL* = 8
@@ -432,7 +431,7 @@ float shadowOmniDepth(int i, vec3 dir)
     uv = uv / max(ma, 0.0001) * 0.5 + 0.5;
     vec2 origin = shadowCubeTiles[i].xy +
         vec2(mod(face, 3.0), floor(face / 3.0)) * shadowCubeTiles[i].zw;
-    return textureLod(shadowCubeAtlas, origin + uv * shadowCubeTiles[i].zw, 0.0).r;
+    return texture(shadowCubeAtlas, origin + uv * shadowCubeTiles[i].zw).r;
 }
 float DistributionGGX(float cosTheta, float alpha)
 {
@@ -498,7 +497,6 @@ float Shadow(int i, float cNdotL)
     // matLights uses Vulkan clip space: xy in [-1, 1], z in [0, 1]
     // (the OpenGL original remapped z from [-1, 1] as well).
     projCoords.xy = projCoords.xy * 0.5 + 0.5;
-    projCoords.y = 1.0 - projCoords.y; // Vulkan framebuffer Y
     float bias = max(lights[i].depthBias * (1.0 - cNdotL), 0.00002) +
                  0.00001;
     projCoords.z -= bias;
@@ -511,9 +509,9 @@ float Shadow(int i, float cNdotL)
     float shadow = 0.0;
     for (int x = -1; x <= 1; x++) {
         for (int y = -1; y <= 1; y++) {
-            float pcfDepth = textureLod(shadowAtlas,
+            float pcfDepth = texture(shadowAtlas,
                 shadowTileUV(i, projCoords.xy +
-                    vec2(x, y) * lights[i].shadowMapTxlSz), 0.0).r;
+                    vec2(x, y) * lights[i].shadowMapTxlSz)).r;
             shadow += step(depth, pcfDepth);
         }
     }
@@ -781,15 +779,6 @@ void main()
 }
 """
 
-proc embeddedShader(kind: RLG_Shader): tuple[vs, fs: string]
-  # forward (defined with the embedded sources below)
-
-proc rlgEmbeddedShaderSource*(kind: RLG_Shader):
-    tuple[vs, fs: string] =
-  ## Embedded GLSL source of a context shader (build-time tooling:
-  ## tools/build_rlights_shaders.sh precompiles these to SPIR-V).
-  embeddedShader(kind)
-
 proc embeddedShader(kind: RLG_Shader): tuple[vs, fs: string] =
   case kind
   of RLG_SHADER_MODEL: (ModelVS, ModelFS)
@@ -971,7 +960,7 @@ float shadowOmniDepth(int i, vec3 dir)
     uv = uv / max(ma, 0.0001) * 0.5 + 0.5;
     vec2 origin = shadowCubeTiles[i].xy +
         vec2(mod(face, 3.0), floor(face / 3.0)) * shadowCubeTiles[i].zw;
-    return textureLod(shadowCubeAtlas, origin + uv * shadowCubeTiles[i].zw, 0.0).r;
+    return texture(shadowCubeAtlas, origin + uv * shadowCubeTiles[i].zw).r;
 }
 """
 
@@ -1009,7 +998,7 @@ proc adaptModelFs(fs: string): string =
   result = replaceShadowSample(result, "shadowCubemap",
     "vec4(shadowOmniDepth($i, $args), 0.0, 0.0, 1.0)")
   result = replaceShadowSample(result, "shadowMap",
-    "textureLod(shadowAtlas, shadowTileUV($i, $args), 0.0)")
+    "texture(shadowAtlas, shadowTileUV($i, $args))")
   # matLights is Vulkan clip space (z already in [0, 1]); the
   # original's projCoords remap must only touch xy.
   for variant in ["projCoords = projCoords * 0.5 + 0.5;",
@@ -1161,12 +1150,6 @@ proc loadContextShader(c: RLG_Context, kind: RLG_Shader) =
   # shaders are already in the flattened form.
   let (vs, fs) = if pendingCustom[kind.ord].set:
                    adaptShader(kind, vs0, fs0)
-                 elif driverName != "metal":
-                   # Precompiled SPIR-V: devices (Android) have no
-                   # GLSL compiler, so the embedded GLSL would fail
-                   # to load there and lighting/shadows silently
-                   # fell back to unlit drawing.
-                   rlgSpirv[kind.ord]
                  else:
                    (vs0, fs0)
   c.shaders[kind.ord] = LoadShaderFromMemory(vs, fs)
@@ -1283,10 +1266,14 @@ proc ensureAtlas(c: RLG_Context, kind: int): bool =
               GPU_TEXTUREUSAGE_SAMPLER.uint32
   var format = GPU_TEXTUREFORMAT_R8G8B8A8_UNORM
   var pixelFormat = PIXELFORMAT_UNCOMPRESSED_R8G8B8A8.ord
-  # RGBA8 on purpose: float color targets (R32F/R16F) left the atlas
-  # black on Mali-G68 (cast pass wrote nothing readable), while
-  # RGBA8 render+sample is universally supported. Depth precision
-  # is recovered with the tight ortho range + caller bias.
+  if gpuTextureSupportsFormat(device, GPU_TEXTUREFORMAT_R32_FLOAT,
+                              GPU_TEXTURETYPE_2D, usage):
+    format = GPU_TEXTUREFORMAT_R32_FLOAT
+    pixelFormat = PIXELFORMAT_UNCOMPRESSED_R32.ord
+  elif gpuTextureSupportsFormat(device, GPU_TEXTUREFORMAT_R16_FLOAT,
+                                GPU_TEXTURETYPE_2D, usage):
+    format = GPU_TEXTUREFORMAT_R16_FLOAT
+    pixelFormat = PIXELFORMAT_UNCOMPRESSED_R16.ord
   var info = GPUTextureCreateInfo(type: GPU_TEXTURETYPE_2D,
     format: format, usage: usage, width: w.uint32, height: h.uint32,
     layerCountOrDepth: 1, numLevels: 1,
@@ -1370,13 +1357,10 @@ proc lightViewProj(c: RLG_Context, light: int, face: int = 0):
     let cam = Camera3D(position: l.position,
       target: l.position + dir, up: vec3(0, 1, 0),
       fovy: 20, projection: CAMERA_ORTHOGRAPHIC.ord)
-    # rayndl extension: for directional lights, RLG_LIGHT_SIZE is the
-    # shadow ortho half-extent in world units (default 10, as in the
-    # original); large scenes set it to cover their shadow area.
-    let half = if l.size > 0: l.size else: 10'f32
+    let half = 10'f32
     let dist = max(l.position.length, half)
     (mulMat(orthoMat(-half, half, -half, half,
-                     max(dist - half * 2, 0.1'f32), dist + half * 2),
+                     0.1'f32, dist + half * 2),
             lookAtMat(l.position, l.position + dir, vec3(0, 1, 0))),
      cam)
   of RLG_SPOTLIGHT:
@@ -1894,43 +1878,6 @@ proc RLG_GetShadowMap*(light: int): Texture =
   else:
     c.atlasCube.tex
 
-proc RLG_GetLightViewProj*(light: int): Matrix =
-  ## Light view-projection matrix used for shadow sampling
-  ## (rayndl extension; identity when unavailable).
-  let c = ctx()
-  if c == nil or not validLight(light):
-    return Matrix(m0: 1, m5: 1, m10: 1, m15: 1)
-  # Transposed like setMat does internally, so a plain
-  # SetShaderValueMatrix delivers the matrix itself.
-  let v = c.lights[light].vpMatrix
-  Matrix(m0: v.m0, m1: v.m4, m2: v.m8, m3: v.m12,
-         m4: v.m1, m5: v.m5, m6: v.m9, m7: v.m13,
-         m8: v.m2, m9: v.m6, m10: v.m10, m11: v.m14,
-         m12: v.m3, m13: v.m7, m14: v.m11, m15: v.m15)
-
-proc RLG_ShadowDebugInfo*(): string =
-  ## Diagnostic snapshot of the 2D shadow atlas (rayndl extension).
-  let c = ctx()
-  if c == nil: return "no ctx"
-  let a = c.atlas2d
-  "atlas fmt=" & $a.format & " " & $a.w & "x" & $a.h &
-    " tex=" & $(a.tex.internalTex != nil) &
-    " depth=" & $(a.depthTex != nil) &
-    " id=" & $a.tex.id &
-    " shadow=" & $c.lights[0].shadow &
-    " hasVp=" & $c.lights[0].hasVp &
-    " locMat=" & $c.loc(c.shaders[RLG_SHADER_MODEL.ord],
-                        "matLights[0]") &
-    " locAtlas=" & $c.loc(c.shaders[RLG_SHADER_MODEL.ord],
-                          "shadowAtlas") &
-    " locShadow=" & $c.loc(c.shaders[RLG_SHADER_MODEL.ord],
-                           "lights[0].shadow") &
-    " locTiles=" & $c.loc(c.shaders[RLG_SHADER_MODEL.ord],
-                          "shadowTiles[0]") &
-    " shIds=" & $c.shaders[0].id & "," & $c.shaders[1].id & "," &
-    $c.shaders[2].id & "," & $c.shaders[3].id & "," &
-    $c.shaders[4].id & "," & $c.shaders[5].id
-
 proc clearTileQuad(tile: tuple[x, y, size: int],
                    color: Color = WHITE) =
   ## Fill the tile with `color` and depth 1 (color and depth
@@ -1994,13 +1941,6 @@ proc RLG_UpdateShadowMap*(light: int, drawFunc: RLG_DrawFunc) =
     format: atlas.format, samples: GPU_SAMPLECOUNT_1,
     isScreen: false)
   pushSegmentForTarget()
-  # Real GPU clear (white = far) on the atlas segment: this also
-  # cycles the atlas texture, which SDL_GPU requires for a render
-  # target reused every frame and sampled later in the same frame.
-  # Without cycling, the previous frame's sampling is still in
-  # flight on real GPUs (tile-based Mali returned a black atlas;
-  # SwiftShader serializes and hid the hazard).
-  requestClear(WHITE)
   let segIdx = segments.len - 1
   let iterations = if kind == 1: 6 else: 1
   for face in 0 ..< iterations:
