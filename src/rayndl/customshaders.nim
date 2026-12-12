@@ -8,14 +8,20 @@
 ## Per stage, LoadShader/LoadShaderFromMemory accept:
 ##
 ## - SPIR-V binary (`.spv`, or code starting with the SPIR-V magic):
-##   Vulkan. Uniforms and samplers are reflected from the binary
-##   (OpName/OpMemberName + Offset/Binding decorations), so
-##   GetShaderLocation works by name. Authoring convention (SDL_GPU):
-##   fragment samplers `layout(set = 2, binding = N)`, fragment
-##   uniform block `layout(set = 3, binding = 0)`, vertex uniform
-##   block `layout(set = 1, binding = 0)`, vertex inputs at
-##   location 0 (vec4 clip position), 1 (vec4 color), 2 (vec2 uv),
-##   fragment inputs location 0 (vec4 color), 1 (vec2 uv).
+##   Vulkan. Uniforms, samplers, storage buffers and input locations
+##   are reflected from the binary (OpName/OpMemberName +
+##   Offset/Binding/Location decorations), so GetShaderLocation
+##   works by name. Authoring convention (SDL_GPU): fragment
+##   samplers `layout(set = 2, binding = N)` (storage buffers follow
+##   the samplers in the same set), fragment uniform block
+##   `layout(set = 3, binding = 0)`, vertex samplers/storage
+##   `layout(set = 0, ...)`, vertex uniform block
+##   `layout(set = 1, binding = 0)`, vertex inputs at location 0
+##   (vec4 clip position), 1 (vec4 color), 2 (vec2 uv), 3 (vec2
+##   uv2), 4 (vec4 model position), 5 (vec4 normal), 6 (vec4
+##   tangent), 7 (vec4 bone ids), 8 (vec4 bone weights), 9..12
+##   (instance transform columns), fragment inputs location 0
+##   (vec4 color), 1 (vec2 uv), custom varyings from 2.
 ## - MSL source (`.msl`/`.metal`, or Metal markers): macOS. Samplers
 ##   `[[texture(N)]]`/`[[sampler(N)]]`, uniforms one
 ##   `constant Uniforms &u [[buffer(0)]]` struct (fields are found by
@@ -29,7 +35,10 @@
 ## - GLSL, raylib style (see below).
 ##
 ## An empty file name / empty code selects the default shader for
-## that stage, as in raylib.
+## that stage, as in raylib. A shader that fails to load returns
+## id 0 with `locs` still allocated (RL_MAX_SHADER_LOCATIONS
+## entries of -1), like raylib's default shader, so indexing
+## shader.locs[...] never crashes; IsShaderValid reports false.
 ##
 ## ## GLSL support and the compiler decision
 ##
@@ -51,36 +60,64 @@
 ##   device without a compiler (Android phone) GLSL loading fails
 ##   with a logged error telling you to precompile to `.spv` at build
 ##   time (tools/build_shaders.sh shows how) and ship the binary.
+##   When a compiler IS found but rejects the shader, its stderr
+##   is printed and logged verbatim — the "no glslc found" message
+##   only appears when there really is none.
 ##
-## Supported subset: `uniform sampler2D` (texture0 is slot 0, others
-## follow in declaration order), scalar/vector/matrix uniforms and
-## arrays of them (packed into one std140 uniform block; declared
-## initializers and colDiffuse=white are honoured), varyings
-## fragTexCoord/fragColor plus custom varyings when both stages are
-## custom, attributes vertexPosition (NDC position, vec3),
-## vertexTexCoord, vertexColor (vertexNormal/vertexTangent read as
-## zero: the batcher has no such attribute yet), `out vec4 finalColor`
-## or gl_FragColor, gl_Position, gl_FragCoord, helper functions,
-## const globals, simple #define, texture()/texture2D() with two
-## arguments, and the common math builtins (mix, fract, mod, atan,
-## dFdx/dFdy, ...). Not supported: textureSize/texelFetch, sampler
-## arrays, structs as uniforms, dynamic loop indexing of uniforms,
-## vertex texture fetch; on Metal, helper functions also cannot
-## reference uniforms/samplers (they are main() parameters there).
-## Unsupported constructs log a clear error
-## and the shader fails to load instead of silently misrendering.
+## Supported subset: `uniform sampler2D`/`samplerCube` in either
+## stage (vertex texture fetch included; the drawn texture binds
+## to texture0, or to the first sampler when there is no texture0),
+## scalar/vector/matrix/bool uniforms and arrays of them (array
+## sizes may be #defines or const ints), struct uniforms and
+## arrays of structs (`uniform Light lights[4]`, flattened to
+## per-field arrays in the uniform block; GetShaderLocation with
+## "lights[0].position" works, as rlights.h expects), uniform
+## blocks, storage blocks (`layout(std430, binding = N) buffer`,
+## bound from rlBindShaderBuffer by binding index; Vulkan only —
+## Metal/D3D12 log a clear error), varyings fragTexCoord/fragColor
+## plus custom varyings matched by name across stages (a fragment
+## varying the vertex stage does not write reads as zero; an
+## unused one with no custom vertex shader is dropped), the
+## raylib attributes vertexPosition (model-space position),
+## vertexTexCoord, vertexTexCoord2, vertexNormal, vertexTangent
+## (vec3 or vec4), vertexColor, vertexBoneIds, vertexBoneWeights
+## and instanceTransform (mat4), multiple fragment outputs (MRT:
+## generated GLSL declares every output at its location; the
+## backend currently renders to one color target, so outputs
+## beyond location 0 are discarded by the GPU), `out vec4
+## finalColor`/`out vec4 fragColor`/gl_FragColor, gl_Position,
+## gl_FragCoord, gl_FragDepth, gl_InstanceID/gl_VertexID,
+## helper functions, const globals, object- and function-like
+## #define, texture()/texture2D() (with bias/lod argument),
+## textureSize/texelFetch/textureLod, and the common math builtins
+## (mix, fract, mod, atan, dFdx/dFdy, ...). Uniform names that
+## collide with function parameters/locals (julia_set's `uniform
+## vec2 c` vs `Hsv2rgb(vec3 c)`) are handled scope-sensitively,
+## not with #define. Not supported: sampler arrays, image
+## uniforms, sampler2DShadow/sampler3D, structs containing
+## samplers as uniforms, whole-struct uniform reads
+## (`Light l = lights[i];`); on Metal, helper functions also
+## cannot reference uniforms/samplers (they are main() parameters
+## there). Unsupported constructs log a clear error and the
+## shader fails to load instead of silently misrendering.
 ##
-## Positions: rayndl transforms vertices on the CPU, so the vertex
-## shader receives clip-space position and `mvp` defaults to the
-## identity matrix (matModel/matView/matProjection/matNormal too).
-## Set them with SetShaderValueMatrix if your shader needs values.
+## Positions and auto uniforms: the batch carries clip position
+## plus model-space position/normal/etc. per vertex. Like raylib,
+## DrawMesh/DrawModel/DrawMeshInstanced feed mvp, matModel,
+## matNormal, matView, matProjection and colDiffuse (and bind the
+## material maps to the shader's samplers) on every draw; generic
+## draws (DrawCube, DrawTexture, ...) feed mvp = viewProj in 3D
+## mode / identity in 2D, matModel/matNormal = identity, unless
+## the user set those uniforms explicitly with SetShaderValue*.
+## matProjection is the Vulkan-clip projection (z in [0, w]),
+## matching the CPU transform.
 ##
 ## Uniform values are snapshotted per draw command: calling
 ## SetShaderValue between two draws in one frame affects only the
 ## second. Sampler slot 0 is the texture being drawn; pinning it
 ## with SetShaderValueTexture overrides the drawn texture.
 
-import std/[os, osproc, sequtils, strutils, tables]
+import std/[algorithm, os, osproc, sequtils, strutils, tables]
 import ./types
 import ./backend
 
@@ -180,18 +217,75 @@ proc rlSetBlendFactorsSeparate*(glSrcRGB, glDstRGB, glSrcAlpha,
 # ------------------------------------------------------------- internals
 type
   UniformInfo = object
-    name: string
-    glslType: string     ## float/vec4/mat4/int/... ("" if reflected)
-    arrayLen: int        ## 0 = not an array
-    stage: int           ## 0 = vertex, 1 = fragment
-    offset: int          ## byte offset in the stage uniform block
-    size: int            ## bytes of one element
+    name: string       ## public name ("lights[0].position")
+    blockName: string  ## name inside the uniform block
+                       ## ("lights_position"); = name for plain
+                       ## uniforms and reflected SPIR-V/MSL fields
+    glslType: string   ## float/vec4/mat4/int/... ("" if reflected)
+    arrayLen: int      ## elements this entry spans (0/1 = scalar,
+                       ## >1 = array; struct-field elements are 1)
+    blockArrayLen: int ## declared array size of blockName (0=scalar)
+    stage: int         ## 0 = vertex, 1 = fragment
+    offset: int        ## byte offset in the stage uniform block
+    size: int          ## bytes of one element
     arrayStride: int
-    init: seq[float32]   ## declared initializer values, if any
+    init: seq[float32] ## declared initializer values, if any
   SamplerInfo = object
     name: string
     slot: int
     stage: int
+    cube: bool
+  StorageInfo = object
+    blockName: string
+    instance: string
+    decl: string       ## field declarations, verbatim
+    glBinding: int
+    readonly: bool
+    stage: int
+  StructField = object
+    name, glslType: string
+    arrayLen: int
+  StructInfo = object
+    name: string
+    fields: seq[StructField]
+    hasSampler: bool
+  StructUniform = object
+    ## A struct uniform (or uniform block with instance name),
+    ## flattened into per-field arrays; body accesses of the form
+    ## prefix[i].field are rewritten to blockPrefix_field[i].
+    prefix: string      ## "lights"
+    blockPrefix: string ## "lights"
+    count: int
+    isArray: bool
+    fields: seq[StructField]
+  VaryingInfo = object
+    name, glslType: string
+    arrayLen: int
+    flat: bool
+  OutInfo = object
+    name, glslType: string
+    location: int
+  GlslStage = object
+    fragment: bool
+    uniforms: seq[UniformInfo]
+    samplers: seq[SamplerInfo]
+    storage: seq[StorageInfo]
+    varyings: seq[VaryingInfo]   ## fragment inputs / vertex outputs
+    ioVaryings: seq[VaryingInfo] ## custom varyings matched across
+                                 ## stages (set by loadShaderInternal;
+                                 ## empty = derive from own customs)
+    droppedVaryings: seq[string] ## fragment customs with no vertex
+                                 ## writer and no use: read as zero
+    attribs: seq[VaryingInfo]    ## vertex inputs
+    outs: seq[OutInfo]           ## fragment outputs
+    structs: seq[StructInfo]
+    structUniforms: seq[StructUniform]
+    globals: seq[string]         ## const globals, helper functions
+    body: string                 ## main() body
+    defines: seq[(string, string)]
+    funcDefines: seq[(string, seq[string], string)]
+    constInts: Table[string, int]
+    error: string
   ShaderEntry = ref object
     gpu: CustomShader
     uniforms: seq[UniformInfo]
@@ -211,9 +305,17 @@ const
   FMT_SPIRV = 1'u32 shl 1
   FMT_DXIL = 1'u32 shl 3
   FMT_MSL = 1'u32 shl 4
-  LocBase = 1000 ## GetShaderLocation returns LocBase + table index
+  LocBase = 1000 ## GetShaderLocation returns LocBase + index*256
+                 ## + element (array element offset, usually 0)
 
 proc shaderError(msg: string) = logMsg("shader: " & msg)
+
+proc failedShader(): Shader =
+  ## raylib returns its default shader on failure, with locs
+  ## allocated; rayndl returns id 0 but the same locs shape, so
+  ## shader.locs[X] = ... after a failed load cannot crash.
+  result = Shader(id: 0, locs: newSeq[int](RL_MAX_SHADER_LOCATIONS))
+  for i in 0 ..< result.locs.len: result.locs[i] = -1
 
 # ---------------------------------------------------------- type helpers
 proc typeComponents(t: string): int =
@@ -229,6 +331,19 @@ proc typeComponents(t: string): int =
 
 proc isMatrixType(t: string): bool = t in ["mat2", "mat3", "mat4"]
 proc isUniformType(t: string): bool = typeComponents(t) > 0
+proc isSamplerType(t: string): bool =
+  t in ["sampler2D", "samplerCube", "sampler3D", "sampler2DShadow",
+        "sampler1D", "sampler2DArray", "isampler2D", "usampler2D"]
+proc isIntegerType(t: string): bool =
+  t.startsWith("i") or t.startsWith("u") or t in ["int", "uint"]
+
+proc typeColumns(t: string): int =
+  ## Varying locations a type occupies (mat3 = 3, mat4 = 4).
+  case t
+  of "mat2": 2
+  of "mat3": 3
+  of "mat4": 4
+  else: 1
 
 proc mslType(t: string): string =
   case t
@@ -251,17 +366,42 @@ proc mslType(t: string): string =
 
 proc hlslType(t: string): string = mslType(t) # same spellings here
 
-proc layoutUniforms(uniforms: var seq[UniformInfo], mslLayout: bool): int =
+proc blockType(t: string, lang: int): string =
+  ## Type spelling inside the uniform block. lang: 0 GLSL450,
+  ## 1 MSL, 2 HLSL. bool/bvec become int/ivec outside GLSL (their
+  ## MSL/HLSL block layout is not 4 bytes per component); accesses
+  ## are rewritten with a != 0 comparison where needed.
+  case lang
+  of 0: t
+  of 1:
+    case t
+    of "bool": "int"
+    of "bvec2": "int2"
+    of "bvec3": "int3"
+    of "bvec4": "int4"
+    else: mslType(t)
+  else:
+    case t
+    of "bool": "int"
+    of "bvec2": "int2"
+    of "bvec3": "int3"
+    of "bvec4": "int4"
+    else: hlslType(t)
+
+proc layoutUniforms(uniforms: var seq[UniformInfo],
+                    mslLayout: bool): int =
   ## Assigns offsets. std140 for SPIR-V/HLSL cbuffer; MSL struct
   ## layout differs for vec3 (16 bytes, 16-aligned) and arrays.
+  ## Entries are laid out in order; flattened struct fields were
+  ## emitted field-major with arrayLen=1 each, which reproduces
+  ## the std140 per-field array stride (16 bytes per element).
   ## Returns the block size in bytes (rounded up to 16).
   var offset = 0
   for u in uniforms.mitems:
     let comps = typeComponents(u.glslType)
     var align, size: int
     if isMatrixType(u.glslType):
-      let cols = if u.glslType == "mat2": 2
-                 elif u.glslType == "mat3": 3 else: 4
+      let cols = typeColumns(u.glslType)
       align = 16
       size = cols * 16
       u.arrayStride = size
@@ -275,13 +415,15 @@ proc layoutUniforms(uniforms: var seq[UniformInfo], mslLayout: bool): int =
       u.arrayStride = 16
     else:
       align = 16; size = 16; u.arrayStride = 16
-    if u.arrayLen > 0:
+    if u.arrayLen > 1 or u.blockArrayLen > 1:
       align = 16
       if not isMatrixType(u.glslType): u.arrayStride = 16
     offset = (offset + align - 1) div align * align
     u.offset = offset
     u.size = size
-    offset += (if u.arrayLen > 0: u.arrayStride * u.arrayLen else: size)
+    offset += (if u.arrayLen > 1: u.arrayStride * u.arrayLen
+               elif u.blockArrayLen > 1: u.arrayStride
+               else: size)
   (offset + 15) div 16 * 16
 
 # --------------------------------------------------------- text scanning
@@ -305,6 +447,7 @@ proc isIdentChar(c: char): bool = c.isAlphaNumeric or c == '_'
 
 proc replaceWord(src, word, repl: string): string =
   ## Whole-identifier replacement (not after a '.' member access).
+  if word.len == 0: return src
   result = newStringOfCap(src.len)
   var i = 0
   while i < src.len:
@@ -329,20 +472,19 @@ proc containsWord(src, word: string): bool =
     i = j + 1
   false
 
-type
-  VaryingInfo = object
-    name, glslType: string
-  GlslStage = object
-    fragment: bool
-    uniforms: seq[UniformInfo]
-    samplers: seq[SamplerInfo]
-    varyings: seq[VaryingInfo]  ## fragment inputs / vertex outputs
-    attribs: seq[VaryingInfo]   ## vertex inputs
-    outName: string             ## fragment output variable, if declared
-    globals: seq[string]        ## const globals, helper functions
-    body: string                ## main() body
-    defines: seq[(string, string)]
-    error: string
+proc containsCall(src, word: string): bool =
+  ## word used as a function call: `word(` (whitespace allowed).
+  var i = 0
+  while i < src.len:
+    let j = src.find(word, i)
+    if j < 0: return false
+    if (j == 0 or not isIdentChar(src[j - 1])) and
+       (j + word.len >= src.len or not isIdentChar(src[j + word.len])):
+      var k = j + word.len
+      while k < src.len and src[k] in Whitespace: inc k
+      if k < src.len and src[k] == '(': return true
+    i = j + 1
+  false
 
 proc parseInitValues(init: string): seq[float32] =
   ## Numbers inside an initializer: vec4(1, 0.22, ...) or a scalar.
@@ -355,7 +497,6 @@ proc parseInitValues(init: string): seq[float32] =
       if init[j] == '-': inc j
       while j < init.len and (init[j].isDigit or init[j] in {'.', 'e', 'E',
           '+', '-', 'f'}):
-        # stop a +/- that is not part of an exponent
         if init[j] in {'+', '-'} and init[j - 1] notin {'e', 'E'}: break
         inc j
       var num = init[i ..< j]
@@ -368,14 +509,19 @@ proc parseInitValues(init: string): seq[float32] =
 
 proc splitTopLevel(src: string): seq[string] =
   ## Splits GLSL into top-level chunks: declarations ending in ';'
-  ## and function/struct definitions ending in '}' (+ optional ';').
+  ## and function/struct/block definitions ending in '}' (+ ';').
   var i = 0
   while i < src.len:
     while i < src.len and src[i] in Whitespace: inc i
     if i >= src.len: break
     if src[i] == '#':
       var j = i
-      while j < src.len and src[j] != '\n': inc j
+      while j < src.len and src[j] != '\n':
+        # line continuation in a #define
+        if src[j] == '\\' and j + 1 < src.len and src[j + 1] == '\n':
+          j += 2
+        else:
+          inc j
       result.add src[i ..< j]
       i = j
       continue
@@ -391,6 +537,16 @@ proc splitTopLevel(src: string): seq[string] =
           inc j
           while j < src.len and src[j] in Whitespace: inc j
           if j < src.len and src[j] == ';': inc j
+          # instance name after a block: `} instance;`
+          var k = j
+          while k < src.len and src[k] in Whitespace: inc k
+          if k < src.len and (src[k].isAlphaAscii or src[k] == '_'):
+            var e = k
+            while e < src.len and isIdentChar(src[e]): inc e
+            var s2 = e
+            while s2 < src.len and src[s2] in Whitespace: inc s2
+            if s2 < src.len and src[s2] == ';':
+              j = s2 + 1
           break
       of ';':
         if depth == 0:
@@ -401,52 +557,364 @@ proc splitTopLevel(src: string): seq[string] =
     result.add src[i ..< j].strip()
     i = j
 
-proc parseDecl(chunk: string): tuple[qual, typ, name: string,
-                                     arrayLen: int, init: string] =
-  ## Parses "[layout(...)] qualifier type name[[N]] [= init];"
+proc splitTopCommas(src: string): seq[string] =
+  var depth = 0
+  var start = 0
+  for i, c in src:
+    case c
+    of '(', '[', '{': inc depth
+    of ')', ']', '}': dec depth
+    of ',':
+      if depth == 0:
+        result.add src[start ..< i].strip()
+        start = i + 1
+    else: discard
+  result.add src[start .. ^1].strip()
+
+proc evalConstExpr(expr: string, constInts: Table[string, int],
+                   defines: seq[(string, string)]): int =
+  ## Evaluates an array-size expression: integer literals, const
+  ## ints, #defines, + - * / and parentheses. -1 when unknown.
+  var s = expr.strip()
+  for _ in 0 ..< 4:
+    var changed = false
+    for (name, value) in defines:
+      if containsWord(s, name):
+        s = replaceWord(s, name, "(" & value & ")")
+        changed = true
+    for name, value in constInts:
+      if containsWord(s, name):
+        s = replaceWord(s, name, $value)
+        changed = true
+    if not changed: break
+  var pos = 0
+  proc parseExpr(): int =
+    proc parseFactor(): int =
+      while pos < s.len and s[pos] in Whitespace: inc pos
+      if pos < s.len and s[pos] == '(':
+        inc pos
+        result = parseExpr()
+        while pos < s.len and s[pos] in Whitespace: inc pos
+        if pos < s.len and s[pos] == ')': inc pos
+      elif pos < s.len and s[pos] == '-':
+        inc pos
+        result = -parseFactor()
+      elif pos < s.len and s[pos].isDigit:
+        var j = pos
+        while j < s.len and s[j].isDigit: inc j
+        try: result = parseInt(s[pos ..< j])
+        except ValueError: result = -1
+        pos = j
+        if pos < s.len and s[pos] in {'u', 'U'}: inc pos
+      else:
+        result = -1
+        pos = s.len
+    proc parseTerm(): int =
+      result = parseFactor()
+      while true:
+        while pos < s.len and s[pos] in Whitespace: inc pos
+        if pos < s.len and s[pos] in {'*', '/'}:
+          let op = s[pos]; inc pos
+          let rhs = parseFactor()
+          if result < 0 or rhs < 0: result = -1
+          elif op == '*': result *= rhs
+          elif rhs != 0: result = result div rhs
+          else: result = -1
+        else: break
+    result = parseTerm()
+    while true:
+      while pos < s.len and s[pos] in Whitespace: inc pos
+      if pos < s.len and s[pos] in {'+', '-'}:
+        let op = s[pos]; inc pos
+        let rhs = parseTerm()
+        if result < 0 or rhs < 0: result = -1
+        elif op == '+': result += rhs
+        else: result -= rhs
+      else: break
+  result = parseExpr()
+  while pos < s.len and s[pos] in Whitespace: inc pos
+  if pos < s.len: result = -1
+
+type Decl = object
+  qual: seq[string]
+  typ, name: string
+  arrayLen: int       ## resolved; -1 = unsized/unknown
+  init: string
+  location: int       ## layout(location = N), -1 if absent
+  binding: int        ## layout(binding = N), -1 if absent
+
+proc parseLayoutValue(layout, key: string): int =
+  let j = layout.find(key)
+  if j < 0: return -1
+  var k = j + key.len
+  while k < layout.len and layout[k] in Whitespace + {'='}: inc k
+  var e = k
+  while e < layout.len and layout[e].isDigit: inc e
+  if e == k: return -1
+  try: parseInt(layout[k ..< e])
+  except ValueError: -1
+
+proc parseDecl(chunk: string, constInts: Table[string, int],
+               defines: seq[(string, string)]): Decl =
+  ## Parses "[layout(...)] qualifier type name[[expr]] [= init];"
+  result.location = -1
+  result.binding = -1
+  result.arrayLen = 0
   var s = chunk.strip()
   if s.endsWith(';'): s.setLen(s.len - 1)
   s = s.strip()
   if s.startsWith("layout"):
-    let close = s.find(')')
-    if close >= 0: s = s[close + 1 .. ^1].strip()
-  let eq = s.find('=')
+    let open = s.find('(')
+    if open >= 0:
+      var depth = 0
+      var close = -1
+      for i in open ..< s.len:
+        if s[i] == '(': inc depth
+        elif s[i] == ')':
+          dec depth
+          if depth == 0: close = i; break
+      if close > open:
+        let layout = s[open + 1 ..< close]
+        result.location = parseLayoutValue(layout, "location")
+        result.binding = parseLayoutValue(layout, "binding")
+        s = s[close + 1 .. ^1].strip()
+  # initializer: first top-level '=' that is not '=='
+  var depth = 0
+  var eq = -1
+  for i, c in s:
+    case c
+    of '(', '[', '{': inc depth
+    of ')', ']', '}': dec depth
+    of '=':
+      if depth == 0 and (i + 1 >= s.len or s[i + 1] != '=') and
+         (i == 0 or s[i - 1] notin {'=', '!', '<', '>'}):
+        eq = i; break
+    else: discard
   if eq >= 0:
     result.init = s[eq + 1 .. ^1].strip()
     s = s[0 ..< eq].strip()
+  # array suffix may be attached to the name or stand alone
+  let bracket = s.find('[')
+  if bracket >= 0:
+    let closeB = s.find(']', bracket)
+    if closeB > bracket:
+      let expr = s[bracket + 1 ..< closeB].strip()
+      result.arrayLen = if expr.len == 0: -1
+                        else: evalConstExpr(expr, constInts, defines)
+      s = (s[0 ..< bracket] & " " & s[closeB + 1 .. ^1]).strip()
   let parts = s.splitWhitespace()
   if parts.len < 2: return
-  var namePart = parts[^1]
-  let bracket = namePart.find('[')
-  if bracket >= 0:
-    let closeB = namePart.find(']', bracket)
-    if closeB > bracket + 1:
-      try: result.arrayLen = parseInt(namePart[bracket + 1 ..< closeB])
-      except ValueError: result.arrayLen = 0
-    namePart = namePart[0 ..< bracket]
-  result.name = namePart
+  result.name = parts[^1]
   result.typ = parts[^2]
-  result.qual = parts[0 ..< parts.len - 2].join(" ")
+  for q in parts[0 ..< parts.len - 2]:
+    if q notin ["highp", "mediump", "lowp"]:
+      result.qual.add q
+
+proc parseStructFields(inner: string, constInts: Table[string, int],
+                       defines: seq[(string, string)]): seq[StructField] =
+  for part in inner.split(';'):
+    let p = part.strip()
+    if p.len == 0: continue
+    for seg in splitTopCommas(p):
+      let d = if seg == p or not seg.contains(' '):
+                # continuation declarator: reuse the type of the
+                # first segment, handled by caller shape below
+                parseDecl(seg, constInts, defines)
+              else:
+                parseDecl(seg, constInts, defines)
+      if d.name.len > 0 and d.typ.len > 0:
+        result.add StructField(name: d.name, glslType: d.typ,
+                               arrayLen: max(d.arrayLen, 0))
+      elif d.name.len > 0 and result.len > 0:
+        # `float a, b;` second declarator has no type token pair
+        result.add StructField(name: d.name,
+                               glslType: result[^1].glslType,
+                               arrayLen: max(d.arrayLen, 0))
+
+proc findStruct(st: GlslStage, name: string): int =
+  for i, s in st.structs:
+    if s.name == name: return i
+  -1
+
+proc addStructUniform(st: var GlslStage, prefix, blockPrefix: string,
+                      structIdx, count: int, isArray: bool,
+                      stage: int) =
+  ## Flattens a struct uniform into per-field array entries.
+  let fields = st.structs[structIdx].fields
+  st.structUniforms.add StructUniform(prefix: prefix,
+    blockPrefix: blockPrefix, count: count, isArray: isArray,
+    fields: fields)
+  for f in fields:
+    let fieldCount = max(f.arrayLen, 1)
+    let total = count * fieldCount
+    let blockName = blockPrefix & "_" & f.name
+    let nested = findStruct(st, f.glslType)
+    if nested >= 0:
+      # Nested struct field: recurse with a dotted prefix. The
+      # access rewrite matches the longest prefix first.
+      if total == 1:
+        addStructUniform(st, prefix & "." & f.name, blockName,
+                         nested, 1, false, stage)
+      else:
+        for i in 0 ..< total:
+          let idxName = if isArray and fieldCount == 1:
+                          prefix & "[" & $i & "]." & f.name
+                        elif fieldCount > 1 and not isArray:
+                          prefix & "." & f.name & "[" & $i & "]"
+                        else:
+                          prefix & "[" & $(i div fieldCount) & "]." &
+                            f.name & "[" & $(i mod fieldCount) & "]"
+          addStructUniform(st, idxName, blockName & "_" & $i,
+                           nested, 1, false, stage)
+      continue
+    if isSamplerType(f.glslType):
+      st.error = "struct uniform " & prefix & " contains a sampler (" &
+                 f.name & "), which is not supported"
+      return
+    if not isUniformType(f.glslType):
+      st.error = "unsupported field type '" & f.glslType & "' in " &
+                 "struct uniform " & prefix
+      return
+    for i in 0 ..< total:
+      let elemName = if isArray and fieldCount == 1:
+                       prefix & "[" & $i & "]." & f.name
+                     elif fieldCount > 1 and not isArray:
+                       prefix & "." & f.name & "[" & $i & "]"
+                     elif isArray and fieldCount > 1:
+                       prefix & "[" & $(i div fieldCount) & "]." &
+                         f.name & "[" & $(i mod fieldCount) & "]"
+                     else:
+                       prefix & "." & f.name
+      st.uniforms.add UniformInfo(name: elemName, blockName: blockName,
+        glslType: f.glslType,
+        arrayLen: if total > 1: 1 else: 0,
+        blockArrayLen: if total > 1: total else: 0,
+        stage: stage)
 
 proc analyzeGlsl(code: string, fragment: bool): GlslStage =
   result.fragment = fragment
   let src = stripComments(code)
-  var mainFound = false
-  for chunk in splitTopLevel(src):
+  let chunks = splitTopLevel(src)
+  # Pass 1: #defines, const ints, struct definitions (they may be
+  # used by declarations that follow; collecting first also covers
+  # forward references in array sizes).
+  for chunk in chunks:
     if chunk.len == 0: continue
     if chunk.startsWith('#'):
-      let parts = chunk[1 .. ^1].strip().splitWhitespace()
-      if parts.len >= 3 and parts[0] == "define" and
-         not parts[1].contains('('):
-        result.defines.add (parts[1], parts[2 .. ^1].join(" "))
+      let rest = chunk[1 .. ^1].strip()
+      if rest.startsWith("define") and
+         (rest.len == 6 or rest[6] in Whitespace):
+        var defn = rest[6 .. ^1].strip()
+        # name, possibly with (params) attached
+        var i = 0
+        while i < defn.len and isIdentChar(defn[i]): inc i
+        let name = defn[0 ..< i]
+        if name.len == 0: continue
+        if i < defn.len and defn[i] == '(':
+          let close = defn.find(')', i)
+          if close < 0: continue
+          let params = defn[i + 1 ..< close].split(',')
+            .mapIt(it.strip()).filterIt(it.len > 0)
+          var value = defn[close + 1 .. ^1].strip()
+          value = value.replace("\\\n", " ")
+          result.funcDefines.add (name, params, value)
+        else:
+          var value = defn[i .. ^1].strip()
+          value = value.replace("\\\n", " ")
+          if value.len > 0:
+            result.defines.add (name, value)
       continue
-    if chunk.startsWith("precision"): continue
     if chunk.contains('{'):
-      # Function or struct definition.
       let brace = chunk.find('{')
       let head = chunk[0 ..< brace].strip()
       if head.startsWith("struct"):
-        result.globals.add chunk
+        let nameParts = head.splitWhitespace()
+        if nameParts.len >= 2:
+          let closeBrace = chunk.rfind('}')
+          let fields = parseStructFields(
+            chunk[brace + 1 ..< closeBrace], result.constInts,
+            result.defines)
+          var hasSampler = false
+          for f in fields:
+            if isSamplerType(f.glslType): hasSampler = true
+          result.structs.add StructInfo(name: nameParts[1],
+            fields: fields, hasSampler: hasSampler)
+      continue
+    if chunk.startsWith("const "):
+      let d = parseDecl(chunk, result.constInts, result.defines)
+      if d.typ in ["int", "uint"] and d.name.len > 0 and
+         d.init.len > 0:
+        let v = evalConstExpr(d.init, result.constInts, result.defines)
+        if v >= 0: result.constInts[d.name] = v
+  # Pass 2: everything else, in order.
+  var mainFound = false
+  let stage = if fragment: 1 else: 0
+  for chunk in chunks:
+    if chunk.len == 0 or chunk.startsWith('#'): continue
+    if chunk.startsWith("precision"): continue
+    if chunk.contains('{'):
+      let brace = chunk.find('{')
+      let head = chunk[0 ..< brace].strip()
+      let closeBrace = chunk.rfind('}')
+      let inner = chunk[brace + 1 ..< closeBrace]
+      let tail = chunk[closeBrace + 1 .. ^1].strip()
+        .replace(";", "").strip()
+      if head.startsWith("struct"):
+        # Keep the declaration for local struct use, unless it
+        # contains a sampler (invalid as a plain struct in
+        # GLSL 450; fog.fs's unused MaterialProperty).
+        let nameParts = head.splitWhitespace()
+        let idx = if nameParts.len >= 2:
+                    findStruct(result, nameParts[1]) else: -1
+        if idx >= 0 and not result.structs[idx].hasSampler:
+          result.globals.add chunk
+        elif tail.len > 0:
+          result.error = "struct with sampler field used as " &
+                         "variable: " & tail
+          return
+        continue
+      let headDecl = parseDecl(head & " dummy;", result.constInts,
+                               result.defines)
+      let isBuffer = "buffer" in headDecl.qual or
+                     headDecl.typ == "buffer"
+      let isUniformBlock = not isBuffer and
+        ("uniform" in headDecl.qual or headDecl.typ == "uniform")
+      if isBuffer or isUniformBlock:
+        # Block name is the last token of the head.
+        let headParts = head.splitWhitespace()
+        var blockName = headParts[^1]
+        if blockName.startsWith("layout"):
+          blockName = "RayndlBlock"
+        if isBuffer:
+          result.storage.add StorageInfo(blockName: blockName,
+            instance: tail, decl: inner,
+            glBinding: headDecl.binding,
+            readonly: "readonly" in headDecl.qual, stage: stage)
+        else:
+          # Uniform block: flatten fields like a struct uniform.
+          let fields = parseStructFields(inner, result.constInts,
+                                         result.defines)
+          if tail.len > 0:
+            result.structUniforms.add StructUniform(prefix: tail,
+              blockPrefix: tail, count: 1, isArray: false,
+              fields: fields)
+            for f in fields:
+              let total = max(f.arrayLen, 1)
+              for i in 0 ..< total:
+                result.uniforms.add UniformInfo(
+                  name: tail & "." & f.name &
+                    (if total > 1: "[" & $i & "]" else: ""),
+                  blockName: tail & "_" & f.name,
+                  glslType: f.glslType,
+                  arrayLen: if total > 1: 1 else: 0,
+                  blockArrayLen: if total > 1: total else: 0,
+                  stage: stage)
+          else:
+            for f in fields:
+              result.uniforms.add UniformInfo(name: f.name,
+                blockName: f.name, glslType: f.glslType,
+                arrayLen: f.arrayLen,
+                blockArrayLen: f.arrayLen, stage: stage)
         continue
       let paren = head.find('(')
       if paren < 0:
@@ -454,59 +922,86 @@ proc analyzeGlsl(code: string, fragment: bool): GlslStage =
         return
       let nameParts = head[0 ..< paren].strip().splitWhitespace()
       let fname = if nameParts.len > 0: nameParts[^1] else: ""
-      let closeBrace = chunk.rfind('}')
-      let body = chunk[brace + 1 ..< closeBrace]
       if fname == "main":
-        result.body = body
+        result.body = inner
         mainFound = true
       else:
         result.globals.add chunk
       continue
-    let decl = parseDecl(chunk)
-    if decl.name.len == 0: continue
-    case decl.qual
-    of "uniform":
-      if decl.typ in ["sampler2D", "samplerCube"]:
-        if decl.arrayLen > 0:
-          result.error = "sampler arrays are not supported (" &
-                         decl.name & ")"
-          return
-        if not fragment:
-          result.error = "vertex texture fetch is not supported (" &
-                         decl.name & ")"
-          return
-        result.samplers.add SamplerInfo(name: decl.name, stage: 1)
-      elif isUniformType(decl.typ):
-        result.uniforms.add UniformInfo(name: decl.name,
-          glslType: decl.typ, arrayLen: decl.arrayLen,
-          stage: if fragment: 1 else: 0,
-          init: parseInitValues(decl.init))
-      else:
-        result.error = "unsupported uniform type '" & decl.typ &
-                       "' for " & decl.name
-        return
-    of "varying", "in":
-      if fragment:
-        result.varyings.add VaryingInfo(name: decl.name,
-                                        glslType: decl.typ)
-      else:
-        result.attribs.add VaryingInfo(name: decl.name,
-                                       glslType: decl.typ)
-    of "attribute":
-      result.attribs.add VaryingInfo(name: decl.name, glslType: decl.typ)
-    of "out":
-      if fragment:
-        result.outName = decl.name
-      else:
-        result.varyings.add VaryingInfo(name: decl.name,
-                                        glslType: decl.typ)
-    of "const":
-      result.globals.add chunk
+    # Plain declaration, possibly several declarators.
+    var decls: seq[Decl]
+    let segments = splitTopCommas(chunk)
+    if segments.len == 1:
+      decls.add parseDecl(chunk, result.constInts, result.defines)
     else:
-      # Plain global variable: keep it (zero-initialised by the
-      # target languages only if it has an initializer; GLSL ES
-      # requires one for const, plain globals are rare in shaders).
-      if decl.typ.len > 0 and isUniformType(decl.typ):
+      let first = parseDecl(segments[0] & ";", result.constInts,
+                            result.defines)
+      decls.add first
+      for seg in segments[1 .. ^1]:
+        var d = parseDecl(first.qual.join(" ") & " " & first.typ &
+                          " " & seg & ";", result.constInts,
+                          result.defines)
+        d.location = first.location
+        d.binding = first.binding
+        decls.add d
+    for decl in decls:
+      if decl.name.len == 0 or decl.typ.len == 0: continue
+      let qual = decl.qual
+      if "uniform" in qual:
+        if isSamplerType(decl.typ):
+          if decl.typ notin ["sampler2D", "samplerCube"]:
+            result.error = decl.typ & " uniforms are not supported (" &
+                           decl.name & ")"
+            return
+          if decl.arrayLen != 0:
+            result.error = "sampler arrays are not supported (" &
+                           decl.name & ")"
+            return
+          result.samplers.add SamplerInfo(name: decl.name, stage: stage,
+            cube: decl.typ == "samplerCube")
+        elif isUniformType(decl.typ):
+          if decl.arrayLen < 0:
+            result.error = "unsized uniform array " & decl.name
+            return
+          result.uniforms.add UniformInfo(name: decl.name,
+            blockName: decl.name, glslType: decl.typ,
+            arrayLen: decl.arrayLen, blockArrayLen: decl.arrayLen,
+            stage: stage, init: parseInitValues(decl.init))
+        elif findStruct(result, decl.typ) >= 0:
+          let idx = findStruct(result, decl.typ)
+          if result.structs[idx].hasSampler:
+            result.error = "struct uniform " & decl.name &
+              " contains a sampler, which is not supported"
+            return
+          if decl.arrayLen < 0:
+            result.error = "unsized struct uniform array " & decl.name
+            return
+          addStructUniform(result, decl.name, decl.name, idx,
+                           max(decl.arrayLen, 1), decl.arrayLen > 0,
+                           stage)
+          if result.error.len > 0: return
+        else:
+          result.error = "unsupported uniform type '" & decl.typ &
+                         "' for " & decl.name
+          return
+      elif "in" in qual or "varying" in qual or "attribute" in qual:
+        let v = VaryingInfo(name: decl.name, glslType: decl.typ,
+          arrayLen: max(decl.arrayLen, 0), flat: "flat" in qual)
+        if fragment: result.varyings.add v
+        else: result.attribs.add v
+      elif "out" in qual:
+        if fragment:
+          result.outs.add OutInfo(name: decl.name,
+            glslType: decl.typ, location: decl.location)
+        else:
+          result.varyings.add VaryingInfo(name: decl.name,
+            glslType: decl.typ, arrayLen: max(decl.arrayLen, 0),
+            flat: "flat" in qual)
+      elif "const" in qual:
+        result.globals.add chunk
+      elif decl.typ.len > 0 and
+           (isUniformType(decl.typ) or
+            findStruct(result, decl.typ) >= 0):
         result.globals.add chunk
       else:
         result.error = "unsupported declaration: " & chunk
@@ -514,34 +1009,315 @@ proc analyzeGlsl(code: string, fragment: bool): GlslStage =
   if not mainFound:
     result.error = "no main() function found"
     return
-  # Sampler slots: texture0 first (the drawn texture), then the rest
-  # in declaration order.
-  var slot = 0
-  for s in result.samplers.mitems:
-    if s.name == "texture0": s.slot = 0
-  for s in result.samplers.mitems:
-    if s.name != "texture0":
+  # Fragment output locations: explicit ones win, the rest fill
+  # the lowest free locations in declaration order.
+  var usedLocs: seq[int]
+  for o in result.outs:
+    if o.location >= 0: usedLocs.add o.location
+  var nextLoc = 0
+  for o in result.outs.mitems:
+    if o.location < 0:
+      while nextLoc in usedLocs: inc nextLoc
+      o.location = nextLoc
+      usedLocs.add nextLoc
+  # Sampler slots per stage: texture0 (the drawn texture) first
+  # when present, otherwise the first declared sampler is the
+  # primary one (tiling.fs's diffuseMap, pbr.fs's albedoMap);
+  # the rest follow in declaration order.
+  for stg in [0, 1]:
+    var primary = -1
+    var firstIdx = -1
+    for i, s in result.samplers:
+      if s.stage != stg: continue
+      if firstIdx < 0: firstIdx = i
+      if s.name == "texture0": primary = i
+    if primary < 0: primary = firstIdx
+    if primary < 0: continue
+    result.samplers[primary].slot = 0
+    var slot = 0
+    for i, s in result.samplers.mpairs:
+      if s.stage != stg or i == primary: continue
       inc slot
       s.slot = slot
   # Unsupported constructs: fail loudly instead of misrendering.
-  for bad in ["textureSize", "texelFetch", "textureLod", "textureProj",
-              "textureGather", "imageLoad", "imageStore", "gl_InstanceID",
-              "gl_VertexID", "gl_PrimitiveID"]:
-    if containsWord(result.body, bad) or
-       result.globals.join("\n").containsWord(bad):
+  # A declared uniform/varying/function with the same name (the
+  # classic `uniform vec2 textureSize`) is not the builtin.
+  var declared: seq[string]
+  for u in result.uniforms: declared.add u.name
+  for s in result.samplers: declared.add s.name
+  for v in result.varyings: declared.add v.name
+  for a in result.attribs: declared.add a.name
+  for o in result.outs: declared.add o.name
+  for su in result.structUniforms: declared.add su.prefix
+  let allCode = result.body & "\n" & result.globals.join("\n")
+  for bad in ["imageLoad", "imageStore", "textureGather",
+              "gl_PrimitiveID"]:
+    if bad == "gl_PrimitiveID":
+      if not fragment and containsWord(allCode, bad):
+        result.error = bad & " is only available in fragment shaders"
+        return
+      continue
+    if bad notin declared and containsCall(allCode, bad):
       result.error = bad & " is not supported by the rayndl GLSL subset"
       return
 
+proc customVaryings(st: GlslStage): seq[VaryingInfo] =
+  for v in st.varyings:
+    if v.name notin ["fragColor", "fragTexCoord"]:
+      result.add v
+
+proc ioVaryingsOf(st: GlslStage): seq[VaryingInfo] =
+  if st.ioVaryings.len > 0: st.ioVaryings
+  else: customVaryings(st)
+
+proc varyingLocations(varyings: seq[VaryingInfo]): seq[int] =
+  var loc = 2
+  for v in varyings:
+    result.add loc
+    loc += typeColumns(v.glslType) * max(v.arrayLen, 1)
+
+# ------------------------------------------------------------ transforms
 type TargetLang = enum tlGlsl450, tlMsl, tlHlsl
+
+proc langIndex(lang: TargetLang): int =
+  case lang
+  of tlGlsl450: 0
+  of tlMsl: 1
+  of tlHlsl: 2
+
+proc uniformPrefix(lang: TargetLang): string =
+  if lang == tlHlsl: "" else: "rayndlU."
+
+proc declaredNamesIn(src: string, st: GlslStage): seq[string] =
+  ## Names declared inside a chunk (function parameters and local
+  ## variables): a uniform with the same name is shadowed there
+  ## and must not be rewritten (julia_set.fs: `uniform vec2 c`
+  ## vs the parameter of Hsv2rgb(vec3 c)).
+  var types = @["float", "int", "uint", "bool", "vec2", "vec3",
+    "vec4", "ivec2", "ivec3", "ivec4", "uvec2", "uvec3", "uvec4",
+    "bvec2", "bvec3", "bvec4", "mat2", "mat3", "mat4"]
+  for s in st.structs: types.add s.name
+  var i = 0
+  while i < src.len:
+    if src[i].isAlphaAscii or src[i] == '_':
+      var j = i
+      while j < src.len and isIdentChar(src[j]): inc j
+      let word = src[i ..< j]
+      if word in types:
+        var k = j
+        while k < src.len and src[k] in Whitespace: inc k
+        if k < src.len and (src[k].isAlphaAscii or src[k] == '_'):
+          var e = k
+          while e < src.len and isIdentChar(src[e]): inc e
+          var after = e
+          while after < src.len and src[after] in Whitespace: inc after
+          # `type name(` is a function declaration, not a variable;
+          # `type name` in a parameter list or local declaration is.
+          if after >= src.len or src[after] != '(':
+            result.add src[k ..< e]
+          i = e
+          continue
+      i = j
+    else:
+      inc i
+
+proc expandFuncDefines(src: string, st: GlslStage): string =
+  result = src
+  for _ in 0 ..< 3:
+    var changed = false
+    for (name, params, value) in st.funcDefines:
+      var outStr = ""
+      var i = 0
+      while i < result.len:
+        let j = result.find(name & "(", i)
+        if j < 0:
+          outStr.add result[i .. ^1]
+          break
+        if j > 0 and (isIdentChar(result[j - 1]) or
+                      result[j - 1] == '.'):
+          outStr.add result[i ..< j + name.len]
+          i = j + name.len
+          continue
+        var depth = 0
+        var k = j + name.len
+        while k < result.len:
+          case result[k]
+          of '(': inc depth
+          of ')':
+            dec depth
+            if depth == 0: break
+          else: discard
+          inc k
+        if k >= result.len:
+          outStr.add result[i .. ^1]
+          i = result.len
+          break
+        let argStr = result[j + name.len + 1 ..< k]
+        let args = if argStr.strip().len == 0: @[]
+                   else: splitTopCommas(argStr)
+        var expansion = value
+        for pi, param in params:
+          if pi < args.len:
+            expansion = replaceWord(expansion, param,
+                                    "(" & args[pi] & ")")
+        outStr.add result[i ..< j]
+        outStr.add "(" & expansion & ")"
+        i = k + 1
+        changed = true
+      result = outStr
+    if not changed: break
+
+proc rewriteStructAccess(src: string, st: GlslStage,
+                         lang: TargetLang): string =
+  ## lights[i].position -> rayndlU.lights_position[i] (and the
+  ## non-array / field-array variants). Longest prefix first so
+  ## nested struct uniforms win over their parent.
+  result = src
+  var entries = st.structUniforms
+  entries.sort(proc(a, b: StructUniform): int =
+    cmp(b.prefix.len, a.prefix.len))
+  let prefix = uniformPrefix(lang)
+  for su in entries:
+    var outStr = ""
+    var i = 0
+    while i < result.len:
+      let j = result.find(su.prefix, i)
+      if j < 0:
+        outStr.add result[i .. ^1]
+        break
+      let beforeOk = j == 0 or
+        (not isIdentChar(result[j - 1]) and result[j - 1] != '.')
+      var k = j + su.prefix.len
+      let afterOk = k >= result.len or not isIdentChar(result[k])
+      if not beforeOk or not afterOk:
+        outStr.add result[i ..< j + su.prefix.len]
+        i = j + su.prefix.len
+        continue
+      # optional [index]
+      var indexExpr = ""
+      var p = k
+      while p < result.len and result[p] in Whitespace: inc p
+      if su.isArray and p < result.len and result[p] == '[':
+        var depth = 0
+        var e = p
+        while e < result.len:
+          case result[e]
+          of '[': inc depth
+          of ']':
+            dec depth
+            if depth == 0: break
+          else: discard
+          inc e
+        if e >= result.len:
+          outStr.add result[i .. ^1]
+          i = result.len
+          break
+        indexExpr = result[p + 1 ..< e].strip()
+        p = e + 1
+        while p < result.len and result[p] in Whitespace: inc p
+      if p >= result.len or result[p] != '.':
+        # Whole-struct use: leave it (unsupported, will not
+        # compile; analyze cannot easily tell it apart here).
+        outStr.add result[i ..< k]
+        i = k
+        continue
+      var fstart = p + 1
+      var fend = fstart
+      while fend < result.len and isIdentChar(result[fend]): inc fend
+      let fieldName = result[fstart ..< fend]
+      var field: StructField
+      var found = false
+      for f in su.fields:
+        if f.name == fieldName:
+          field = f; found = true; break
+      if not found:
+        outStr.add result[i ..< k]
+        i = k
+        continue
+      # optional field [index]
+      var fieldIndex = ""
+      var q = fend
+      while q < result.len and result[q] in Whitespace: inc q
+      if field.arrayLen > 1 and q < result.len and result[q] == '[':
+        var depth = 0
+        var e = q
+        while e < result.len:
+          case result[e]
+          of '[': inc depth
+          of ']':
+            dec depth
+            if depth == 0: break
+          else: discard
+          inc e
+        if e < result.len:
+          fieldIndex = result[q + 1 ..< e].strip()
+          q = e + 1
+        else:
+          q = fend
+      else:
+        q = fend
+      outStr.add result[i ..< j]
+      outStr.add prefix & su.blockPrefix & "_" & fieldName
+      let fieldCount = max(field.arrayLen, 1)
+      if su.isArray and fieldCount > 1:
+        outStr.add "[(" & indexExpr & ") * " & $fieldCount &
+                   " + (" & fieldIndex & ")]"
+      elif su.isArray:
+        outStr.add "[" & indexExpr & "]"
+      elif fieldCount > 1:
+        outStr.add "[" & fieldIndex & "]"
+      i = q
+    result = outStr
+
+proc rewriteUniformRefs(src: string, st: GlslStage,
+                        lang: TargetLang): string =
+  ## Plain uniforms -> rayndlU.name (no #define: a uniform named
+  ## `c` must not rewrite a parameter named `c`). Struct-flattened
+  ## entries were handled by rewriteStructAccess.
+  result = src
+  let shadowed = declaredNamesIn(src, st)
+  let prefix = uniformPrefix(lang)
+  var done: seq[string]
+  for u in st.uniforms:
+    if u.name != u.blockName: continue
+    if u.name in done or u.name in shadowed: continue
+    done.add u.name
+    var access = prefix & u.blockName
+    if lang != tlGlsl450 and u.glslType == "bool":
+      access = "(" & access & " != 0)"
+    result = replaceWord(result, u.name, access)
+
+proc splitCallArgs(src: string, openParen: int):
+    tuple[args: seq[string], closeParen: int] =
+  ## Arguments of the call whose '(' is at openParen.
+  var depth = 0
+  var k = openParen
+  while k < src.len:
+    case src[k]
+    of '(': inc depth
+    of ')':
+      dec depth
+      if depth == 0: break
+    else: discard
+    inc k
+  if k >= src.len:
+    return (@[], -1)
+  let inner = src[openParen + 1 ..< k]
+  result.args = if inner.strip().len == 0: @[]
+                else: splitTopCommas(inner)
+  result.closeParen = k
 
 proc transformTextureCalls(src: string, st: GlslStage,
                            lang: TargetLang): string =
-  ## texture(name, uv) / texture2D(name, uv) -> target sampling.
+  ## texture(name, uv[, bias/lod]) / texture2D / textureCube ->
+  ## target sampling. GLSL 450 keeps the call, only the old
+  ## texture2D/textureCube spellings are normalized.
   result = src
   if lang == tlGlsl450:
     result = replaceWord(result, "texture2D", "texture")
+    result = replaceWord(result, "textureCube", "texture")
     return
-  for fname in ["texture2D", "texture"]:
+  for fname in ["texture2D", "textureCube", "texture"]:
     var outStr = ""
     var i = 0
     while i < result.len:
@@ -553,43 +1329,94 @@ proc transformTextureCalls(src: string, st: GlslStage,
         outStr.add result[i ..< j + fname.len]
         i = j + fname.len
         continue
-      # find matching close paren and top-level comma
-      var depth = 0
-      var comma = -1
-      var k = j + fname.len
-      while k < result.len:
-        case result[k]
-        of '(': inc depth
-        of ')':
-          dec depth
-          if depth == 0: break
-        of ',':
-          if depth == 1 and comma < 0: comma = k
-        else: discard
-        inc k
-      if k >= result.len or comma < 0:
+      let (args, closeParen) = splitCallArgs(result, j + fname.len)
+      if closeParen < 0 or args.len < 2:
         outStr.add result[i .. ^1]
         i = result.len
         break
-      let samplerName = result[j + fname.len + 1 ..< comma].strip()
-      let uv = result[comma + 1 ..< k].strip()
+      let samplerName = args[0].strip()
+      let uv = args[1].strip()
       outStr.add result[i ..< j]
       if lang == tlMsl:
         outStr.add samplerName & "Tex.sample(" & samplerName & "Smp, " &
-                   uv & ")"
+                   uv
+        if args.len > 2:
+          outStr.add ", bias(" & args[2].strip() & ")"
+        outStr.add ")"
       else:
-        outStr.add samplerName & "Tex.Sample(" & samplerName & "Smp, " &
-                   uv & ")"
-      i = k + 1
+        if args.len > 2:
+          outStr.add samplerName & "Tex.SampleBias(" & samplerName &
+                     "Smp, " & uv & ", " & args[2].strip() & ")"
+        else:
+          outStr.add samplerName & "Tex.Sample(" & samplerName &
+                     "Smp, " & uv & ")"
+      i = closeParen + 1
+    result = outStr
+  # textureLod / texelFetch / textureSize for MSL/HLSL.
+  for fname in ["textureLod", "texelFetch", "textureSize"]:
+    var outStr = ""
+    var i = 0
+    while i < result.len:
+      let j = result.find(fname & "(", i)
+      if j < 0:
+        outStr.add result[i .. ^1]
+        break
+      if j > 0 and (isIdentChar(result[j - 1]) or result[j - 1] == '.'):
+        outStr.add result[i ..< j + fname.len]
+        i = j + fname.len
+        continue
+      let (args, closeParen) = splitCallArgs(result, j + fname.len)
+      if closeParen < 0 or args.len < 1:
+        outStr.add result[i .. ^1]
+        i = result.len
+        break
+      let samplerName = args[0].strip()
+      outStr.add result[i ..< j]
+      case fname
+      of "textureLod":
+        let uv = if args.len > 1: args[1].strip() else: "vec2(0.0)"
+        let lod = if args.len > 2: args[2].strip() else: "0.0"
+        if lang == tlMsl:
+          outStr.add samplerName & "Tex.sample(" & samplerName &
+                     "Smp, " & uv & ", level(" & lod & "))"
+        else:
+          outStr.add samplerName & "Tex.SampleLevel(" & samplerName &
+                     "Smp, " & uv & ", " & lod & ")"
+      of "texelFetch":
+        let coord = if args.len > 1: args[1].strip() else: "ivec2(0)"
+        let lod = if args.len > 2: args[2].strip() else: "0"
+        if lang == tlMsl:
+          outStr.add samplerName & "Tex.read(uint2(" & coord &
+                     "), " & lod & ")"
+        else:
+          outStr.add samplerName & "Tex.Load(int3(" & coord &
+                     ", " & lod & "))"
+      else: # textureSize
+        if lang == tlMsl:
+          outStr.add "int2(" & samplerName & "Tex.get_width(), " &
+                     samplerName & "Tex.get_height())"
+        else:
+          outStr.add "rayndlTextureSize(" & samplerName & "Tex)"
+      i = closeParen + 1
     result = outStr
 
 proc transformBody(src: string, st: GlslStage, lang: TargetLang): string =
-  result = src
+  result = expandFuncDefines(src, st)
+  let shadowed = declaredNamesIn(result, st)
   for (name, value) in st.defines:
-    result = replaceWord(result, name, "(" & value & ")")
+    if name notin shadowed:
+      result = replaceWord(result, name, "(" & value & ")")
+  result = rewriteStructAccess(result, st, lang)
+  result = rewriteUniformRefs(result, st, lang)
   result = transformTextureCalls(result, st, lang)
   if lang != tlGlsl450:
-    # Type constructors and builtins with different spellings.
+    # Identifiers that are reserved in MSL/HLSL but legal GLSL
+    # locals (color_mix.fs: `float final = ...`).
+    for name in declaredNamesIn(result, st):
+      if name in ["final", "sample", "filter", "input", "output",
+                  "texture", "sampler", "register", "namespace",
+                  "operator", "this", "new", "delete"]:
+        result = replaceWord(result, name, "rayndl_" & name)
     for (g, t) in [("vec2", "float2"), ("vec3", "float3"),
                    ("vec4", "float4"), ("ivec2", "int2"),
                    ("ivec3", "int3"), ("ivec4", "int4"),
@@ -599,8 +1426,7 @@ proc transformBody(src: string, st: GlslStage, lang: TargetLang): string =
                    ("mat2", "float2x2"), ("mat3", "float3x3"),
                    ("mat4", "float4x4"), ("mod", "fmod"),
                    ("dFdx", if lang == tlMsl: "dfdx" else: "ddx"),
-                   ("dFdy", if lang == tlMsl: "dfdy" else: "ddy"),
-                   ("fwidth", if lang == tlMsl: "fwidth" else: "fwidth")]:
+                   ("dFdy", if lang == tlMsl: "dfdy" else: "ddy")]:
       result = replaceWord(result, g, t)
     if lang == tlHlsl:
       result = replaceWord(result, "mix", "lerp")
@@ -614,244 +1440,576 @@ proc transformBody(src: string, st: GlslStage, lang: TargetLang): string =
         outStr.add result[i .. ^1]; break
       if j > 0 and isIdentChar(result[j - 1]):
         outStr.add result[i ..< j + 5]; i = j + 5; continue
-      var depth = 0
-      var hasComma = false
-      var k = j + 4
-      while k < result.len:
-        case result[k]
-        of '(': inc depth
-        of ')':
-          dec depth
-          if depth == 0: break
-        of ',':
-          if depth == 1: hasComma = true
-        else: discard
-        inc k
+      let (args, _) = splitCallArgs(result, j + 4)
       outStr.add result[i ..< j]
-      outStr.add(if hasComma: "atan2(" else: "atan(")
+      outStr.add(if args.len > 1: "atan2(" else: "atan(")
       i = j + 5
     result = outStr
-  # Fragment output / position builtins.
+  # Fragment output / position builtins. Injected locals use
+  # rayndl-prefixed names where the user might declare their own
+  # (reload.fs declares `vec2 fragCoord` and a DrawCircle
+  # parameter of the same name).
   if st.fragment:
-    let outVar = if st.outName.len > 0: st.outName else: "finalColor"
+    let outVar = if st.outs.len > 0: st.outs[0].name
+                 else: "finalColor"
     result = replaceWord(result, "gl_FragColor", outVar)
-  result = replaceWord(result, "gl_FragCoord", "fragCoord")
-  if not st.fragment:
-    result = replaceWord(result, "gl_Position",
-      case lang
-      of tlGlsl450: "gl_Position"
-      of tlMsl: "out.pos"
-      of tlHlsl: "output.pos")
+    if lang != tlGlsl450:
+      result = replaceWord(result, "gl_FragDepth", "rayndlFragDepth")
+      result = replaceWord(result, "gl_PrimitiveID",
+                           "rayndlPrimitiveId")
+  result = replaceWord(result, "gl_FragCoord", "rayndlFragCoord")
+  if lang == tlGlsl450:
+    result = replaceWord(result, "gl_InstanceID", "gl_InstanceIndex")
+    result = replaceWord(result, "gl_VertexID", "gl_VertexIndex")
+  else:
+    result = replaceWord(result, "gl_InstanceID", "rayndlInstanceId")
+    result = replaceWord(result, "gl_VertexID", "rayndlVertexId")
+    if not st.fragment:
+      result = replaceWord(result, "gl_PointSize", "rayndlPointSize")
+      result = replaceWord(result, "gl_Position",
+        if lang == tlMsl: "out.pos" else: "output.pos")
 
-proc varyingLocation(name: string, customIndex: int): int =
-  ## Fragment input / vertex output locations: color 0, uv 1,
-  ## custom varyings from 2 in declaration order.
-  case name
-  of "fragColor": 0
-  of "fragTexCoord": 1
-  else: 2 + customIndex
+proc usesWord(st: GlslStage, word: string): bool =
+  containsWord(st.body, word) or
+    st.globals.join("\n").containsWord(word)
 
-proc customVaryings(st: GlslStage): seq[VaryingInfo] =
-  for v in st.varyings:
-    if v.name notin ["fragColor", "fragTexCoord"]:
-      result.add v
-
+# ------------------------------------------------------------ generation
 proc uniformBlockDecl(st: GlslStage, lang: TargetLang): string =
   if st.uniforms.len == 0: return ""
+  # Group by blockName: flattened struct fields declare one array
+  # per field, plain uniforms declare themselves.
+  var seen: seq[string]
+  var decls: seq[string]
+  for u in st.uniforms:
+    if u.blockName in seen: continue
+    seen.add u.blockName
+    let t = blockType(u.glslType, langIndex(lang))
+    decls.add "    " & t & " " & u.blockName &
+      (if u.blockArrayLen > 0: "[" & $u.blockArrayLen & "]"
+       else: "") & ";\n"
   case lang
   of tlGlsl450:
     let set = if st.fragment: 3 else: 1
     result = "layout(set = " & $set & ", binding = 0) uniform " &
-             "RayndlUniforms {\n"
-    for u in st.uniforms:
-      result.add "    " & u.glslType & " " & u.name &
-        (if u.arrayLen > 0: "[" & $u.arrayLen & "]" else: "") & ";\n"
-    result.add "} rayndlU;\n"
-  of tlMsl, tlHlsl:
-    if lang == tlHlsl:
-      let space = if st.fragment: 3 else: 1
-      result = "cbuffer RayndlUniforms : register(b0, space" & $space &
-               ") {\n"
-      for u in st.uniforms:
-        result.add "    " & hlslType(u.glslType) & " " & u.name &
-          (if u.arrayLen > 0: "[" & $u.arrayLen & "]" else: "") & ";\n"
-      result.add "};\n"
+             "RayndlUniforms {\n" & decls.join("") & "} rayndlU;\n"
+  of tlMsl:
+    result = "struct RayndlUniforms {\n" & decls.join("") & "};\n"
+  of tlHlsl:
+    let space = if st.fragment: 3 else: 1
+    result = "cbuffer RayndlUniforms : register(b0, space" & $space &
+             ") {\n" & decls.join("") & "};\n"
+
+proc samplerDeclGlsl(s: SamplerInfo, fragment: bool): string =
+  let set = if fragment: 2 else: 0
+  "layout(set = " & $set & ", binding = " & $s.slot & ") uniform " &
+    (if s.cube: "samplerCube" else: "sampler2D") & " " & s.name & ";\n"
+
+proc storageDeclGlsl(st: GlslStage): string =
+  ## SSBO blocks after the samplers in the stage's descriptor set
+  ## (SDL_GPU convention), whatever binding the GLSL declared —
+  ## that index is what rlBindShaderBuffer matches against.
+  let set = if st.fragment: 2 else: 0
+  var samplerCount = 0
+  for s in st.samplers:
+    samplerCount = max(samplerCount, s.slot + 1)
+  for i, sb in st.storage:
+    result.add "layout(std430, set = " & $set & ", binding = " &
+      $(samplerCount + i) & ") " &
+      (if sb.readonly: "readonly " else: "") & "buffer " &
+      sb.blockName & " {\n" & sb.decl & "\n}" &
+      (if sb.instance.len > 0: " " & sb.instance else: "") & ";\n"
+
+proc zeroInit(glslType: string, lang: TargetLang): string =
+  let t = if lang == tlGlsl450: glslType
+          elif lang == tlMsl: mslType(glslType)
+          else: hlslType(glslType)
+  if glslType == "bool": "false"
+  elif isMatrixType(glslType): t & "(0.0)"
+  elif typeComponents(glslType) == 1:
+    if isIntegerType(glslType): "0" else: "0.0"
+  else: t & "(0.0)"
+
+proc convertExpr(expr, srcType, dstType: string,
+                 lang: TargetLang): string =
+  ## Attribute value (vec4/vec2 source) as the declared type.
+  if srcType == dstType: return expr
+  let dst = if lang == tlGlsl450: dstType
+            elif lang == tlMsl: mslType(dstType)
+            else: hlslType(dstType)
+  let srcComps = typeComponents(srcType)
+  let dstComps = typeComponents(dstType)
+  if dstType == "mat4": return expr
+  if dstComps == 1:
+    return expr & ".x"
+  if dstComps <= srcComps:
+    return expr & "." & "xyzw"[0 ..< dstComps]
+  # widen: vec2 -> vec4(uv, 0, 1), vec3 -> vec4(xyz, 1)
+  var parts = expr & "." & "xyzw"[0 ..< srcComps]
+  for i in srcComps ..< dstComps:
+    parts.add ", " & (if i == 3: "1.0" else: "0.0")
+  dst & "(" & parts & ")"
+
+const AttribLocations = [
+  ("vertexTexCoord2", 3), ("vertexPosition", 4), ("vertexNormal", 5),
+  ("vertexTangent", 6), ("vertexBoneIds", 7),
+  ("vertexBoneWeights", 8), ("instanceTransform", 9)]
+
+proc attribLocation(name: string): int =
+  case name
+  of "vertexColor": 1
+  of "vertexTexCoord": 2
+  else:
+    for (n, loc) in AttribLocations:
+      if n == name: return loc
+    -1
+
+proc attribMaskOf(st: GlslStage): uint32 =
+  result = 0b111'u32
+  for a in st.attribs:
+    let loc = attribLocation(a.name)
+    if loc >= 3:
+      result = result or (1'u32 shl loc)
+      if a.name == "instanceTransform":
+        result = result or (0b1111'u32 shl 9)
+
+proc attribLocalDecls(st: GlslStage, lang: TargetLang,
+                      srcNames: Table[string, string],
+                      declare: bool = true): string =
+  ## Locals for the declared raylib attributes, initialized from
+  ## the batch attribute inputs (srcNames maps attribute name to
+  ## the input expression). Unknown attributes read as zero.
+  for a in st.attribs:
+    let t = if lang == tlGlsl450: a.glslType
+            elif lang == tlMsl: mslType(a.glslType)
+            else: hlslType(a.glslType)
+    if a.name in srcNames:
+      let srcType = if a.name in ["vertexTexCoord", "vertexTexCoord2"]:
+                      "vec2"
+                    elif a.name == "vertexColor": "vec4"
+                    elif a.name == "instanceTransform": "mat4"
+                    else: "vec4"
+      var expr = convertExpr(srcNames[a.name], srcType, a.glslType,
+                             lang)
+      if isIntegerType(a.glslType) and
+         not isIntegerType(srcType):
+        expr = t & "(" & expr & ")"
+      result.add "    " & (if declare: t & " " else: "") & a.name &
+                 " = " & expr & ";\n"
     else:
-      result = "struct RayndlUniforms {\n"
-      for u in st.uniforms:
-        result.add "    " & mslType(u.glslType) & " " & u.name &
-          (if u.arrayLen > 0: "[" & $u.arrayLen & "]" else: "") & ";\n"
-      result.add "};\n"
-  for u in st.uniforms:
-    let prefix = if lang == tlGlsl450: "rayndlU."
-                 elif lang == tlMsl: "rayndlU."
-                 else: ""
-    if prefix.len > 0:
-      result.add "#define " & u.name & " " & prefix & u.name & "\n"
+      result.add "    " & (if declare: t & " " else: "") & a.name &
+                 " = " & zeroInit(a.glslType, lang) & ";\n"
 
 proc generateGlsl450(st: GlslStage): string =
   result = "#version 450\n"
+  let customs = ioVaryingsOf(st)
+  let locs = varyingLocations(customs)
   if st.fragment:
-    result.add "layout(location = 0) in vec4 vColor;\n"
-    result.add "layout(location = 1) in vec2 vUV;\n"
-    for i, v in customVaryings(st):
-      result.add "layout(location = " & $varyingLocation(v.name, i) &
-                 ") in " & v.glslType & " " & v.name & ";\n"
-    result.add "layout(location = 0) out vec4 outColor;\n"
+    result.add "layout(location = 0) in vec4 rayndlInColor;\n"
+    result.add "layout(location = 1) in vec2 rayndlInUV;\n"
+    for i, v in customs:
+      if v.name in st.droppedVaryings: continue
+      let flat = if v.flat or isIntegerType(v.glslType):
+                   "flat " else: ""
+      result.add "layout(location = " & $locs[i] & ") " & flat &
+                 "in " & v.glslType & " " & v.name &
+                 (if v.arrayLen > 0: "[" & $v.arrayLen & "]"
+                  else: "") & ";\n"
+    let outs = if st.outs.len > 0: st.outs
+               else: @[OutInfo(name: "finalColor",
+                               glslType: "vec4", location: 0)]
+    for o in outs:
+      result.add "layout(location = " & $o.location & ") out " &
+                 o.glslType & " rayndlOut_" & o.name & ";\n"
     for s in st.samplers:
-      result.add "layout(set = 2, binding = " & $s.slot &
-                 ") uniform sampler2D " & s.name & ";\n"
+      result.add samplerDeclGlsl(s, true)
   else:
-    result.add "layout(location = 0) in vec4 inPos;\n"
-    result.add "layout(location = 1) in vec4 inColor;\n"
-    result.add "layout(location = 2) in vec2 inUV;\n"
-    result.add "layout(location = 0) out vec4 vColor;\n"
-    result.add "layout(location = 1) out vec2 vUV;\n"
-    for i, v in customVaryings(st):
-      result.add "layout(location = " & $varyingLocation(v.name, i) &
-                 ") out " & v.glslType & " " & v.name & ";\n"
+    result.add "layout(location = 0) in vec4 rayndlInPos;\n"
+    result.add "layout(location = 1) in vec4 rayndlInColor;\n"
+    result.add "layout(location = 2) in vec2 rayndlInUV;\n"
+    let mask = attribMaskOf(st)
+    const extraInputs = [
+      (3, "vec2", "rayndlInUV2"), (4, "vec4", "rayndlInModelPos"),
+      (5, "vec4", "rayndlInNormal"), (6, "vec4", "rayndlInTangent"),
+      (7, "vec4", "rayndlInBoneIds"), (8, "vec4", "rayndlInBoneWeights"),
+      (9, "vec4", "rayndlInInst0"), (10, "vec4", "rayndlInInst1"),
+      (11, "vec4", "rayndlInInst2"), (12, "vec4", "rayndlInInst3")]
+    for (loc, typ, name) in extraInputs:
+      if (mask and (1'u32 shl loc)) != 0:
+        result.add "layout(location = " & $loc & ") in " & typ &
+                   " " & name & ";\n"
+    result.add "layout(location = 0) out vec4 rayndlOutColor;\n"
+    result.add "layout(location = 1) out vec2 rayndlOutUV;\n"
+    for i, v in customs:
+      let flat = if v.flat or isIntegerType(v.glslType):
+                   "flat " else: ""
+      result.add "layout(location = " & $locs[i] & ") " & flat &
+                 "out " & v.glslType & " " & v.name &
+                 (if v.arrayLen > 0: "[" & $v.arrayLen & "]"
+                  else: "") & ";\n"
+    for s in st.samplers:
+      result.add samplerDeclGlsl(s, false)
+  result.add storageDeclGlsl(st)
   result.add uniformBlockDecl(st, tlGlsl450)
+  # fragColor/fragTexCoord, outputs and attributes are globals
+  # (not main locals) so helper functions can reference them, as
+  # they could in the original GLSL (pbr.fs's ComputePBR reads
+  # fragTexCoord).
+  if st.fragment:
+    let outs = if st.outs.len > 0: st.outs
+               else: @[OutInfo(name: "finalColor",
+                               glslType: "vec4", location: 0)]
+    var outNames: seq[string]
+    for o in outs: outNames.add o.name
+    if "fragColor" notin outNames:
+      result.add "vec4 fragColor;\n"
+    if "fragTexCoord" notin outNames:
+      result.add "vec2 fragTexCoord;\n"
+    for v in customs:
+      if v.name in st.droppedVaryings:
+        result.add v.glslType & " " & v.name & ";\n"
+    for o in outs:
+      result.add o.glslType & " " & o.name & ";\n"
+  else:
+    for a in st.attribs:
+      result.add a.glslType & " " & a.name & ";\n"
+    result.add "vec4 fragColor;\nvec2 fragTexCoord;\n"
   for g in st.globals:
     result.add transformBody(g, st, tlGlsl450) & "\n"
   result.add "void main() {\n"
   if st.fragment:
-    result.add "    vec4 fragCoord = gl_FragCoord;\n"
-    result.add "    vec4 fragColor = vColor;\n"
-    result.add "    vec2 fragTexCoord = vUV;\n"
-    let outVar = if st.outName.len > 0: st.outName else: "finalColor"
-    result.add "    vec4 " & outVar & " = vec4(0.0);\n"
+    result.add "    vec4 rayndlFragCoord = gl_FragCoord;\n"
+    let outs = if st.outs.len > 0: st.outs
+               else: @[OutInfo(name: "finalColor",
+                               glslType: "vec4", location: 0)]
+    var outNames: seq[string]
+    for o in outs: outNames.add o.name
+    if "fragColor" notin outNames:
+      result.add "    fragColor = rayndlInColor;\n"
+    if "fragTexCoord" notin outNames:
+      result.add "    fragTexCoord = rayndlInUV;\n"
+    for v in customs:
+      if v.name in st.droppedVaryings:
+        result.add "    " & v.name & " = " &
+                   zeroInit(v.glslType, tlGlsl450) & ";\n"
+    for o in outs:
+      result.add "    " & o.name & " = " &
+                 zeroInit(o.glslType, tlGlsl450) & ";\n"
     result.add transformBody(st.body, st, tlGlsl450)
-    result.add "\n    outColor = " & outVar & ";\n}\n"
+    for o in outs:
+      result.add "\n    rayndlOut_" & o.name & " = " & o.name & ";"
+    result.add "\n}\n"
   else:
-    result.add "    vec3 vertexPosition = inPos.xyz / inPos.w;\n"
-    result.add "    vec2 vertexTexCoord = inUV;\n"
-    result.add "    vec4 vertexColor = inColor;\n"
-    result.add "    vec3 vertexNormal = vec3(0.0);\n"
-    result.add "    vec4 vertexTangent = vec4(0.0);\n"
-    result.add "    vec4 fragColor = inColor;\n"
-    result.add "    vec2 fragTexCoord = inUV;\n"
-    result.add "    gl_Position = inPos;\n"
+    var srcNames = initTable[string, string]()
+    srcNames["vertexColor"] = "rayndlInColor"
+    srcNames["vertexTexCoord"] = "rayndlInUV"
+    srcNames["vertexPosition"] = "rayndlInModelPos"
+    srcNames["vertexNormal"] = "rayndlInNormal"
+    srcNames["vertexTangent"] = "rayndlInTangent"
+    srcNames["vertexTexCoord2"] = "rayndlInUV2"
+    srcNames["vertexBoneIds"] = "rayndlInBoneIds"
+    srcNames["vertexBoneWeights"] = "rayndlInBoneWeights"
+    srcNames["instanceTransform"] =
+      "mat4(rayndlInInst0, rayndlInInst1, rayndlInInst2, rayndlInInst3)"
+    result.add attribLocalDecls(st, tlGlsl450, srcNames,
+                               declare = false)
+    result.add "    fragColor = rayndlInColor;\n"
+    result.add "    fragTexCoord = rayndlInUV;\n"
+    for v in customs:
+      if v.arrayLen > 0:
+        result.add "    for (int rayndlI = 0; rayndlI < " &
+                   $v.arrayLen & "; rayndlI++) " & v.name &
+                   "[rayndlI] = " & zeroInit(v.glslType, tlGlsl450) &
+                   ";\n"
+      else:
+        result.add "    " & v.name & " = " &
+                   zeroInit(v.glslType, tlGlsl450) & ";\n"
+    result.add "    gl_Position = rayndlInPos;\n"
     result.add transformBody(st.body, st, tlGlsl450)
-    result.add "\n    vColor = fragColor;\n    vUV = fragTexCoord;\n}\n"
+    result.add "\n    rayndlOutColor = fragColor;\n" &
+               "    rayndlOutUV = fragTexCoord;\n}\n"
 
 proc generateMsl(st: GlslStage): string =
+  if st.storage.len > 0:
+    shaderError("storage buffers (SSBO) in graphics shaders are " &
+                "not supported on the Metal backend yet")
+    return ""
   result = "#include <metal_stdlib>\nusing namespace metal;\n"
-  let customs = customVaryings(st)
+  let customs = ioVaryingsOf(st)
+  let fragDepth = st.fragment and usesWord(st, "gl_FragDepth")
+  let outs = if st.outs.len > 0: st.outs
+             else: @[OutInfo(name: "finalColor", glslType: "vec4",
+                             location: 0)]
+  let mrt = st.fragment and (outs.len > 1 or fragDepth)
   if st.fragment:
     result.add "struct FSIn {\n    float4 pos [[position]];\n" &
                "    float4 color;\n    float2 uv;\n"
     for v in customs:
-      result.add "    " & mslType(v.glslType) & " " & v.name & ";\n"
+      if v.name in st.droppedVaryings: continue
+      result.add "    " & mslType(v.glslType) & " " & v.name &
+        (if v.arrayLen > 0: "[" & $v.arrayLen & "]" else: "") & ";\n"
     result.add "};\n"
+    if mrt:
+      result.add "struct FSOut {\n"
+      for o in outs:
+        result.add "    " & mslType(o.glslType) & " " & o.name &
+                   " [[color(" & $o.location & ")]];\n"
+      if fragDepth:
+        result.add "    float depth [[depth(any)]];\n"
+      result.add "};\n"
   else:
     result.add "struct VSIn {\n    float4 pos [[attribute(0)]];\n" &
                "    float4 color [[attribute(1)]];\n" &
-               "    float2 uv [[attribute(2)]];\n};\n"
+               "    float2 uv [[attribute(2)]];\n"
+    const extraInputs = [
+      (3, "float2", "uv2"), (4, "float4", "modelPos"),
+      (5, "float4", "normal"), (6, "float4", "tangent"),
+      (7, "float4", "boneIds"), (8, "float4", "boneWeights"),
+      (9, "float4", "inst0"), (10, "float4", "inst1"),
+      (11, "float4", "inst2"), (12, "float4", "inst3")]
+    let mask = attribMaskOf(st)
+    for (loc, typ, name) in extraInputs:
+      if (mask and (1'u32 shl loc)) != 0:
+        result.add "    " & typ & " " & name & " [[attribute(" &
+                   $loc & ")]];\n"
+    result.add "};\n"
     result.add "struct VSOut {\n    float4 pos [[position]];\n" &
                "    float4 color;\n    float2 uv;\n"
     for v in customs:
-      result.add "    " & mslType(v.glslType) & " " & v.name & ";\n"
+      result.add "    " & mslType(v.glslType) & " " & v.name &
+        (if v.arrayLen > 0: "[" & $v.arrayLen & "]" else: "") & ";\n"
     result.add "    float pointSize [[point_size]];\n};\n"
   result.add uniformBlockDecl(st, tlMsl)
   for g in st.globals:
     result.add transformBody(g, st, tlMsl) & "\n"
   if st.fragment:
-    result.add "fragment float4 main0(FSIn in [[stage_in]]"
+    result.add "fragment " & (if mrt: "FSOut" else: "float4") &
+               " main0(FSIn in [[stage_in]]"
     for s in st.samplers:
-      result.add ",\n    texture2d<float> " & s.name & "Tex [[texture(" &
+      let texType = if s.cube: "texturecube<float>"
+                    else: "texture2d<float>"
+      result.add ",\n    " & texType & " " & s.name & "Tex [[texture(" &
                  $s.slot & ")]], sampler " & s.name & "Smp [[sampler(" &
                  $s.slot & ")]]"
     if st.uniforms.len > 0:
       result.add ",\n    constant RayndlUniforms &rayndlU [[buffer(0)]]"
+    if usesWord(st, "gl_PrimitiveID"):
+      result.add ",\n    uint rayndlPrimitiveId [[primitive_id]]"
     result.add ") {\n"
-    result.add "    float4 fragCoord = in.pos;\n"
-    result.add "    float4 fragColor = in.color;\n"
-    result.add "    float2 fragTexCoord = in.uv;\n"
+    result.add "    float4 rayndlFragCoord = in.pos;\n"
+    var outNames: seq[string]
+    for o in outs: outNames.add o.name
+    if "fragColor" notin outNames:
+      result.add "    float4 fragColor = in.color;\n"
+    if "fragTexCoord" notin outNames:
+      result.add "    float2 fragTexCoord = in.uv;\n"
     for v in customs:
-      result.add "    " & mslType(v.glslType) & " " & v.name &
-                 " = in." & v.name & ";\n"
-    let outVar = if st.outName.len > 0: st.outName else: "finalColor"
-    result.add "    float4 " & outVar & " = float4(0.0);\n"
+      if v.name in st.droppedVaryings:
+        result.add "    " & mslType(v.glslType) & " " & v.name &
+                   " = " & zeroInit(v.glslType, tlMsl) & ";\n"
+      else:
+        result.add "    " & mslType(v.glslType) & " " & v.name &
+                   " = in." & v.name & ";\n"
+    for o in outs:
+      result.add "    " & mslType(o.glslType) & " " & o.name &
+                 " = " & zeroInit(o.glslType, tlMsl) & ";\n"
+    if fragDepth:
+      result.add "    float rayndlFragDepth = in.pos.z;\n"
     result.add transformBody(st.body, st, tlMsl)
-    result.add "\n    return " & outVar & ";\n}\n"
+    if mrt:
+      result.add "\n    FSOut rayndlOut;\n"
+      for o in outs:
+        result.add "    rayndlOut." & o.name & " = " & o.name & ";\n"
+      if fragDepth:
+        result.add "    rayndlOut.depth = rayndlFragDepth;\n"
+      result.add "    return rayndlOut;\n}\n"
+    else:
+      result.add "\n    return " & outs[0].name & ";\n}\n"
   else:
     result.add "vertex VSOut main0(VSIn in [[stage_in]]"
+    for s in st.samplers:
+      let texType = if s.cube: "texturecube<float>"
+                    else: "texture2d<float>"
+      result.add ",\n    " & texType & " " & s.name & "Tex [[texture(" &
+                 $s.slot & ")]], sampler " & s.name & "Smp [[sampler(" &
+                 $s.slot & ")]]"
     if st.uniforms.len > 0:
       result.add ",\n    constant RayndlUniforms &rayndlU [[buffer(0)]]"
+    if usesWord(st, "gl_InstanceID"):
+      result.add ",\n    uint rayndlInstanceId [[instance_id]]"
+    if usesWord(st, "gl_VertexID"):
+      result.add ",\n    uint rayndlVertexId [[vertex_id]]"
     result.add ") {\n    VSOut out;\n"
     result.add "    out.pos = in.pos;\n    out.color = in.color;\n" &
                "    out.uv = in.uv;\n    out.pointSize = 1.0;\n"
-    result.add "    float3 vertexPosition = in.pos.xyz / in.pos.w;\n"
-    result.add "    float2 vertexTexCoord = in.uv;\n"
-    result.add "    float4 vertexColor = in.color;\n"
-    result.add "    float3 vertexNormal = float3(0.0);\n"
-    result.add "    float4 vertexTangent = float4(0.0);\n"
+    result.add "    float rayndlPointSize = 1.0;\n"
+    var srcNames = initTable[string, string]()
+    srcNames["vertexColor"] = "in.color"
+    srcNames["vertexTexCoord"] = "in.uv"
+    srcNames["vertexPosition"] = "in.modelPos"
+    srcNames["vertexNormal"] = "in.normal"
+    srcNames["vertexTangent"] = "in.tangent"
+    srcNames["vertexTexCoord2"] = "in.uv2"
+    srcNames["vertexBoneIds"] = "in.boneIds"
+    srcNames["vertexBoneWeights"] = "in.boneWeights"
+    srcNames["instanceTransform"] =
+      "float4x4(in.inst0, in.inst1, in.inst2, in.inst3)"
+    result.add attribLocalDecls(st, tlMsl, srcNames)
     result.add "    float4 fragColor = in.color;\n"
     result.add "    float2 fragTexCoord = in.uv;\n"
     for v in customs:
       result.add "    " & mslType(v.glslType) & " " & v.name &
-                 " = " & mslType(v.glslType) & "(0.0);\n"
+        (if v.arrayLen > 0: "[" & $v.arrayLen & "]" else: "") &
+        " = " & zeroInit(v.glslType, tlMsl) & ";\n"
     result.add transformBody(st.body, st, tlMsl)
     result.add "\n    out.color = fragColor;\n    out.uv = fragTexCoord;\n"
+    result.add "    out.pointSize = rayndlPointSize;\n"
     for v in customs:
       result.add "    out." & v.name & " = " & v.name & ";\n"
     result.add "    return out;\n}\n"
 
 proc generateHlsl(st: GlslStage): string =
-  let customs = customVaryings(st)
+  if st.storage.len > 0:
+    shaderError("storage buffers (SSBO) in graphics shaders are " &
+                "not supported on the D3D12 backend yet")
+    return ""
+  let customs = ioVaryingsOf(st)
+  let fragDepth = st.fragment and usesWord(st, "gl_FragDepth")
+  let outs = if st.outs.len > 0: st.outs
+             else: @[OutInfo(name: "finalColor", glslType: "vec4",
+                             location: 0)]
+  let mrt = st.fragment and (outs.len > 1 or fragDepth)
+  if usesWord(st, "textureSize"):
+    result.add "int2 rayndlTextureSize(Texture2D t) {\n" &
+               "    uint w, h; t.GetDimensions(w, h);\n" &
+               "    return int2(w, h);\n}\n"
+  # Sampler declarations (fragment space2, vertex space0: the
+  # SDL_GPU HLSL register convention).
+  for s in st.samplers:
+    let texType = if s.cube: "TextureCube" else: "Texture2D"
+    let space = if st.fragment: 2 else: 0
+    result.add texType & " " & s.name & "Tex : register(t" & $s.slot &
+               ", space" & $space & ");\nSamplerState " & s.name &
+               "Smp : register(s" & $s.slot & ", space" & $space &
+               ");\n"
   if st.fragment:
-    for s in st.samplers:
-      result.add "Texture2D " & s.name & "Tex : register(t" & $s.slot &
-                 ", space2);\nSamplerState " & s.name &
-                 "Smp : register(s" & $s.slot & ", space2);\n"
     result.add "struct PSInput {\n    float4 pos : SV_Position;\n" &
                "    float4 color : TEXCOORD0;\n" &
                "    float2 uv : TEXCOORD1;\n"
-    for i, v in customs:
+    var semantic = 2
+    for v in customs:
+      if v.name in st.droppedVaryings: continue
       result.add "    " & hlslType(v.glslType) & " " & v.name &
-                 " : TEXCOORD" & $(2 + i) & ";\n"
+        (if v.arrayLen > 0: "[" & $v.arrayLen & "]" else: "") &
+        " : TEXCOORD" & $semantic & ";\n"
+      semantic += typeColumns(v.glslType) * max(v.arrayLen, 1)
+    if usesWord(st, "gl_PrimitiveID"):
+      result.add "    uint rayndlPrimitiveId : SV_PrimitiveID;\n"
     result.add "};\n"
+    if mrt:
+      result.add "struct PSOutput {\n"
+      for o in outs:
+        result.add "    " & hlslType(o.glslType) & " " & o.name &
+                   " : SV_Target" & $o.location & ";\n"
+      if fragDepth:
+        result.add "    float depth : SV_Depth;\n"
+      result.add "};\n"
   else:
     result.add "struct VSInput {\n    float4 pos : TEXCOORD0;\n" &
                "    float4 color : TEXCOORD1;\n" &
-               "    float2 uv : TEXCOORD2;\n};\n"
+               "    float2 uv : TEXCOORD2;\n"
+    const extraInputs = [
+      (3, "float2", "uv2"), (4, "float4", "modelPos"),
+      (5, "float4", "normal"), (6, "float4", "tangent"),
+      (7, "float4", "boneIds"), (8, "float4", "boneWeights"),
+      (9, "float4", "inst0"), (10, "float4", "inst1"),
+      (11, "float4", "inst2"), (12, "float4", "inst3")]
+    let mask = attribMaskOf(st)
+    for (loc, typ, name) in extraInputs:
+      if (mask and (1'u32 shl loc)) != 0:
+        result.add "    " & typ & " " & name & " : TEXCOORD" &
+                   $loc & ";\n"
+    if usesWord(st, "gl_InstanceID"):
+      result.add "    uint rayndlInstanceId : SV_InstanceID;\n"
+    if usesWord(st, "gl_VertexID"):
+      result.add "    uint rayndlVertexId : SV_VertexID;\n"
+    result.add "};\n"
     result.add "struct VSOutput {\n    float4 pos : SV_Position;\n" &
                "    float4 color : TEXCOORD0;\n" &
                "    float2 uv : TEXCOORD1;\n"
-    for i, v in customs:
+    var semantic = 2
+    for v in customs:
       result.add "    " & hlslType(v.glslType) & " " & v.name &
-                 " : TEXCOORD" & $(2 + i) & ";\n"
+        (if v.arrayLen > 0: "[" & $v.arrayLen & "]" else: "") &
+        " : TEXCOORD" & $semantic & ";\n"
+      semantic += typeColumns(v.glslType) * max(v.arrayLen, 1)
     result.add "};\n"
   result.add uniformBlockDecl(st, tlHlsl)
   for g in st.globals:
     result.add transformBody(g, st, tlHlsl) & "\n"
   if st.fragment:
-    result.add "float4 main(PSInput input) : SV_Target {\n"
-    result.add "    float4 fragCoord = input.pos;\n"
-    result.add "    float4 fragColor = input.color;\n"
-    result.add "    float2 fragTexCoord = input.uv;\n"
+    result.add (if mrt: "PSOutput" else: "float4") &
+               " main(PSInput input) " &
+               (if mrt: "" else: ": SV_Target ") & "{\n"
+    result.add "    float4 rayndlFragCoord = input.pos;\n"
+    var outNames: seq[string]
+    for o in outs: outNames.add o.name
+    if "fragColor" notin outNames:
+      result.add "    float4 fragColor = input.color;\n"
+    if "fragTexCoord" notin outNames:
+      result.add "    float2 fragTexCoord = input.uv;\n"
     for v in customs:
-      result.add "    " & hlslType(v.glslType) & " " & v.name &
-                 " = input." & v.name & ";\n"
-    let outVar = if st.outName.len > 0: st.outName else: "finalColor"
-    result.add "    float4 " & outVar & " = float4(0.0);\n"
+      if v.name in st.droppedVaryings:
+        result.add "    " & hlslType(v.glslType) & " " & v.name &
+                   " = " & zeroInit(v.glslType, tlHlsl) & ";\n"
+      else:
+        result.add "    " & hlslType(v.glslType) & " " & v.name &
+                   " = input." & v.name & ";\n"
+    for o in outs:
+      result.add "    " & hlslType(o.glslType) & " " & o.name &
+                 " = " & zeroInit(o.glslType, tlHlsl) & ";\n"
+    if fragDepth:
+      result.add "    float rayndlFragDepth = input.pos.z;\n"
+    if usesWord(st, "gl_PrimitiveID"):
+      result.add "    uint rayndlPrimitiveId = " &
+                 "input.rayndlPrimitiveId;\n"
     result.add transformBody(st.body, st, tlHlsl)
-    result.add "\n    return " & outVar & ";\n}\n"
+    if mrt:
+      result.add "\n    PSOutput rayndlOut;\n"
+      for o in outs:
+        result.add "    rayndlOut." & o.name & " = " & o.name & ";\n"
+      if fragDepth:
+        result.add "    rayndlOut.depth = rayndlFragDepth;\n"
+      result.add "    return rayndlOut;\n}\n"
+    else:
+      result.add "\n    return " & outs[0].name & ";\n}\n"
   else:
     result.add "VSOutput main(VSInput input) {\n    VSOutput output;\n"
     result.add "    output.pos = input.pos;\n" &
                "    output.color = input.color;\n" &
                "    output.uv = input.uv;\n"
-    result.add "    float3 vertexPosition = input.pos.xyz / input.pos.w;\n"
-    result.add "    float2 vertexTexCoord = input.uv;\n"
-    result.add "    float4 vertexColor = input.color;\n"
-    result.add "    float3 vertexNormal = float3(0.0);\n"
-    result.add "    float4 vertexTangent = float4(0.0);\n"
+    result.add "    float rayndlPointSize = 1.0;\n"
+    var srcNames = initTable[string, string]()
+    srcNames["vertexColor"] = "input.color"
+    srcNames["vertexTexCoord"] = "input.uv"
+    srcNames["vertexPosition"] = "input.modelPos"
+    srcNames["vertexNormal"] = "input.normal"
+    srcNames["vertexTangent"] = "input.tangent"
+    srcNames["vertexTexCoord2"] = "input.uv2"
+    srcNames["vertexBoneIds"] = "input.boneIds"
+    srcNames["vertexBoneWeights"] = "input.boneWeights"
+    srcNames["instanceTransform"] =
+      "float4x4(input.inst0, input.inst1, input.inst2, input.inst3)"
+    result.add attribLocalDecls(st, tlHlsl, srcNames)
     result.add "    float4 fragColor = input.color;\n"
     result.add "    float2 fragTexCoord = input.uv;\n"
+    if usesWord(st, "gl_InstanceID"):
+      result.add "    uint rayndlInstanceId = input.rayndlInstanceId;\n"
+    if usesWord(st, "gl_VertexID"):
+      result.add "    uint rayndlVertexId = input.rayndlVertexId;\n"
     for v in customs:
       result.add "    " & hlslType(v.glslType) & " " & v.name &
-                 " = " & hlslType(v.glslType) & "(0.0);\n"
+        (if v.arrayLen > 0: "[" & $v.arrayLen & "]" else: "") &
+        " = " & zeroInit(v.glslType, tlHlsl) & ";\n"
     result.add transformBody(st.body, st, tlHlsl)
     result.add "\n    output.color = fragColor;\n" &
                "    output.uv = fragTexCoord;\n"
@@ -877,158 +2035,255 @@ proc transpileGlslToHlsl*(code: string, fragment: bool): string =
     return ""
   generateHlsl(st)
 
-# ------------------------------------------------------- SPIR-V reflect
-proc reflectSpirv(code: string, fragment: bool,
-                  uniforms: var seq[UniformInfo],
-                  samplers: var seq[SamplerInfo]): int =
-  ## Returns the uniform block size in bytes. Reads OpName,
-  ## OpMemberName, Binding/Offset decorations and member types.
-  if code.len < 20: return 0
-  var words = newSeq[uint32](code.len div 4)
-  copyMem(addr words[0], unsafeAddr code[0], words.len * 4)
-  if words[0] != 0x07230203'u32: return 0
+proc transpileGlslToGlsl450*(code: string, fragment: bool): string =
+  ## rayndl extra: transpiles the documented GLSL subset to
+  ## GLSL 450 with SDL_GPU descriptor sets (what LoadShader feeds
+  ## to glslc on Vulkan). Exposed for tooling/tests.
+  let st = analyzeGlsl(code, fragment)
+  if st.error.len > 0:
+    shaderError(st.error)
+    return ""
+  generateGlsl450(st)
+
+# ------------------------------------------------------------- reflection
+type ReflectedStage = object
+  ok: bool
+  error: string
+  uniforms: seq[UniformInfo]
+  samplers: seq[SamplerInfo]
+  storage: seq[StorageInfo]
+  attribs: seq[(string, int)]
+
+proc reflectSpirv(code: string, fragment: bool): ReflectedStage =
+  ## Minimal SPIR-V reflection for user-supplied SPIR-V shaders
+  ## following the SDL_GPU set convention (see module header).
+  result.ok = true
+  let stage = if fragment: 1 else: 0
+  if code.len < 20 or code.len mod 4 != 0:
+    result.error = "not SPIR-V (bad size)"
+    result.ok = false
+    return
+  proc word(i: int): uint32 =
+    uint32(uint8(code[i * 4])) or (uint32(uint8(code[i * 4 + 1])) shl 8) or
+      (uint32(uint8(code[i * 4 + 2])) shl 16) or
+      (uint32(uint8(code[i * 4 + 3])) shl 24)
+  if word(0) != 0x07230203'u32:
+    result.error = "not SPIR-V (bad magic)"
+    result.ok = false
+    return
+  let total = code.len div 4
   var names = initTable[uint32, string]()
-  var memberNames = initTable[(uint32, uint32), string]()
-  var bindings = initTable[uint32, uint32]()
-  var memberOffsets = initTable[(uint32, uint32), uint32]()
-  var typeSizes = initTable[uint32, int]()   ## byte size of a type id
-  var typeKinds = initTable[uint32, string]()
+  var bindings = initTable[uint32, int]()
+  var sets = initTable[uint32, int]()
+  var locations = initTable[uint32, int]()
+  var varTypes = initTable[uint32, uint32]()  # variable id -> type id
+  var varStorage = initTable[uint32, uint32]()
+  var pointerTypes = initTable[uint32, uint32]() # ptr id -> pointee id
   var structMembers = initTable[uint32, seq[uint32]]()
-  var pointerBase = initTable[uint32, uint32]()
-  var variables: seq[(uint32, uint32, uint32)] ## typeId, id, storage
-  proc wordString(start: int): string =
-    var i = start
-    while i < words.len:
-      let w = words[i]
-      for shift in [0, 8, 16, 24]:
-        let c = char((w shr shift) and 0xff)
-        if c == '\0': return
-        result.add c
-      inc i
+  var memberNames = initTable[(uint32, int), string]()
+  var typeKind = initTable[uint32, string]()
+  var arrayLens = initTable[uint32, int]()
+  var constInts = initTable[uint32, int]()
   var i = 5
-  while i < words.len:
-    let wordCount = int(words[i] shr 16)
-    let opcode = int(words[i] and 0xffff)
-    if wordCount <= 0 or i + wordCount > words.len: break
-    let ops = words[i + 1 ..< i + wordCount]
-    case opcode
+  while i < total:
+    let w = word(i)
+    let op = int(w and 0xFFFF)
+    let wc = int(w shr 16)
+    if wc <= 0 or i + wc > total: break
+    case op
     of 5: # OpName
-      if ops.len >= 2: names[ops[0]] = wordString(i + 2)
+      var s = ""
+      var done = false
+      for k in i + 2 ..< i + wc:
+        let v = word(k)
+        for b in 0 .. 3:
+          let c = char((v shr (b * 8)) and 0xFF)
+          if c == '\0': done = true; break
+          s.add c
+        if done: break
+      names[word(i + 1)] = s
     of 6: # OpMemberName
-      if ops.len >= 3: memberNames[(ops[0], ops[1])] = wordString(i + 3)
+      var s = ""
+      var done = false
+      for k in i + 3 ..< i + wc:
+        let v = word(k)
+        for b in 0 .. 3:
+          let c = char((v shr (b * 8)) and 0xFF)
+          if c == '\0': done = true; break
+          s.add c
+        if done: break
+      memberNames[(word(i + 1), int(word(i + 2)))] = s
     of 71: # OpDecorate
-      if ops.len >= 3 and ops[1] == 33: bindings[ops[0]] = ops[2]
-    of 72: # OpMemberDecorate
-      if ops.len >= 4 and ops[2] == 35:
-        memberOffsets[(ops[0], ops[1])] = ops[3]
-    of 20: typeSizes[ops[0]] = 4; typeKinds[ops[0]] = "bool"
-    of 21: typeSizes[ops[0]] = 4; typeKinds[ops[0]] = "int"
-    of 22: typeSizes[ops[0]] = 4; typeKinds[ops[0]] = "float"
-    of 23: # OpTypeVector
-      if ops.len >= 3:
-        typeSizes[ops[0]] = typeSizes.getOrDefault(ops[1], 4) *
-                            ops[2].int
-        typeKinds[ops[0]] = "vec" & $ops[2]
-    of 24: # OpTypeMatrix
-      if ops.len >= 3:
-        typeSizes[ops[0]] = 16 * ops[2].int
-        typeKinds[ops[0]] = "mat" & $ops[2]
-    of 26: typeKinds[ops[0]] = "sampler"
-    of 27: typeKinds[ops[0]] = "sampledImage"
-    of 28: # OpTypeArray (length is a constant id; size unknown here)
-      typeKinds[ops[0]] = "array"
-      typeSizes[ops[0]] = 16
+      let target = word(i + 1)
+      let decoration = int(word(i + 2))
+      if wc >= 4:
+        case decoration
+        of 33: bindings[target] = int(word(i + 3))   # Binding
+        of 34: sets[target] = int(word(i + 3))       # DescriptorSet
+        of 30: locations[target] = int(word(i + 3))  # Location
+        else: discard
+    of 59: # OpVariable: resultType, resultId, storageClass
+      varTypes[word(i + 2)] = word(i + 1)
+      varStorage[word(i + 2)] = word(i + 3)
+    of 32: # OpTypePointer: resultId, storage, pointee
+      pointerTypes[word(i + 1)] = word(i + 3)
     of 30: # OpTypeStruct
-      if ops.len >= 1:
-        structMembers[ops[0]] = ops[1 .. ^1]
-        typeKinds[ops[0]] = "struct"
-    of 32: # OpTypePointer
-      if ops.len >= 3: pointerBase[ops[0]] = ops[2]
-    of 59: # OpVariable
-      if ops.len >= 3: variables.add (ops[0], ops[1], ops[2])
+      var members: seq[uint32]
+      for k in i + 2 ..< i + wc: members.add word(k)
+      structMembers[word(i + 1)] = members
+    of 28: # OpTypeArray: resultId, elementType, lengthId
+      arrayLens[word(i + 1)] = constInts.getOrDefault(word(i + 3), 0)
+      typeKind[word(i + 1)] = "array"
+      pointerTypes[word(i + 1)] = word(i + 2) # element type reuse
+    of 43: # OpConstant
+      if wc >= 4: constInts[word(i + 2)] = int(word(i + 3))
+    of 21: typeKind[word(i + 1)] = "int"
+    of 22: typeKind[word(i + 1)] = "float"
+    of 23: typeKind[word(i + 1)] = "vec" & $word(i + 3)
+    of 24: typeKind[word(i + 1)] = "mat" & $word(i + 3)
+    of 25: # OpTypeImage: sampledType, dim, ...
+      typeKind[word(i + 1)] = if word(i + 3) == 3: "cube" else: "image"
+    of 27: typeKind[word(i + 1)] = "sampler"
+    of 26: # OpTypeSampledImage
+      typeKind[word(i + 1)] = typeKind.getOrDefault(word(i + 2), "image")
     else: discard
-    i += wordCount
-  for (typeId, id, storage) in variables:
-    let base = pointerBase.getOrDefault(typeId, typeId)
-    let kind = typeKinds.getOrDefault(base, "")
-    if storage == 0 and kind in ["sampledImage", "sampler"]:
-      samplers.add SamplerInfo(
-        name: names.getOrDefault(id, "texture" & $samplers.len),
-        slot: bindings.getOrDefault(id, samplers.len.uint32).int,
-        stage: if fragment: 1 else: 0)
-    elif storage == 2 and kind == "struct":
-      let members = structMembers.getOrDefault(base)
-      for m, memberType in members:
-        let offset = memberOffsets.getOrDefault(
-          (base, m.uint32), 0).int
-        let size = typeSizes.getOrDefault(memberType, 16)
-        uniforms.add UniformInfo(
-          name: memberNames.getOrDefault((base, m.uint32),
-                                         "uniform" & $m),
-          glslType: typeKinds.getOrDefault(memberType, ""),
-          stage: if fragment: 1 else: 0, offset: offset, size: size,
-          arrayStride: 16)
-        result = max(result, offset + size)
-  result = (result + 15) div 16 * 16
+    i += wc
+  proc memberSize(typeId: uint32): tuple[glslType: string,
+                                          arrayLen: int] =
+    ## Best-effort type name for a uniform block member. Exact
+    ## offsets are recomputed with the std140 layout, which
+    ## matches what glslc emits for these blocks.
+    if typeKind.getOrDefault(typeId, "") == "array":
+      let (inner, _) = memberSize(pointerTypes.getOrDefault(typeId, 0))
+      return (inner, arrayLens.getOrDefault(typeId, 0))
+    let kind = typeKind.getOrDefault(typeId, "")
+    case kind
+    of "int": ("int", 0)
+    of "float": ("float", 0)
+    of "vec2", "vec3", "vec4": ("vec" & kind[3], 0)
+    of "mat2", "mat3", "mat4": ("mat" & kind[3], 0)
+    else: ("vec4", 0)
+  for varId, ptrType in varTypes:
+    let storage = varStorage.getOrDefault(varId, 0)
+    let set = sets.getOrDefault(varId, -1)
+    let binding = bindings.getOrDefault(varId, -1)
+    let name = names.getOrDefault(varId, "")
+    if storage == 1: # Input: vertex attributes carry locations
+      if not fragment and name.len > 0:
+        result.attribs.add (name, locations.getOrDefault(varId, -1))
+      continue
+    if set < 0: continue
+    let pointee = pointerTypes.getOrDefault(ptrType, 0)
+    if storage == 12: # StorageBuffer
+      result.storage.add StorageInfo(blockName: name, instance: name,
+        glBinding: binding, stage: stage)
+      continue
+    if storage notin [0'u32, 2]: continue # UniformConstant/Uniform
+    let kind = typeKind.getOrDefault(pointee, "")
+    if kind in ["image", "cube", "sampler"]:
+      result.samplers.add SamplerInfo(name: name,
+        slot: max(binding, 0), stage: stage, cube: kind == "cube")
+    elif pointee in structMembers:
+      for mi, memberType in structMembers[pointee]:
+        let (glslType, arrayLen) = memberSize(memberType)
+        let mname = memberNames.getOrDefault((pointee, mi), "")
+        if mname.len > 0:
+          result.uniforms.add UniformInfo(name: mname,
+            blockName: mname, glslType: glslType,
+            arrayLen: arrayLen, blockArrayLen: arrayLen,
+            stage: stage)
 
-proc reflectMsl(code: string, fragment: bool,
-                uniforms: var seq[UniformInfo],
-                samplers: var seq[SamplerInfo]): int =
-  ## Finds `struct Uniforms {...}`-style blocks and [[texture(N)]]
-  ## parameters in user MSL. Returns uniform block size.
+proc reflectMsl(code: string, fragment: bool): ReflectedStage =
+  ## Minimal MSL reflection: the rayndl uniform struct, texture
+  ## parameters with [[texture(N)]] and vertex [[attribute(N)]]
+  ## fields, as written by hand or generated by the transpiler.
+  result.ok = true
+  let stage = if fragment: 1 else: 0
   let src = stripComments(code)
-  for chunk in splitTopLevel(src):
-    if chunk.startsWith("struct") and chunk.contains('{'):
-      let brace = chunk.find('{')
-      let closeBrace = chunk.rfind('}')
-      let fields = chunk[brace + 1 ..< closeBrace]
-      var found: seq[UniformInfo]
-      for line in fields.split(';'):
-        let decl = parseDecl(line.strip() & ";")
-        # MSL field types float2/int3/float4x4 -> GLSL spellings
-        var glsl = ""
-        for (g, m) in [("float", "float"), ("int", "int"),
-                       ("vec2", "float2"), ("vec3", "float3"),
-                       ("vec4", "float4"), ("ivec2", "int2"),
-                       ("ivec3", "int3"), ("ivec4", "int4"),
-                       ("mat2", "float2x2"), ("mat3", "float3x3"),
-                       ("mat4", "float4x4")]:
-          if decl.typ == m: glsl = g
-        if glsl.len > 0 and decl.name.len > 0 and
-           decl.name notin ["pos", "color", "uv", "pointSize"]:
-          found.add UniformInfo(name: decl.name, glslType: glsl,
-            arrayLen: decl.arrayLen, stage: if fragment: 1 else: 0)
-      # The uniform struct is the one referenced by [[buffer(0)]] or,
-      # failing that, a struct that is not the stage IO struct.
-      let head = chunk[0 ..< brace]
-      if found.len > 0 and not head.contains("FSIn") and
-         not head.contains("VSIn") and not head.contains("VSOut"):
-        uniforms = found
-  var searchFrom = 0
-  while true:
-    let j = src.find("[[texture(", searchFrom)
+  let structPos = src.find("struct RayndlUniforms")
+  if structPos >= 0:
+    let brace = src.find('{', structPos)
+    let closeBrace = src.find('}', brace)
+    if brace >= 0 and closeBrace > brace:
+      for part in src[brace + 1 ..< closeBrace].split(';'):
+        let p = part.strip()
+        if p.len == 0: continue
+        let parts = p.splitWhitespace()
+        if parts.len >= 2:
+          var name = parts[^1]
+          var arrayLen = 0
+          let bracket = name.find('[')
+          if bracket >= 0:
+            let closeB = name.find(']', bracket)
+            try:
+              arrayLen = parseInt(name[bracket + 1 ..< closeB])
+            except ValueError:
+              arrayLen = 0
+            name = name[0 ..< bracket]
+          let glslType = case parts[^2]
+            of "float": "float"
+            of "int": "int"
+            of "uint": "uint"
+            of "float2": "vec2"
+            of "float3": "vec3"
+            of "float4": "vec4"
+            of "int2": "ivec2"
+            of "int3": "ivec3"
+            of "int4": "ivec4"
+            of "float2x2": "mat2"
+            of "float3x3": "mat3"
+            of "float4x4": "mat4"
+            else: ""
+          if glslType.len > 0:
+            result.uniforms.add UniformInfo(name: name,
+              blockName: name, glslType: glslType,
+              arrayLen: arrayLen, blockArrayLen: arrayLen,
+              stage: stage)
+  var i = 0
+  while i < src.len:
+    let j = src.find("[[texture(", i)
     if j < 0: break
-    let closeP = src.find(')', j)
-    if closeP < 0: break
+    let close = src.find(")]]", j)
+    if close < 0: break
     var slot = 0
-    try: slot = parseInt(src[j + 10 ..< closeP].strip())
+    try: slot = parseInt(src[j + 10 ..< close].strip())
     except ValueError: discard
-    # parameter name: last identifier before [[texture(
-    let before = src[0 ..< j].strip()
-    let parts = before.splitWhitespace()
-    var name = "texture" & $slot
-    if parts.len > 0:
-      name = parts[^1]
-      if name.endsWith("Tex"): name.setLen(name.len - 3)
-    samplers.add SamplerInfo(name: name, slot: slot,
-                             stage: if fragment: 1 else: 0)
-    searchFrom = closeP
-  if uniforms.len > 0:
-    result = layoutUniforms(uniforms, mslLayout = true)
-  elif src.contains("[[buffer("):
-    result = 256 # unknown layout: reserve a block, names unavailable
+    # The parameter before it: `texture2d<float> nameTex`
+    let before = src[0 ..< j]
+    let texPos = max(before.rfind("texture2d"), before.rfind("texturecube"))
+    if texPos >= 0:
+      let cube = before.rfind("texturecube") > before.rfind("texture2d")
+      let gt = before.find('>', texPos)
+      if gt >= 0:
+        let nameParts = before[gt + 1 .. ^1].strip().splitWhitespace()
+        if nameParts.len > 0:
+          var name = nameParts[0]
+          if name.endsWith("Tex"): name.setLen(name.len - 3)
+          result.samplers.add SamplerInfo(name: name, slot: slot,
+                                          stage: stage, cube: cube)
+    i = close + 3
+  if not fragment:
+    i = 0
+    while i < src.len:
+      let j = src.find("[[attribute(", i)
+      if j < 0: break
+      let close = src.find(")]]", j)
+      if close < 0: break
+      var loc = -1
+      try: loc = parseInt(src[j + 12 ..< close].strip())
+      except ValueError: discard
+      let before = src[0 ..< j].strip()
+      let nameParts = before.splitWhitespace()
+      if nameParts.len > 0:
+        result.attribs.add (nameParts[^1], loc)
+      i = close + 3
 
-# ---------------------------------------------------- external compilers
+# ------------------------------------------------------ external compilers
+type CompileResult = object
+  code: string
+  compilerFound: bool
+  stderr: string
+
 proc findGlslc(): string =
   let env = getEnv("RAYNDL_GLSLC")
   if env.len > 0 and fileExists(env): return env
@@ -1043,13 +2298,17 @@ proc findGlslc(): string =
       if fileExists(cand): return cand
   ""
 
-proc compileWithGlslc(glsl450: string, fragment: bool): string =
-  ## Returns SPIR-V bytes, or "" with the compiler output logged.
+proc compileWithGlslc(glsl450: string, fragment: bool): CompileResult =
+  ## GLSL 450 -> SPIR-V via glslc/glslangValidator. Diagnostics
+  ## distinguish "no compiler found" from "compilation failed";
+  ## the compiler's stderr is returned, never swallowed.
   let compiler = findGlslc()
-  if compiler.len == 0: return ""
+  if compiler.len == 0:
+    return CompileResult(compilerFound: false)
+  result.compilerFound = true
   let tmp = getTempDir() / ("rayndl_shader_" & $getCurrentProcessId())
   let srcPath = tmp & (if fragment: ".frag" else: ".vert")
-  let outPath = tmp & ".spv"
+  let outPath = tmp & (if fragment: ".frag.spv" else: ".vert.spv")
   writeFile(srcPath, glsl450)
   let stage = if fragment: "frag" else: "vert"
   let cmd = if compiler.endsWith("glslangValidator"):
@@ -1058,20 +2317,20 @@ proc compileWithGlslc(glsl450: string, fragment: bool): string =
             else:
               quoteShell(compiler) & " -fshader-stage=" & stage & " " &
               quoteShell(srcPath) & " -o " & quoteShell(outPath)
-  let (output, exitCode) = execCmdEx(cmd)
-  if exitCode != 0 or not fileExists(outPath):
-    shaderError("GLSL compilation failed:\n" & output &
-                "\n--- generated GLSL 450 ---\n" & glsl450)
-    return ""
-  result = readFile(outPath)
+  let (output, exitCode) = execCmdEx(cmd, options = {poStdErrToStdOut})
+  result.stderr = output.strip()
+  if exitCode == 0 and fileExists(outPath):
+    result.code = readFile(outPath)
   removeFile(srcPath)
   removeFile(outPath)
 
-proc compileWithDxc(hlsl: string, fragment: bool): string =
+proc compileWithDxc(hlsl: string, fragment: bool): CompileResult =
   let env = getEnv("RAYNDL_DXC")
   let compiler = if env.len > 0 and fileExists(env): env
                  else: findExe("dxc")
-  if compiler.len == 0: return ""
+  if compiler.len == 0:
+    return CompileResult(compilerFound: false)
+  result.compilerFound = true
   let tmp = getTempDir() / ("rayndl_shader_" & $getCurrentProcessId())
   let srcPath = tmp & ".hlsl"
   let outPath = tmp & ".dxil"
@@ -1079,13 +2338,33 @@ proc compileWithDxc(hlsl: string, fragment: bool): string =
   let profile = if fragment: "ps_6_0" else: "vs_6_0"
   let (output, exitCode) = execCmdEx(quoteShell(compiler) & " -T " &
     profile & " -E main " & quoteShell(srcPath) & " -Fo " &
-    quoteShell(outPath))
-  if exitCode != 0 or not fileExists(outPath):
-    shaderError("HLSL compilation failed:\n" & output)
-    return ""
-  result = readFile(outPath)
+    quoteShell(outPath), options = {poStdErrToStdOut})
+  result.stderr = output.strip()
+  if exitCode == 0 and fileExists(outPath):
+    result.code = readFile(outPath)
   removeFile(srcPath)
   removeFile(outPath)
+
+proc reportCompileFailure(origin, stageName: string,
+                          res: CompileResult, generated: string,
+                          kind: string) =
+  if not res.compilerFound:
+    if kind == "SPIR-V":
+      shaderError(origin & ": GLSL " & stageName &
+        " shader on Vulkan needs SPIR-V. No glslc/glslangValidator" &
+        " was found ($RAYNDL_GLSLC, PATH, ~/android-sdk NDK), and" &
+        " rayndl does not vendor a GLSL compiler. Precompile at" &
+        " build time (glslc shader.frag -o shader.spv; see" &
+        " tools/build_shaders.sh) and load the .spv instead.")
+    else:
+      shaderError(origin & ": GLSL " & stageName &
+        " shader on D3D12 needs an external dxc ($RAYNDL_DXC or" &
+        " PATH) to compile the transpiled HLSL, or a .dxil file")
+  else:
+    shaderError(origin & ": " & kind & " compilation of the " &
+      stageName & " shader failed" &
+      (if res.stderr.len > 0: ":\n" & res.stderr else: "") &
+      "\n--- generated source ---\n" & generated)
 
 # ------------------------------------------------------------ stage build
 proc classify(input: StageInput): StageKind =
@@ -1113,17 +2392,21 @@ type BuiltStage = object
   gpuShader: pointer
   uniforms: seq[UniformInfo]
   samplers: seq[SamplerInfo]
+  storage: seq[StorageInfo]
+  attribs: seq[VaryingInfo]
+  attribMask: uint32
   uniformSize: int
-  glsl: GlslStage
-  hasGlsl: bool
   ok: bool
 
-proc buildStage(input: StageInput, fragment: bool): BuiltStage =
+proc buildStage(input: StageInput, fragment: bool,
+                analyzed: GlslStage, hasAnalyzed: bool): BuiltStage =
   result.ok = true
+  result.attribMask = 0b111'u32
   let kind = classify(input)
   if kind == skDefault: return
   let formats = supportedShaderFormats()
   let stageName = if fragment: "fragment" else: "vertex"
+  let stage = if fragment: 1 else: 0
   var code: string
   var format: uint32
   var entrypoint = "main"
@@ -1135,8 +2418,19 @@ proc buildStage(input: StageInput, fragment: bool): BuiltStage =
         "(Metal needs MSL; ship the .msl or GLSL source instead)")
       result.ok = false; return
     code = input.code; format = FMT_SPIRV
-    result.uniformSize = reflectSpirv(code, fragment, result.uniforms,
-                                      result.samplers)
+    let reflected = reflectSpirv(code, fragment)
+    if not reflected.ok:
+      shaderError(input.origin & ": " & reflected.error)
+      result.ok = false; return
+    result.uniforms = reflected.uniforms
+    result.samplers = reflected.samplers
+    result.storage = reflected.storage
+    for (aname, loc) in reflected.attribs:
+      result.attribs.add VaryingInfo(name: aname, glslType: "vec4")
+      if loc >= 0 and loc < 13:
+        result.attribMask = result.attribMask or (1'u32 shl loc)
+    result.uniformSize = layoutUniforms(result.uniforms,
+                                        mslLayout = false)
   of skDxil:
     if (formats and FMT_DXIL) == 0:
       shaderError(input.origin & ": DXIL " & stageName &
@@ -1153,56 +2447,67 @@ proc buildStage(input: StageInput, fragment: bool): BuiltStage =
       result.ok = false; return
     code = input.code; format = FMT_MSL
     entrypoint = if code.contains(" main0("): "main0" else: "main"
-    result.uniformSize = reflectMsl(code, fragment, result.uniforms,
-                                    result.samplers)
+    let reflected = reflectMsl(code, fragment)
+    result.uniforms = reflected.uniforms
+    result.samplers = reflected.samplers
+    for (aname, loc) in reflected.attribs:
+      result.attribs.add VaryingInfo(name: aname, glslType: "vec4")
+      if loc >= 0 and loc < 13:
+        result.attribMask = result.attribMask or (1'u32 shl loc)
+    result.uniformSize = layoutUniforms(result.uniforms,
+                                        mslLayout = true)
   of skHlsl:
     if (formats and FMT_DXIL) == 0:
       shaderError(input.origin & ": HLSL " & stageName &
         " shader needs the D3D12 backend")
       result.ok = false; return
-    code = compileWithDxc(input.code, fragment)
-    if code.len == 0:
-      shaderError(input.origin & ": HLSL needs an external dxc " &
-        "($RAYNDL_DXC or PATH) or a precompiled .dxil file")
+    let compiled = compileWithDxc(input.code, fragment)
+    if compiled.code.len == 0:
+      reportCompileFailure(input.origin, stageName, compiled,
+                           input.code, "DXIL")
       result.ok = false; return
-    format = FMT_DXIL
+    code = compiled.code; format = FMT_DXIL
     result.uniformSize = 256
   of skGlsl:
-    let st = analyzeGlsl(input.code, fragment)
+    let st = if hasAnalyzed: analyzed
+             else: analyzeGlsl(input.code, fragment)
     if st.error.len > 0:
       shaderError(input.origin & ": " & st.error)
       result.ok = false; return
-    result.glsl = st
-    result.hasGlsl = true
     result.uniforms = st.uniforms
     result.samplers = st.samplers
+    result.storage = st.storage
+    result.attribs = st.attribs
+    result.attribMask = attribMaskOf(st)
     if (formats and FMT_SPIRV) != 0:
       let glsl450 = generateGlsl450(st)
-      code = compileWithGlslc(glsl450, fragment)
-      if code.len == 0:
-        shaderError(input.origin & ": GLSL " & stageName &
-          " shader on Vulkan needs SPIR-V. No glslc/glslangValidator" &
-          " was found ($RAYNDL_GLSLC, PATH, ~/android-sdk NDK), and" &
-          " rayndl does not vendor a GLSL compiler. Precompile at" &
-          " build time (glslc shader.frag -o shader.spv; see" &
-          " tools/build_shaders.sh) and load the .spv instead.")
+      let compiled = compileWithGlslc(glsl450, fragment)
+      if compiled.code.len == 0:
+        reportCompileFailure(input.origin, stageName, compiled,
+                             glsl450, "SPIR-V")
         result.ok = false; return
+      code = compiled.code
       format = FMT_SPIRV
       result.uniformSize = layoutUniforms(result.uniforms,
                                           mslLayout = false)
     elif (formats and FMT_MSL) != 0:
       code = generateMsl(st)
+      if code.len == 0:
+        result.ok = false; return
       format = FMT_MSL
       entrypoint = "main0"
       result.uniformSize = layoutUniforms(result.uniforms,
                                           mslLayout = true)
     elif (formats and FMT_DXIL) != 0:
-      code = compileWithDxc(generateHlsl(st), fragment)
-      if code.len == 0:
-        shaderError(input.origin & ": GLSL " & stageName &
-          " shader on D3D12 needs an external dxc ($RAYNDL_DXC or" &
-          " PATH) to compile the transpiled HLSL, or a .dxil file")
+      let hlsl = generateHlsl(st)
+      if hlsl.len == 0:
         result.ok = false; return
+      let compiled = compileWithDxc(hlsl, fragment)
+      if compiled.code.len == 0:
+        reportCompileFailure(input.origin, stageName, compiled,
+                             hlsl, "DXIL")
+        result.ok = false; return
+      code = compiled.code
       format = FMT_DXIL
       result.uniformSize = layoutUniforms(result.uniforms,
                                           mslLayout = false)
@@ -1212,12 +2517,13 @@ proc buildStage(input: StageInput, fragment: bool): BuiltStage =
   of skDefault:
     return
   var numSamplers = 0
-  if fragment:
-    for s in result.samplers: numSamplers = max(numSamplers, s.slot + 1)
+  for s in result.samplers:
+    if s.stage == stage:
+      numSamplers = max(numSamplers, s.slot + 1)
   let numUniformBuffers = if result.uniformSize > 0: 1 else: 0
   result.gpuShader = createGpuShader(
     code.toOpenArrayByte(0, code.len - 1), format, fragment,
-    numSamplers, numUniformBuffers, entrypoint)
+    numSamplers, numUniformBuffers, entrypoint, result.storage.len)
   if result.gpuShader == nil:
     shaderError(input.origin & ": SDL_CreateGPUShader failed for the " &
                 stageName & " stage")
@@ -1230,18 +2536,20 @@ proc applyUniformDefaults(entry: ShaderEntry) =
                else: addr entry.gpu.fragUniformData
     if data[].len == 0: continue
     var values = u.init
-    if values.len == 0 and u.name == "colDiffuse":
+    if values.len == 0 and u.name in ["colDiffuse", "albedoColor",
+                                      "difColor"]:
       values = @[1'f32, 1, 1, 1]
-    if values.len == 0 and u.glslType == "mat4":
+    if values.len == 0 and u.glslType == "mat4" and u.arrayLen <= 1:
       values = @[1'f32, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
     if values.len == 0 and u.glslType == "mat3":
       values = @[1'f32, 0, 0, 0, 1, 0, 0, 0, 1]
     if values.len == 0: continue
     if isMatrixType(u.glslType):
-      let cols = if u.glslType == "mat4": 4 else: 3
+      let cols = typeColumns(u.glslType)
+      let rows = typeComponents(u.glslType) div cols
       for col in 0 ..< cols:
-        for row in 0 ..< cols:
-          let idx = col * cols + row
+        for row in 0 ..< rows:
+          let idx = col * rows + row
           if idx < values.len:
             let off = u.offset + col * 16 + row * 4
             if off + 4 <= data[].len:
@@ -1253,11 +2561,28 @@ proc applyUniformDefaults(entry: ShaderEntry) =
         if off + 4 <= data[].len:
           copyMem(addr data[][off], addr values[i], 4)
 
+const MapSamplerNames: array[12, seq[string]] = [
+  @["texture0", "albedoMap", "diffuseMap", "diffuseTexture"],
+  @["texture1", "mraMap", "specularMap", "specularTexture",
+    "metalnessMap"],
+  @["texture2", "normalMap"],
+  @["texture3", "roughnessMap"],
+  @["texture4", "occlusionMap", "aoMap"],
+  @["texture5", "emissiveMap", "emissionMap"],
+  @["texture6", "heightMap"],
+  @["texture7", "environmentMap", "cubemapMap"],
+  @["texture8", "irradianceMap"],
+  @["texture9", "prefilterMap"],
+  @["texture10", "brdfMap"],
+  @["texture11"]]
+
 proc loadShaderInternal(vs, fs: StageInput): Shader =
   if not ready:
     shaderError("LoadShader before InitWindow")
-    return Shader()
-  # Analyze GLSL stages first so custom varyings can be matched.
+    return failedShader()
+  # Analyze GLSL stages first so custom varyings can be matched
+  # across stages (a fragment input the vertex shader does not
+  # write still needs a vertex output, zero-filled).
   var vsGlsl, fsGlsl: GlslStage
   var hasVsGlsl, hasFsGlsl = false
   if classify(vs) == skGlsl:
@@ -1266,62 +2591,133 @@ proc loadShaderInternal(vs, fs: StageInput): Shader =
   if classify(fs) == skGlsl:
     fsGlsl = analyzeGlsl(fs.code, true)
     hasFsGlsl = fsGlsl.error.len == 0
-  if hasFsGlsl and not hasVsGlsl and
-     customVaryings(fsGlsl).len > 0:
-    shaderError(fs.origin & ": custom varyings (" &
-      customVaryings(fsGlsl)[0].name &
-      ") need a custom vertex shader that writes them")
-    return Shader()
-  let builtVs = buildStage(vs, false)
-  if not builtVs.ok: return Shader()
-  let builtFs = buildStage(fs, true)
+  if hasVsGlsl and hasFsGlsl:
+    var io = customVaryings(vsGlsl)
+    var ioNames: seq[string]
+    for v in io: ioNames.add v.name
+    for v in customVaryings(fsGlsl):
+      if v.name notin ioNames:
+        io.add v
+        ioNames.add v.name
+    vsGlsl.ioVaryings = io
+    fsGlsl.ioVaryings = io
+  elif hasFsGlsl:
+    # Default vertex shader writes color+uv only: custom inputs
+    # the body actually reads cannot be satisfied; unused ones
+    # (color_mix.fs's vertexPos) become zero locals.
+    for v in customVaryings(fsGlsl):
+      if containsWord(fsGlsl.body, v.name):
+        shaderError(fs.origin & ": fragment input " & v.name &
+          " needs a custom vertex shader that writes it")
+        return failedShader()
+      fsGlsl.droppedVaryings.add v.name
+    fsGlsl.ioVaryings = customVaryings(fsGlsl)
+  elif hasVsGlsl:
+    vsGlsl.ioVaryings = customVaryings(vsGlsl)
+  let builtVs = buildStage(vs, false, vsGlsl, hasVsGlsl)
+  if not builtVs.ok: return failedShader()
+  let builtFs = buildStage(fs, true, fsGlsl, hasFsGlsl)
   if not builtFs.ok:
     releaseGpuShader(builtVs.gpuShader)
-    return Shader()
+    return failedShader()
   let gpu = CustomShader(
     id: nextShaderId,
     vertShader: builtVs.gpuShader,
     fragShader: builtFs.gpuShader,
-    fragSamplers: (block:
-      var n = 0
-      for s in builtFs.samplers: n = max(n, s.slot + 1)
-      n),
+    attribMask: builtVs.attribMask,
     vertUniformSize: builtVs.uniformSize,
     fragUniformSize: builtFs.uniformSize,
     vertUniformData: newSeq[uint8](builtVs.uniformSize),
     fragUniformData: newSeq[uint8](builtFs.uniformSize),
     valid: true)
   inc nextShaderId
+  for s in builtVs.samplers & builtFs.samplers:
+    if s.stage == 0:
+      gpu.vertSamplers = max(gpu.vertSamplers, s.slot + 1)
+      if s.cube:
+        gpu.vertCubeMask = gpu.vertCubeMask or (1'u32 shl s.slot)
+    else:
+      gpu.fragSamplers = max(gpu.fragSamplers, s.slot + 1)
+      if s.cube:
+        gpu.fragCubeMask = gpu.fragCubeMask or (1'u32 shl s.slot)
+      while gpu.fragSamplerSlots.len <= s.slot:
+        gpu.fragSamplerSlots.add -1
+      gpu.fragSamplerSlots[s.slot] = s.slot
+  for i in 0 ..< 12: gpu.mapSlots[i] = -1
+  for mapType in 0 ..< 12:
+    for s in builtFs.samplers:
+      if s.name in MapSamplerNames[mapType]:
+        gpu.mapSlots[mapType] = s.slot
+        break
+  for sb in builtVs.storage:
+    gpu.vertStorageGlBindings.add sb.glBinding
+  for sb in builtFs.storage:
+    gpu.fragStorageGlBindings.add sb.glBinding
   let entry = ShaderEntry(gpu: gpu,
     uniforms: builtVs.uniforms & builtFs.uniforms,
     samplers: builtVs.samplers & builtFs.samplers,
     attribs: {"vertexPosition": 0, "vertexColor": 1,
               "vertexTexCoord": 2}.toTable)
+  for a in builtVs.attribs:
+    let loc = attribLocation(a.name)
+    if loc >= 0:
+      entry.attribs[a.name] = loc
+  for u in entry.uniforms:
+    let kind = case u.name
+      of "mvp": 0
+      of "matModel": 1
+      of "matNormal": 2
+      of "matView": 3
+      of "matProjection": 4
+      of "colDiffuse", "albedoColor", "difColor": 5
+      of "boneMatrices": 6
+      else: -1
+    if kind >= 0:
+      gpu.autoUniforms.add AutoUniform(kind: kind, stage: u.stage,
+        offset: u.offset, count: max(u.arrayLen, 1))
   applyUniformDefaults(entry)
   registry[gpu.id] = entry
+  shaderById[gpu.id] = gpu
   result = Shader(id: gpu.id, locs: newSeq[int](RL_MAX_SHADER_LOCATIONS))
   for i in 0 ..< result.locs.len: result.locs[i] = -1
   result.locs[SHADER_LOC_VERTEX_POSITION.ord] = 0
   result.locs[SHADER_LOC_VERTEX_TEXCOORD01.ord] = 2
   result.locs[SHADER_LOC_VERTEX_COLOR.ord] = 1
+  if "vertexTexCoord2" in entry.attribs:
+    result.locs[SHADER_LOC_VERTEX_TEXCOORD02.ord] = 3
+  if "vertexNormal" in entry.attribs:
+    result.locs[SHADER_LOC_VERTEX_NORMAL.ord] = 5
+  if "vertexTangent" in entry.attribs:
+    result.locs[SHADER_LOC_VERTEX_TANGENT.ord] = 6
+  if "vertexBoneIds" in entry.attribs:
+    result.locs[SHADER_LOC_VERTEX_BONEIDS.ord] = 7
+  if "vertexBoneWeights" in entry.attribs:
+    result.locs[SHADER_LOC_VERTEX_BONEWEIGHTS.ord] = 8
   proc findLoc(name: string): int =
     for i, u in entry.uniforms:
-      if u.name == name: return LocBase + i
+      if u.name == name: return LocBase + i * 256
     for i, s in entry.samplers:
-      if s.name == name: return LocBase + entry.uniforms.len + i
+      if s.name == name: return LocBase + 10000 + i
     -1
   result.locs[SHADER_LOC_MATRIX_MVP.ord] = findLoc("mvp")
   result.locs[SHADER_LOC_MATRIX_VIEW.ord] = findLoc("matView")
-  result.locs[SHADER_LOC_MATRIX_PROJECTION.ord] = findLoc("matProjection")
-  result.locs[SHADER_LOC_MATRIX_MODEL.ord] = findLoc("matModel")
+  result.locs[SHADER_LOC_MATRIX_PROJECTION.ord] =
+    findLoc("matProjection")
+  result.locs[SHADER_LOC_MATRIX_MODEL.ord] =
+    if "instanceTransform" in entry.attribs: 9
+    else: findLoc("matModel")
   result.locs[SHADER_LOC_MATRIX_NORMAL.ord] = findLoc("matNormal")
-  result.locs[SHADER_LOC_VECTOR_VIEW.ord] = findLoc("viewPos")
+  result.locs[SHADER_LOC_VECTOR_VIEW.ord] =
+    max(findLoc("viewPos"), findLoc("viewPosition"))
   result.locs[SHADER_LOC_COLOR_DIFFUSE.ord] = findLoc("colDiffuse")
   result.locs[SHADER_LOC_COLOR_SPECULAR.ord] = findLoc("colSpecular")
   result.locs[SHADER_LOC_COLOR_AMBIENT.ord] = findLoc("colAmbient")
-  result.locs[SHADER_LOC_MAP_ALBEDO.ord] = findLoc("texture0")
-  result.locs[SHADER_LOC_MAP_METALNESS.ord] = findLoc("texture1")
-  result.locs[SHADER_LOC_MAP_NORMAL.ord] = findLoc("texture2")
+  for mapType in 0 ..< 12:
+    for name in MapSamplerNames[mapType]:
+      let loc = findLoc(name)
+      if loc >= 0:
+        result.locs[SHADER_LOC_MAP_ALBEDO.ord + mapType] = loc
+        break
   result.locs[SHADER_LOC_BONE_MATRICES.ord] = findLoc("boneMatrices")
 
 # -------------------------------------------------------------- public API
@@ -1330,7 +2726,9 @@ proc LoadShader*(vsFileName, fsFileName: string): Shader =
   ## locations. Accepts .spv/.msl/.dxil binaries and GLSL/HLSL/MSL
   ## source; see the module header for formats and conventions.
   ## A missing file logs a warning and selects the default stage,
-  ## as raylib does.
+  ## as raylib does. A shader that fails to compile returns id 0
+  ## with locs still allocated (all -1), like raylib's default
+  ## shader, so shader.locs[...] never crashes.
   proc readStage(path: string): StageInput =
     if path.len == 0:
       return StageInput(code: "", origin: "<default>")
@@ -1355,6 +2753,7 @@ proc unloadShaderImpl(shader: Shader) =
   if shader.id == 0 or shader.id notin registry: return
   let entry = registry[shader.id]
   registry.del(shader.id)
+  shaderById.del(shader.id)
   if activeShader == entry.gpu:
     activeShader = nil
   shaderStack.keepItIf(it != entry.gpu)
@@ -1372,23 +2771,46 @@ proc UnloadShader*(shader: Shader) =
 proc UnloadShader*(shader: var Shader) =
   unloadShaderImpl(shader)
   shader.id = 0
-  shader.locs.setLen(0)
+  shader.locs = newSeq[int](RL_MAX_SHADER_LOCATIONS)
+  for i in 0 ..< shader.locs.len: shader.locs[i] = -1
 
 proc GetShaderLocation*(shader: Shader, uniformName: string): int =
   ## Location of a uniform or sampler by name, -1 if absent. The
-  ## value is opaque: pass it (or shader.locs[...]) to SetShaderValue*.
+  ## value is opaque: pass it (or shader.locs[...]) to
+  ## SetShaderValue*. Struct fields work with their GLSL names
+  ## ("lights[0].position", "lights[0]", "lights"), as do array
+  ## elements ("palette[2]").
   if shader.id notin registry: return -1
   let entry = registry[shader.id]
   for i, u in entry.uniforms:
-    if u.name == uniformName: return LocBase + i
+    if u.name == uniformName: return LocBase + i * 256
   for i, s in entry.samplers:
-    if s.name == uniformName:
-      return LocBase + entry.uniforms.len + i
+    if s.name == uniformName: return LocBase + 10000 + i
+  let bracket = uniformName.find('[')
+  if bracket > 0 and uniformName.endsWith(']'):
+    let base = uniformName[0 ..< bracket]
+    var elem = -1
+    try: elem = parseInt(uniformName[bracket + 1 ..< uniformName.len - 1])
+    except ValueError: discard
+    if elem >= 0:
+      for i, u in entry.uniforms:
+        if u.name == base: return LocBase + i * 256 + elem
+      # Struct array element without field: lights[0] -> first field
+      for i, u in entry.uniforms:
+        if u.name.startsWith(uniformName & "."):
+          return LocBase + i * 256
+  for i, u in entry.uniforms:
+    if u.name.startsWith(uniformName & "[") or
+       u.name.startsWith(uniformName & "."):
+      return LocBase + i * 256
   -1
 
 proc GetShaderLocationAttrib*(shader: Shader, attribName: string): int =
   ## Vertex attribute location: vertexPosition 0, vertexColor 1,
-  ## vertexTexCoord 2 (the batcher's fixed layout); -1 otherwise.
+  ## vertexTexCoord 2, vertexTexCoord2 3, vertexNormal 5,
+  ## vertexTangent 6, vertexBoneIds 7, vertexBoneWeights 8,
+  ## instanceTransform 9 (the batcher's fixed layout); -1 if the
+  ## shader does not declare it.
   if shader.id notin registry: return -1
   registry[shader.id].attribs.getOrDefault(attribName, -1)
 
@@ -1400,23 +2822,36 @@ proc resolveLoc(shader: Shader, locIndex: int): int =
   else: -1
 
 proc uniformAt(shader: Shader, locIndex: int):
-    tuple[entry: ShaderEntry, uniform: UniformInfo, ok: bool] =
+    tuple[entry: ShaderEntry, uniform: UniformInfo, element: int,
+          ok: bool] =
   if shader.id notin registry: return
   let loc = resolveLoc(shader, locIndex)
+  if loc < LocBase or loc >= LocBase + 10000: return
   let entry = registry[shader.id]
-  let idx = loc - LocBase
+  let idx = (loc - LocBase) div 256
+  let element = (loc - LocBase) mod 256
   if idx < 0 or idx >= entry.uniforms.len: return
-  (entry, entry.uniforms[idx], true)
+  (entry, entry.uniforms[idx], element, true)
 
-proc writeUniform(entry: ShaderEntry, u: UniformInfo, value: pointer,
-                  byteCount, count: int) =
+proc markAutoManual(entry: ShaderEntry, u: UniformInfo) =
+  ## A user SetShaderValue on an auto uniform (mvp, matView, ...)
+  ## wins over the backend's automatic patching on generic draws.
+  for au in entry.gpu.autoUniforms.mitems:
+    if au.stage == u.stage and au.offset == u.offset:
+      au.manual = true
+
+proc writeUniform(entry: ShaderEntry, u: UniformInfo, element: int,
+                  value: pointer, byteCount, count: int) =
   let data = if u.stage == 0: addr entry.gpu.vertUniformData
              else: addr entry.gpu.fragUniformData
   if data[].len == 0 or value == nil: return
-  let stride = if u.arrayLen > 0 or count > 1: max(u.arrayStride, 16)
+  markAutoManual(entry, u)
+  let stride = if u.arrayLen > 1 or u.blockArrayLen > 1 or count > 1:
+                 max(u.arrayStride, 16)
                else: byteCount
-  for i in 0 ..< count:
-    let dstOff = u.offset + i * stride
+  let elements = min(count, max(u.arrayLen, 1) - element)
+  for i in 0 ..< elements:
+    let dstOff = u.offset + (element + i) * stride
     let srcOff = i * byteCount
     let n = min(byteCount, data[].len - dstOff)
     if n > 0:
@@ -1425,19 +2860,43 @@ proc writeUniform(entry: ShaderEntry, u: UniformInfo, value: pointer,
 
 proc uniformTypeSize(uniformType: int): int =
   case uniformType
-  of SHADER_UNIFORM_FLOAT.ord, SHADER_UNIFORM_INT.ord: 4
+  of SHADER_UNIFORM_FLOAT.ord, SHADER_UNIFORM_INT.ord,
+     SHADER_UNIFORM_SAMPLER2D.ord: 4
   of SHADER_UNIFORM_VEC2.ord, SHADER_UNIFORM_IVEC2.ord: 8
   of SHADER_UNIFORM_VEC3.ord, SHADER_UNIFORM_IVEC3.ord: 12
   of SHADER_UNIFORM_VEC4.ord, SHADER_UNIFORM_IVEC4.ord: 16
   else: 0
 
+proc bindSamplerUnit(entry: ShaderEntry, samplerIdx, unit: int) =
+  ## raylib SetShaderValue(samplerLoc, &unit, INT): binds the
+  ## texture currently on that rlgl texture unit.
+  if samplerIdx < 0 or samplerIdx >= entry.samplers.len: return
+  if unit < 0 or unit >= externalTexSlots.len: return
+  let ext = externalTexSlots[unit]
+  if ext.tex == nil: return
+  let s = entry.samplers[samplerIdx]
+  entry.gpu.extraTextures.keepItIf(
+    not (it.slot == s.slot and it.vertex == (s.stage == 0)))
+  entry.gpu.extraTextures.add ShaderTexBinding(slot: s.slot,
+    vertex: s.stage == 0, tex: ext.tex, sampler: ext.sampler)
+
 proc SetShaderValue*(shader: Shader, locIndex: int, value: pointer,
                      uniformType: int) =
   ## Set one uniform value (value points to float/int/vec data).
-  let (entry, u, ok) = uniformAt(shader, locIndex)
+  ## With a sampler location and SHADER_UNIFORM_INT, value points
+  ## to a texture unit number, as in raylib.
+  if value == nil: return
+  let loc = resolveLoc(shader, locIndex)
+  if loc >= LocBase + 10000:
+    if uniformType == SHADER_UNIFORM_INT.ord and
+       shader.id in registry:
+      bindSamplerUnit(registry[shader.id], loc - LocBase - 10000,
+                      cast[ptr int32](value)[].int)
+    return
+  let (entry, u, element, ok) = uniformAt(shader, locIndex)
   if not ok: return
   let size = uniformTypeSize(uniformType)
-  if size > 0: writeUniform(entry, u, value, size, 1)
+  if size > 0: writeUniform(entry, u, element, value, size, 1)
 
 proc SetShaderValue*(shader: Shader, locIndex: int, value: pointer,
                      uniformType: ShaderUniformDataType) =
@@ -1446,10 +2905,10 @@ proc SetShaderValue*(shader: Shader, locIndex: int, value: pointer,
 proc SetShaderValueV*(shader: Shader, locIndex: int, value: pointer,
                       uniformType, count: int) =
   ## Set an array of uniform values (std140 element stride).
-  let (entry, u, ok) = uniformAt(shader, locIndex)
+  let (entry, u, element, ok) = uniformAt(shader, locIndex)
   if not ok or count <= 0: return
   let size = uniformTypeSize(uniformType)
-  if size > 0: writeUniform(entry, u, value, size, count)
+  if size > 0: writeUniform(entry, u, element, value, size, count)
 
 proc SetShaderValueV*(shader: Shader, locIndex: int, value: pointer,
                       uniformType: ShaderUniformDataType, count: int) =
@@ -1474,16 +2933,18 @@ proc SetShaderValue*(shader: Shader, locIndex: int, value: Vector4) =
 
 proc SetShaderValueMatrix*(shader: Shader, locIndex: int, mat: Matrix) =
   ## Set a mat4 uniform (column-major, as raylib's Matrix).
-  let (entry, u, ok) = uniformAt(shader, locIndex)
+  let (entry, u, element, ok) = uniformAt(shader, locIndex)
   if not ok: return
   let data = if u.stage == 0: addr entry.gpu.vertUniformData
              else: addr entry.gpu.fragUniformData
   if data[].len == 0: return
+  markAutoManual(entry, u)
   var m = mat
   # Matrix fields are stored column-major (m0,m4,m8,m12,m1,...), so
   # the object memory is already the std140 column layout.
-  let n = min(64, data[].len - u.offset)
-  if n > 0: copyMem(addr data[][u.offset], addr m, n)
+  let off = u.offset + element * max(u.arrayStride, 64)
+  let n = min(64, data[].len - off)
+  if n > 0: copyMem(addr data[][off], addr m, n)
 
 proc SetShaderValueTexture*(shader: Shader, locIndex: int,
                             texture: Texture2D) =
@@ -1492,24 +2953,33 @@ proc SetShaderValueTexture*(shader: Shader, locIndex: int,
   if shader.id notin registry: return
   let loc = resolveLoc(shader, locIndex)
   let entry = registry[shader.id]
-  let idx = loc - LocBase - entry.uniforms.len
+  let idx = loc - LocBase - 10000
   if idx < 0 or idx >= entry.samplers.len: return
-  let slot = entry.samplers[idx].slot
-  entry.gpu.extraTextures.keepItIf(it.slot != slot)
+  let s = entry.samplers[idx]
+  let vertex = s.stage == 0
+  entry.gpu.extraTextures.keepItIf(
+    not (it.slot == s.slot and it.vertex == vertex))
+  let texture = resolveTexture(texture)
   if texture.internalTex != nil:
-    entry.gpu.extraTextures.add ShaderTexBinding(slot: slot,
-      tex: texture.internalTex, sampler: texture.internalSampler)
-    if slot >= entry.gpu.fragSamplers:
-      entry.gpu.fragSamplers = slot + 1
+    entry.gpu.extraTextures.add ShaderTexBinding(slot: s.slot,
+      vertex: vertex, tex: texture.internalTex,
+      sampler: texture.internalSampler)
+    if vertex:
+      entry.gpu.vertSamplers = max(entry.gpu.vertSamplers, s.slot + 1)
+    elif s.slot >= entry.gpu.fragSamplers:
+      entry.gpu.fragSamplers = s.slot + 1
 
 proc BeginShaderMode*(shader: Shader) =
   ## Begin custom shader drawing. Nesting is allowed (raylib
   ## replaces; rayndl stacks, EndShaderMode restores the previous).
+  ## An invalid shader (failed load, id 0) draws with the default
+  ## shader without per-frame log spam.
   shaderStack.add activeShader
   if shader.id in registry:
     activeShader = registry[shader.id].gpu
   else:
-    logMsg("BeginShaderMode: invalid shader, using default")
+    if shader.id != 0:
+      logMsg("BeginShaderMode: invalid shader, using default")
     activeShader = nil
 
 proc EndShaderMode*() =

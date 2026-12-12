@@ -23,8 +23,8 @@ import sdl3 except Color, GamepadButton, GamepadAxis, Texture, BlendMode,
 import ./backend
 import ./text
 
-{.compile: "vendor/stb_image_impl.c".}
-# stb_image_write_impl.c is compiled by backend.nim; only declare here.
+# stb_image_impl.c / stb_image_write_impl.c are compiled by
+# backend.nim; only declare the entry points here.
 proc stbiLoad(filename: cstring, x, y, comp: ptr cint,
               reqComp: cint): ptr uint8 {.importc: "stbi_load", cdecl.}
 proc stbiLoadFromMemory(buffer: ptr uint8, len: cint, x, y, comp: ptr cint,
@@ -657,6 +657,7 @@ proc LoadImageFromTexture*(texture: Texture2D): Image =
   ## Downloads the texture's base level. Textures created by rayndl
   ## hold RGBA8 internally (grayscale font atlases hold R8), so the
   ## result is RGBA8 — or grayscale for a grayscale texture.
+  let texture = resolveTexture(texture)
   if texture.internalTex == nil or not ready:
     logMsg("LoadImageFromTexture: texture not ready")
     return Image()

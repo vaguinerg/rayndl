@@ -20,6 +20,11 @@ proc segmentsFor(radius: float32): int =
 var shapesTexture = Texture2D(id: 1, width: 1, height: 1, mipmaps: 1,
                               format: 7) # white pixel, as in raylib
 var shapesTextureRec = rect(0, 0, 1, 1)
+var shapesTextureIsDefault = true
+  ## The default shapes texture is a fake white pixel with id 1;
+  ## it must NOT resolve through the backend id registry, where
+  ## id 1 is the first real texture created (usually the default
+  ## font atlas) — shapes would sample the atlas and turn black.
 
 proc SetShapesTexture*(texture: Texture2D, source: Rectangle) =
   ## Set texture and rectangle to be used on shapes drawing.
@@ -28,9 +33,11 @@ proc SetShapesTexture*(texture: Texture2D, source: Rectangle) =
     shapesTexture = Texture2D(id: 1, width: 1, height: 1, mipmaps: 1,
                               format: 7)
     shapesTextureRec = rect(0, 0, 1, 1)
+    shapesTextureIsDefault = true
   else:
     shapesTexture = texture
     shapesTextureRec = source
+    shapesTextureIsDefault = false
 proc GetShapesTexture*(): Texture2D =
   ## Get texture that is used for shapes drawing.
   shapesTexture
@@ -39,6 +46,8 @@ proc GetShapesTextureRectangle*(): Rectangle =
   shapesTextureRec
 
 proc shapeBatch(prim: PrimKind) =
+  if not shapesTextureIsDefault:
+    shapesTexture = resolveTexture(shapesTexture)
   if shapesTexture.internalTex != nil:
     if shapesTexture.internalSampler == nil:
       shapesTexture.internalSampler =

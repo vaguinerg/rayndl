@@ -14,14 +14,28 @@
 ## the bitmaps produced by `LoadFontData` are kept in a module-side
 ## registry keyed by the glyph set and consumed by
 ## `GenImageFontAtlas`; `UnloadFontData` releases them.
+##
+## `LoadFont` / `LoadFontEx` dispatch by extension, as in raylib:
+## `.ttf` / `.otf` (and `.ttc`) go through stb_truetype, `.fnt`
+## loads an AngelCode BMFont (text, XML or binary v3, with its page
+## textures and kerning pairs), and anything else is loaded as an
+## image sprite font (`LoadFontFromImage` with the magenta key,
+## first char 32). `fontSize` / `codepoints` only apply to the
+## TrueType path; BMFont and sprite fonts carry their own metrics.
 
-import std/[math, os, strutils]
+import std/[algorithm, math, os, sequtils, strutils]
 import ./types
 import sdl3 except Color, GamepadButton, GamepadAxis, Texture, BlendMode, PixelFormat
 import ./backend
 import ./coreutils
 
 {.compile: "vendor/stb_truetype_impl.c".}
+# stb_image_impl.c is compiled by backend.nim; only declare here.
+# Used to load BMFont page textures and image sprite fonts without
+# importing images.nim (which imports this module).
+proc stbiLoad(filename: cstring, x, y, comp: ptr cint,
+              reqComp: cint): ptr uint8 {.importc: "stbi_load", cdecl.}
+proc stbiImageFree(p: pointer) {.importc: "stbi_image_free", cdecl.}
 
 type FontType* = enum
   ## Font type, defines generation method (raylib.h FontType).
@@ -302,6 +316,9 @@ proc uploadAtlas(pixels: seq[uint8], w, h: int): Texture2D =
   inc nextTexId
   result.internalSampler = samplerFor(result.internalFilter,
                                       result.internalWrap)
+  registerTextureId(result.id, result.internalTex,
+                    result.internalSampler, w, h,
+                    GPU_TEXTUREFORMAT_R8_UNORM)
   if tex != nil and pixels.len > 0:
     uploadPixels(tex, unsafeAddr pixels[0], w, h, 1)
 
@@ -783,20 +800,404 @@ proc GetFontDefault*(): Font =
   defaultFontLoaded = true
   defaultFont
 
+# ------------------------------------------- BMFont / sprite fonts
+# LoadFontFromImage is defined with the image-font code below; the
+# extension dispatch here needs it for sprite fonts.
+proc LoadFontFromImage*(image: Image, key: Color,
+                        firstChar: int): Font
+
+proc loadImageRgbaFile(path: string, grayAsAlpha: bool):
+    tuple[pixels: seq[uint8], width, height: int] =
+  ## Decode an image file (PNG/JPG/BMP/TGA/GIF/...) to RGBA8 via
+  ## stb_image, keeping the source channel count meaningful: a
+  ## grayscale page becomes white with the gray value as alpha when
+  ## `grayAsAlpha` (raylib's BMFont grayscale handling, e.g. the
+  ## pixantiqua page is white text on black), otherwise gray RGB
+  ## with opaque alpha. Empty pixels on failure.
+  var w, h, comp: cint
+  let data = stbiLoad(path.cstring, addr w, addr h, addr comp, 0)
+  if data == nil or w <= 0 or h <= 0 or comp < 1 or comp > 4:
+    if data != nil: stbiImageFree(data)
+    return (@[], 0, 0)
+  let count = w.int * h.int
+  result = (newSeq[uint8](count * 4), w.int, h.int)
+  let src = cast[ptr UncheckedArray[uint8]](data)
+  for i in 0 ..< count:
+    let s = i * comp.int
+    let d = i * 4
+    case comp
+    of 1:
+      if grayAsAlpha:
+        result.pixels[d] = 255; result.pixels[d + 1] = 255
+        result.pixels[d + 2] = 255; result.pixels[d + 3] = src[s]
+      else:
+        result.pixels[d] = src[s]; result.pixels[d + 1] = src[s]
+        result.pixels[d + 2] = src[s]; result.pixels[d + 3] = 255
+    of 2:
+      result.pixels[d] = src[s]; result.pixels[d + 1] = src[s]
+      result.pixels[d + 2] = src[s]; result.pixels[d + 3] = src[s + 1]
+    of 3:
+      result.pixels[d] = src[s]; result.pixels[d + 1] = src[s + 1]
+      result.pixels[d + 2] = src[s + 2]; result.pixels[d + 3] = 255
+    else:
+      result.pixels[d] = src[s]; result.pixels[d + 1] = src[s + 1]
+      result.pixels[d + 2] = src[s + 2]; result.pixels[d + 3] = src[s + 3]
+  stbiImageFree(data)
+
+type
+  BmChar = object
+    id, x, y, width, height: int
+    xoffset, yoffset, xadvance, page: int
+  BmFontData = object
+    infoSize: int ## info size= (may be negative in AngelCode files)
+    lineHeight, base, scaleW, scaleH: int
+    pageFiles: seq[string] ## indexed by page id
+    chars: seq[BmChar]
+    kerning: seq[tuple[first, second, amount: int]]
+
+proc parseBmAttrs(line: string, start: int):
+    seq[tuple[key, val: string]] =
+  ## key=value pairs from a BMFont text/XML line; values may be
+  ## double-quoted (face="DejaVu Sans") or bare (padding=2,2,2,2).
+  var i = start
+  while i < line.len:
+    while i < line.len and line[i] in {' ', '\t', '/', '>'}: inc i
+    if i >= line.len: break
+    let keyStart = i
+    while i < line.len and line[i] in
+        {'a'..'z', 'A'..'Z', '0'..'9', '_'}: inc i
+    if i == keyStart: break
+    let key = line[keyStart ..< i]
+    while i < line.len and line[i] in {' ', '\t'}: inc i
+    if i >= line.len or line[i] != '=': break
+    inc i
+    while i < line.len and line[i] in {' ', '\t'}: inc i
+    var val = ""
+    if i < line.len and line[i] == '"':
+      inc i
+      let valStart = i
+      while i < line.len and line[i] != '"': inc i
+      val = line[valStart ..< i]
+      if i < line.len: inc i
+    else:
+      let valStart = i
+      while i < line.len and line[i] notin {' ', '\t', '/', '>'}: inc i
+      val = line[valStart ..< i]
+    result.add (key, val)
+
+proc bmAttr(attrs: seq[tuple[key, val: string]], key: string,
+            fallback: int): int =
+  for (k, v) in attrs:
+    if k == key:
+      try: return parseInt(v.strip())
+      except ValueError: return fallback
+  fallback
+
+proc bmAttrStr(attrs: seq[tuple[key, val: string]], key: string):
+    string =
+  for (k, v) in attrs:
+    if k == key: return v
+  ""
+
+proc parseBmFontText(data: string): BmFontData =
+  ## AngelCode text format (also accepts the XML flavour: tags
+  ## like `<char id="65" x="0" .../>` parse through the same
+  ## attribute scanner, several tags per line included).
+  ## Order-independent; unknown lines ignored.
+  let normalized = if "<?xml" in data or "<font" in data:
+                     data.replace("<", "\n<")
+                   else: data
+  for rawLine in normalized.splitLines():
+    let line = rawLine.strip()
+    if line.len == 0: continue
+    var i = 0
+    if line[i] == '<': inc i
+    if i < line.len and line[i] in {'/', '?', '!'}: continue
+    let tagStart = i
+    while i < line.len and line[i] in {'a'..'z', 'A'..'Z'}: inc i
+    if i == tagStart: continue
+    let tag = line[tagStart ..< i]
+    let attrs = parseBmAttrs(line, i)
+    case tag
+    of "info":
+      result.infoSize = bmAttr(attrs, "size", result.infoSize)
+    of "common":
+      result.lineHeight = bmAttr(attrs, "lineHeight", 0)
+      result.base = bmAttr(attrs, "base", 0)
+      result.scaleW = bmAttr(attrs, "scaleW", 0)
+      result.scaleH = bmAttr(attrs, "scaleH", 0)
+      # pages= is advisory; the page lines themselves are counted.
+    of "page":
+      let id = bmAttr(attrs, "id", result.pageFiles.len)
+      let file = bmAttrStr(attrs, "file")
+      if id >= 0 and file.len > 0:
+        if id >= result.pageFiles.len:
+          result.pageFiles.setLen(id + 1)
+        result.pageFiles[id] = file
+    of "char":
+      result.chars.add BmChar(
+        id: bmAttr(attrs, "id", -1), x: bmAttr(attrs, "x", 0),
+        y: bmAttr(attrs, "y", 0), width: bmAttr(attrs, "width", 0),
+        height: bmAttr(attrs, "height", 0),
+        xoffset: bmAttr(attrs, "xoffset", 0),
+        yoffset: bmAttr(attrs, "yoffset", 0),
+        xadvance: bmAttr(attrs, "xadvance", 0),
+        page: bmAttr(attrs, "page", 0))
+    of "kerning":
+      result.kerning.add (bmAttr(attrs, "first", -1),
+                          bmAttr(attrs, "second", -1),
+                          bmAttr(attrs, "amount", 0))
+    else:
+      discard # chars/kernings counts, font name, etc.
+
+proc parseBmFontBinary(data: string): BmFontData =
+  ## AngelCode binary format ("BMF" + version 2/3): typed blocks
+  ## with little-endian fields. Raises ValueError on truncation.
+  proc need(pos, n: int) =
+    if pos < 0 or pos + n > data.len:
+      raise newException(ValueError, "truncated BMFont binary")
+  proc u8(pos: int): int = need(pos, 1); data[pos].uint8.int
+  proc u16(pos: int): int =
+    need(pos, 2)
+    data[pos].uint8.int or (data[pos + 1].uint8.int shl 8)
+  proc i16(pos: int): int =
+    let v = u16(pos)
+    if v >= 0x8000: v - 0x10000 else: v
+  proc u32(pos: int): int =
+    need(pos, 4)
+    data[pos].uint8.int or (data[pos + 1].uint8.int shl 8) or
+      (data[pos + 2].uint8.int shl 16) or
+      (data[pos + 3].uint8.int shl 24)
+  var declaredPages = 0
+  var pos = 4 # "BMF" + version byte
+  while pos + 5 <= data.len:
+    let blockType = u8(pos)
+    let blockSize = u32(pos + 1)
+    let start = pos + 5
+    need(start, blockSize)
+    case blockType
+    of 1: # info: fontSize i16, then flags/padding/name (unused)
+      if blockSize >= 2: result.infoSize = i16(start)
+    of 2: # common
+      if blockSize >= 15:
+        result.lineHeight = u16(start)
+        result.base = u16(start + 2)
+        result.scaleW = u16(start + 4)
+        result.scaleH = u16(start + 6)
+        declaredPages = u16(start + 8)
+    of 3: # pages: null-terminated names, padded to equal length
+      var firstLen = 0
+      while start + firstLen < start + blockSize and
+          data[start + firstLen] != '\0': inc firstLen
+      let stride = firstLen + 1
+      let count = if declaredPages > 0: declaredPages
+                  elif stride > 0: blockSize div stride
+                  else: 0
+      for p in 0 ..< count:
+        let nameStart = start + p * stride
+        if nameStart >= start + blockSize: break
+        var nameEnd = nameStart
+        while nameEnd < start + blockSize and data[nameEnd] != '\0':
+          inc nameEnd
+        result.pageFiles.add data[nameStart ..< nameEnd]
+    of 4: # chars: 20 bytes each
+      for off in countup(start, start + blockSize - 20, 20):
+        result.chars.add BmChar(
+          id: u32(off), x: u16(off + 4), y: u16(off + 6),
+          width: u16(off + 8), height: u16(off + 10),
+          xoffset: i16(off + 12), yoffset: i16(off + 14),
+          xadvance: i16(off + 16), page: u8(off + 18))
+    of 5: # kerning pairs: 10 bytes each
+      for off in countup(start, start + blockSize - 10, 10):
+        result.kerning.add (u32(off), u32(off + 4), i16(off + 8))
+    else:
+      discard
+    pos = start + blockSize
+
+proc loadBMFont(fileName: string): Font =
+  ## Load an AngelCode BMFont (.fnt, text/XML/binary) with its page
+  ## textures, as raylib's LoadBMFont: baseSize is the lineHeight,
+  ## pages are merged into one atlas stacked vertically (glyph
+  ## rects offset by page), and a grayscale page is treated as
+  ## white-with-alpha. Unlike raylib, kerning pairs are kept and
+  ## applied by MeasureTextEx / DrawTextEx. Glyph offsetY is stored
+  ## baseline-relative (yoffset - base), rayndl's convention (see
+  ## the TTF path), so drawing lands exactly where raylib puts it.
+  ## An empty Font is returned on failure, with the reason logged.
+  var data: string
+  try:
+    data = readFile(fileName)
+  except IOError:
+    logMsg("LoadFont: BMFont file not found: " & fileName)
+    return Font()
+  var bm: BmFontData
+  try:
+    if data.len >= 4 and data[0 .. 2] == "BMF":
+      if data[3].uint8 notin {2'u8, 3'u8}:
+        logMsg("LoadFont: unsupported BMFont binary version " &
+               $data[3].uint8.int & ": " & fileName)
+        return Font()
+      bm = parseBmFontBinary(data)
+    else:
+      bm = parseBmFontText(data)
+  except ValueError as e:
+    logMsg("LoadFont: malformed BMFont (" & e.msg & "): " & fileName)
+    return Font()
+  # Drop empty page slots (ids never declared) and invalid chars.
+  var pageFiles: seq[string]
+  for f in bm.pageFiles:
+    if f.len > 0: pageFiles.add f
+  bm.pageFiles = pageFiles
+  bm.chars.keepIf(proc(c: BmChar): bool = c.id >= 0)
+  if bm.chars.len == 0 or bm.pageFiles.len == 0:
+    logMsg("LoadFont: BMFont has no glyphs or no pages: " & fileName)
+    return Font()
+  if bm.pageFiles.len > 64 or bm.chars.len > 1_000_000:
+    logMsg("LoadFont: BMFont implausibly large: " & fileName)
+    return Font()
+  let baseSize = if bm.lineHeight > 0: bm.lineHeight
+                 elif bm.infoSize != 0: abs(bm.infoSize)
+                 else: 0
+  if baseSize <= 0 or baseSize > 4096:
+    logMsg("LoadFont: BMFont has no usable lineHeight: " & fileName)
+    return Font()
+  let ascent = if bm.base > 0: bm.base else: baseSize
+  # Load page images (relative to the .fnt file, as in raylib).
+  let dir = parentDir(fileName)
+  var pages: seq[tuple[pixels: seq[uint8], width, height: int]]
+  for pageFile in bm.pageFiles:
+    let path = if isAbsolute(pageFile): pageFile
+               elif dir.len > 0: dir / pageFile
+               else: pageFile
+    let page = loadImageRgbaFile(path, grayAsAlpha = true)
+    if page.pixels.len == 0:
+      logMsg("LoadFont: BMFont page image failed to load: " & path)
+      return Font()
+    pages.add page
+  let pageW = if bm.scaleW > 0: bm.scaleW
+              else: pages.mapIt(it.width).max
+  let pageH = if bm.scaleH > 0: bm.scaleH
+              else: pages.mapIt(it.height).max
+  if pageW <= 0 or pageH <= 0 or pageW > 16384 or pageH > 16384:
+    logMsg("LoadFont: BMFont page size unusable: " & fileName)
+    return Font()
+  # Merge pages vertically into one RGBA atlas (raylib layout);
+  # a page whose size differs from scaleW/scaleH is resampled
+  # nearest-neighbour into its slot so glyph rects stay valid.
+  let atlasW = pageW
+  let atlasH = pageH * pages.len
+  var pixels = newSeq[uint8](atlasW * atlasH * 4)
+  for p, page in pages:
+    for y in 0 ..< pageH:
+      let sy = min(y * page.height div pageH, page.height - 1)
+      for x in 0 ..< pageW:
+        let sx = min(x * page.width div pageW, page.width - 1)
+        let s = (sy * page.width + sx) * 4
+        let d = ((p * pageH + y) * atlasW + x) * 4
+        pixels[d] = page.pixels[s]
+        pixels[d + 1] = page.pixels[s + 1]
+        pixels[d + 2] = page.pixels[s + 2]
+        pixels[d + 3] = page.pixels[s + 3]
+  result = Font(baseSize: baseSize, glyphCount: bm.chars.len,
+                glyphPadding: 0, internalAscent: ascent.float32,
+                internalAlphaTex: false)
+  result.texture = Texture2D(id: nextTexId, width: atlasW,
+    height: atlasH, mipmaps: 1,
+    format: PIXELFORMAT_UNCOMPRESSED_R8G8B8A8.ord,
+    internalFilter: TEXTURE_FILTER_POINT.ord,
+    internalWrap: TEXTURE_WRAP_CLAMP.ord)
+  inc nextTexId
+  fontAtlasRegistry.add FontAtlasData(texId: result.texture.id,
+    width: atlasW, height: atlasH,
+    format: PIXELFORMAT_UNCOMPRESSED_R8G8B8A8.ord, pixels: pixels)
+  if ready:
+    let tex = createGpuTexture(atlasW, atlasH,
+      GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, GPU_TEXTUREUSAGE_SAMPLER.uint32)
+    result.texture.internalTex = cast[pointer](tex)
+    result.texture.internalSampler = samplerFor(
+      result.texture.internalFilter, result.texture.internalWrap)
+    registerTextureId(result.texture)
+    if tex != nil:
+      uploadPixels(tex, addr pixels[0], atlasW, atlasH, 4)
+  var warnedPage = false
+  for c in bm.chars:
+    var page = c.page
+    if page < 0 or page >= pages.len:
+      if not warnedPage:
+        logMsg("LoadFont: BMFont glyph page out of range in " &
+               fileName & ", clamping")
+        warnedPage = true
+      page = clamp(page, 0, pages.len - 1)
+    result.glyphs.add GlyphInfo(value: c.id, offsetX: c.xoffset,
+      offsetY: c.yoffset - ascent, advanceX: c.xadvance,
+      internalRec: rect(c.x.float32,
+                        (c.y + page * pageH).float32,
+                        c.width.float32, c.height.float32),
+      internalAdvance: c.xadvance.float32)
+  result.internalKerning = bm.kerning.filterIt(
+    it.first >= 0 and it.second >= 0 and it.amount != 0)
+  result.internalKerning.sort(proc(a, b: tuple[first, second,
+      amount: int]): int =
+    if a.first != b.first: cmp(a.first, b.first)
+    else: cmp(a.second, b.second))
+  logMsg("LoadFont: BMFont loaded: " & fileName & " (" &
+         $result.glyphCount & " glyphs, baseSize " & $baseSize &
+         ", " & $pages.len & " page(s)" &
+         (if result.internalKerning.len > 0:
+            ", " & $result.internalKerning.len & " kerning pairs"
+          else: "") & ")")
+
+proc loadSpriteFont(fileName: string): Font =
+  ## Load an image sprite font (raylib's LoadFont fallback branch):
+  ## LoadFontFromImage with the magenta separator key, first char
+  ## 32. An empty Font is returned when the image cannot be read;
+  ## a readable image with no magenta border yields the default
+  ## font, as in raylib's LoadFontFromImage.
+  let image = loadImageRgbaFile(fileName, grayAsAlpha = false)
+  if image.pixels.len == 0:
+    logMsg("LoadFont: failed to load image font: " & fileName)
+    return Font()
+  result = LoadFontFromImage(
+    Image(data: image.pixels, width: image.width,
+          height: image.height, mipmaps: 1,
+          format: PIXELFORMAT_UNCOMPRESSED_R8G8B8A8.ord),
+    MAGENTA, 32)
+  if result.glyphCount == 0 or result.internalIsDefault:
+    logMsg("LoadFont: no magenta-separated glyphs in sprite font: " &
+           fileName)
+  else:
+    logMsg("LoadFont: sprite font loaded: " & fileName & " (" &
+           $result.glyphCount & " glyphs, baseSize " &
+           $result.baseSize & ")")
+
 proc LoadFontEx*(fileName: string, fontSize: int,
                  codepoints: openArray[int]): Font =
   ## Load font from file with extended parameters, use empty
   ## codepoints to load the default character set; font size is
-  ## provided in pixels height.
-  try:
-    let data = readFile(fileName)
-    result = loadFontFromData(data, fontSize, codepoints)
-  except IOError:
-    logMsg("LoadFontEx failed: " & fileName)
-    result = Font()
+  ## provided in pixels height. Dispatches by extension, as
+  ## raylib's LoadFont does: `.ttf`/`.otf`/`.ttc` are rasterized
+  ## at `fontSize` for `codepoints`; `.fnt` loads a BMFont and any
+  ## other extension an image sprite font, both ignoring
+  ## `fontSize`/`codepoints` (their metrics are baked in).
+  if IsFileExtension(fileName, ".fnt"):
+    return loadBMFont(fileName)
+  if IsFileExtension(fileName, ".ttf;.otf;.ttc"):
+    try:
+      let data = readFile(fileName)
+      return loadFontFromData(data, fontSize, codepoints)
+    except IOError:
+      logMsg("LoadFontEx failed: " & fileName)
+      return Font()
+  if IsFileExtension(fileName, ".bdf"):
+    logMsg("LoadFontEx: BDF fonts are not supported: " & fileName)
+    return Font()
+  loadSpriteFont(fileName)
 
 proc LoadFont*(fileName: string): Font =
-  ## Load font from file into GPU memory (VRAM).
+  ## Load font from file into GPU memory (VRAM). `.ttf`/`.otf`
+  ## fonts are generated at 32px with the default charset,
+  ## `.fnt` loads a BMFont, and image files (`.png`, `.jpg`, ...)
+  ## load as magenta-separated sprite fonts, as in raylib.
   LoadFontEx(fileName, 32, [])
 
 proc LoadFontFromMemory*(fileType: string, fileData: string,
@@ -855,6 +1256,7 @@ proc UnloadFont*(font: Font) =
       fontAtlasRegistry.delete(i)
     else:
       inc i
+  unregisterTextureId(font.texture.id, font.texture.internalTex)
   if font.texture.internalTex != nil:
     releaseGPUTexture(device, cast[GPUTexture](font.texture.internalTex))
 
@@ -883,6 +1285,25 @@ proc GetGlyphAtlasRec*(font: Font, codepoint: int): Rectangle =
 proc glyphFor(font: Font, cp: int): GlyphInfo =
   GetGlyphInfo(font, cp)
 
+proc kernAmount(font: Font, first, second: int): int =
+  ## BMFont kerning amount (at baseSize) between two codepoints,
+  ## 0 when the font has no such pair. Pairs are kept sorted, so
+  ## this is a binary search.
+  var lo = 0
+  var hi = font.internalKerning.len - 1
+  while lo <= hi:
+    let mid = (lo + hi) div 2
+    let pair = font.internalKerning[mid]
+    if pair.first < first or
+       (pair.first == first and pair.second < second):
+      lo = mid + 1
+    elif pair.first > first or
+         (pair.first == first and pair.second > second):
+      hi = mid - 1
+    else:
+      return pair.amount
+  0
+
 proc SetTextLineSpacing*(spacing: int) =
   ## Set vertical line spacing when drawing with line-breaks
   ## (extra pixels between lines; raylib default is 2).
@@ -898,6 +1319,7 @@ proc MeasureTextEx*(font: Font, text: string, fontSize,
   var lineW = 0.0'f32
   var lines = 1
   var first = true
+  var prevCp = -1
   var i = 0
   while i < text.len:
     var size = 1
@@ -908,9 +1330,12 @@ proc MeasureTextEx*(font: Font, text: string, fontSize,
       lineW = 0
       inc lines
       first = true
+      prevCp = -1
       continue
-    if not first: lineW += spacing
+    if not first:
+      lineW += spacing + kernAmount(f, prevCp, cp).float32 * scale
     first = false
+    prevCp = cp
     lineW += glyphFor(f, cp).internalAdvance * scale
   maxW = max(maxW, lineW)
   vec2(maxW, fontSize + float32(lines - 1) *
@@ -934,11 +1359,16 @@ proc drawCodepoints(font: Font, codepoints: openArray[int],
   # from LoadFontFromImage) sample as RGBA multiplied by the tint.
   batchBegin(pkTri, if f.internalAlphaTex: tkAlpha else: tkColor,
              f.texture.internalTex, f.texture.internalSampler)
+  var prevCp = -1
   for cp in codepoints:
     if cp == '\n'.ord:
       cx = position.x
       baseline += fontSize + textLineSpacing.float32
+      prevCp = -1
       continue
+    if prevCp >= 0:
+      cx += kernAmount(f, prevCp, cp).float32 * scale
+    prevCp = cp
     let g = glyphFor(f, cp)
     let rec = g.internalRec
     if rec.width > 0 and rec.height > 0:

@@ -65,6 +65,9 @@ type
     internalIsDefault*: bool
     internalAscent*: float32 ## top->baseline distance at baseSize
     internalAlphaTex*: bool ## R8 atlas (alpha shader)
+    internalKerning*: seq[tuple[first, second, amount: int]]
+      ## BMFont kerning pairs, sorted by (first, second); amount is
+      ## added to the advance between the two codepoints at baseSize
 
   Camera3D* = object
     position*, target*, up*: Vector3

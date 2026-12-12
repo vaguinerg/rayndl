@@ -16,7 +16,11 @@ proc shade(color: Color, f: float32): Color =
 
 proc tri3d(a, b, c: Vector3, color: Color) =
   batchBegin(pkTri, depth = true)
-  vert3d(a, color); vert3d(b, color); vert3d(c, color)
+  # Face normal as vertexNormal, so custom lighting shaders
+  # (basic_lighting's DrawCube/DrawPlane) shade these primitives.
+  let n = normalize(cross(b - a, c - a))
+  vert3d(a, color, vec2(0, 0), n); vert3d(b, color, vec2(0, 0), n)
+  vert3d(c, color, vec2(0, 0), n)
 proc quad3d(a, b, c, d: Vector3, color: Color) =
   tri3d(a, b, c, color); tri3d(a, c, d, color)
 proc line3d(a, b: Vector3, color: Color) =
@@ -438,6 +442,7 @@ proc DrawBillboardPro*(camera: Camera3D, texture: Texture2D,
   ## Billboard defined by source rectangle and rotation (degrees,
   ## around the view axis through position). Same construction as
   ## raylib: right vector from the camera view matrix, up as given.
+  let texture = resolveTexture(texture)
   if texture.internalTex == nil or texture.width == 0 or
      texture.height == 0:
     return

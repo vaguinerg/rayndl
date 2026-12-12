@@ -7,10 +7,19 @@
 ## fixed light direction (0.35, 0.85, 0.4) normalized, ambient 0.45,
 ## diffuse 0.55. The result multiplies material diffuse color, vertex
 ## color (if any), the DrawModel tint and the diffuse texture. This
-## gives raylib-like solid shading without custom shaders; specular /
-## normal / roughness maps are stored in the material but do not
-## affect the default rendering (a custom shader, via Material.shaderId,
-## is the coordinator's integration point).
+## gives raylib-like solid shading without custom shaders. When a
+## material carries a custom shader (Material.shaderId, raylib's
+## material.shader), DrawMesh/DrawModel/DrawMeshInstanced activate
+## it instead: material maps bind to its samplers by name
+## (texture0/albedoMap/diffuseMap = diffuse, texture1/mraMap =
+## metalness, normalMap, emissiveMap, ...; an unnamed map claims
+## the first free sampler slot), the vertex attributes
+## (vertexPosition/Normal/Tangent/TexCoord2/BoneIds/BoneWeights/
+## instanceTransform) and the auto uniforms (mvp, matModel,
+## matNormal, matView, matProjection, colDiffuse, boneMatrices)
+## are fed per draw, and CPU lighting is skipped. A
+## BeginShaderMode shader takes precedence over the material
+## shader, as in raylib.
 ##
 ## Differences from raylib's C structs, by design:
 ## - Mesh arrays are `seq[...]` (vertices/texcoords/normals/... are
@@ -33,7 +42,7 @@
 ## IQM (Inter-Quake Model v2), VOX (MagicaVoxel, incl. scene graph)
 ## and M3D (Model3D ASCII and binary, incl. zlib-compressed).
 
-import std/[base64, json, math, os, strformat, strutils, tables]
+import std/[base64, json, math, os, sequtils, strformat, strutils, tables]
 import ./types
 import ./backend
 import ./images
@@ -279,21 +288,41 @@ proc xformNormal(m: Matrix, n: Vector3): Vector3 =
 
 proc buildPoseFromParents(bones: seq[BoneInfo],
                           pose: var seq[Transform]) =
-  ## Local TRS -> global TRS, in place (raylib BuildPoseFromParentJoints).
-  ## Bones must be ordered parent-before-child, as in raylib files.
-  for i in 0 ..< bones.len:
-    let parent = bones[i].parent
-    if parent >= 0 and parent < i:
-      let p = pose[parent]
-      pose[i].rotation = quatNormalize(quatMul(p.rotation,
-                                               pose[i].rotation))
-      pose[i].translation = quatRotate(p.rotation,
-          vec3(pose[i].translation.x * p.scale.x,
-               pose[i].translation.y * p.scale.y,
-               pose[i].translation.z * p.scale.z)) + p.translation
-      pose[i].scale = vec3(pose[i].scale.x * p.scale.x,
-                           pose[i].scale.y * p.scale.y,
-                           pose[i].scale.z * p.scale.z)
+  ## Local TRS -> global TRS, in place (raylib
+  ## BuildPoseFromParentJoints). Bones are NOT assumed ordered
+  ## parent-before-child: glTF skin joint lists routinely put a
+  ## child before its parent (robot.glb starts 42, 0, 38, ...), so
+  ## resolve in passes until every bone's parent is done; a cycle
+  ## degrades to treating the cyclic bones as roots instead of
+  ## looping forever.
+  let n = min(bones.len, pose.len)
+  var done = newSeq[bool](n)
+  var remaining = n
+  while remaining > 0:
+    var progressed = false
+    for i in 0 ..< n:
+      if done[i]: continue
+      let parent = bones[i].parent
+      if parent >= 0 and parent < n and parent != i and
+         not done[parent]:
+        continue
+      if parent >= 0 and parent < n and parent != i:
+        let p = pose[parent]
+        pose[i].rotation = quatNormalize(quatMul(p.rotation,
+                                                 pose[i].rotation))
+        pose[i].translation = quatRotate(p.rotation,
+            vec3(pose[i].translation.x * p.scale.x,
+                 pose[i].translation.y * p.scale.y,
+                 pose[i].translation.z * p.scale.z)) + p.translation
+        pose[i].scale = vec3(pose[i].scale.x * p.scale.x,
+                             pose[i].scale.y * p.scale.y,
+                             pose[i].scale.z * p.scale.z)
+      done[i] = true
+      dec remaining
+      progressed = true
+    if not progressed:
+      # Parent cycle: leave the rest as local transforms.
+      break
 
 # ------------------------------------------------------------- mesh core
 var nextMeshId: uint32 = 1
@@ -307,6 +336,10 @@ proc UploadMesh*(mesh: var Mesh, dynamic: bool) =
   mesh.internalDynamic = dynamic
   mesh.vaoId = nextMeshId
   inc nextMeshId
+  # So rlEnableVertexArray(mesh.vaoId) recognizes it, as in raylib
+  # where the mesh VAO is a real GL vertex array (lightmap example
+  # binds it to add a texcoords2 attribute buffer).
+  registerVaoId(mesh.vaoId)
   mesh.vboId = newSeq[uint32](MAX_MESH_VERTEX_BUFFERS)
   # Buffer slots follow raylib's shader attribute locations:
   # 0 position, 1 texcoord, 2 normal, 3 color, 4 tangent,
@@ -333,6 +366,7 @@ proc UnloadMesh*(mesh: var Mesh) =
   mesh.vboId.setLen(0)
   mesh.vertexCount = 0
   mesh.triangleCount = 0
+  unregisterVaoId(mesh.vaoId)
   mesh.vaoId = 0
 
 proc meshVertex(mesh: Mesh, i: int, animated: bool): Vector3 =
@@ -868,33 +902,57 @@ proc scaleColor(c: Color, f: float32): Color =
 type DrawMode = enum dmSolid, dmWires, dmPoints
 
 proc drawMeshInternal(mesh: Mesh, material: Material, transform: Matrix,
-                      tint: Color, mode: DrawMode) =
+                      tint: Color, mode: DrawMode,
+                      instanced: bool = false) =
   if mesh.vertexCount == 0 or mesh.vertices.len == 0: return
   let diffuse = if material.maps.len > MATERIAL_MAP_DIFFUSE.ord:
       material.maps[MATERIAL_MAP_DIFFUSE.ord]
     else:
       MaterialMap(color: WHITE)
   let baseColor = mulColor(diffuse.color, tint)
-  let tex = diffuse.texture
-  let useTex = mode == dmSolid and tex.internalTex != nil
+  let tex = resolveTexture(diffuse.texture)
+  # Material shader (raylib material.shader): activated for the
+  # draw unless a BeginShaderMode shader is active, which wins.
+  let materialShader =
+    if material.shaderId > 0:
+      shaderById.getOrDefault(material.shaderId.uint32)
+    else:
+      nil
+  let effectiveShader =
+    if activeShader != nil: activeShader else: materialShader
+  let useTex = mode == dmSolid and
+    (tex.internalTex != nil or effectiveShader != nil)
   let animated = mesh.animVertices.len >= mesh.vertexCount * 3 and
                  mesh.boneWeights.len > 0
+  var gpuSkinning = false
+  if effectiveShader != nil and mesh.boneMatrices.len > 0:
+    for au in effectiveShader.autoUniforms:
+      if au.kind == 6: gpuSkinning = true
   # Pre-transform positions/normals once per draw.
   var pos = newSeq[Vector3](mesh.vertexCount)
   var nor = newSeq[Vector3](mesh.vertexCount)
+  var rawNor = newSeq[Vector3](mesh.vertexCount)
   for i in 0 ..< mesh.vertexCount:
     pos[i] = xformPoint(transform, meshVertex(mesh, i, animated))
     if animated and mesh.animNormals.len >= mesh.vertexCount * 3:
-      nor[i] = xformNormal(transform,
-        vec3(mesh.animNormals[i * 3], mesh.animNormals[i * 3 + 1],
-             mesh.animNormals[i * 3 + 2]))
+      rawNor[i] = vec3(mesh.animNormals[i * 3],
+                       mesh.animNormals[i * 3 + 1],
+                       mesh.animNormals[i * 3 + 2])
     elif mesh.normals.len >= mesh.vertexCount * 3:
-      nor[i] = xformNormal(transform,
-        vec3(mesh.normals[i * 3], mesh.normals[i * 3 + 1],
-             mesh.normals[i * 3 + 2]))
+      rawNor[i] = vec3(mesh.normals[i * 3], mesh.normals[i * 3 + 1],
+                       mesh.normals[i * 3 + 2])
     else:
-      nor[i] = vec3(0, 1, 0)
+      rawNor[i] = vec3(0, 1, 0)
+    nor[i] = xformNormal(transform, rawNor[i])
   proc vertColor(i: int): Color =
+    if effectiveShader != nil and mode == dmSolid:
+      # The shader does its own lighting; vertexColor is the raw
+      # vertex color and colDiffuse carries diffuse*tint.
+      if mesh.colors.len >= mesh.vertexCount * 4:
+        return Color(r: mesh.colors[i * 4], g: mesh.colors[i * 4 + 1],
+                     b: mesh.colors[i * 4 + 2],
+                     a: mesh.colors[i * 4 + 3])
+      return WHITE
     var c = baseColor
     if mesh.colors.len >= mesh.vertexCount * 4:
       c = mulColor(c, Color(r: mesh.colors[i * 4],
@@ -909,59 +967,146 @@ proc drawMeshInternal(mesh: Mesh, material: Material, transform: Matrix,
       vec2(mesh.texcoords[i * 2], mesh.texcoords[i * 2 + 1])
     else:
       vec2(0, 0)
+  proc attrsOf(i: int): VertAttrs =
+    result.modelPos = meshVertex(mesh, i, animated and not gpuSkinning)
+    result.hasModelPos = true
+    result.normal = rawNor[i]
+    if mesh.tangents.len >= mesh.vertexCount * 4:
+      result.tangent = vec4(mesh.tangents[i * 4],
+                            mesh.tangents[i * 4 + 1],
+                            mesh.tangents[i * 4 + 2],
+                            mesh.tangents[i * 4 + 3])
+    if mesh.texcoords2.len >= mesh.vertexCount * 2:
+      result.uv2 = vec2(mesh.texcoords2[i * 2],
+                        mesh.texcoords2[i * 2 + 1])
+    if mesh.boneIds.len >= mesh.vertexCount * 4:
+      for k in 0 ..< 4:
+        result.boneIds[k] = mesh.boneIds[i * 4 + k].float32
+    if mesh.boneWeights.len >= mesh.vertexCount * 4:
+      for k in 0 ..< 4:
+        result.boneWeights[k] = mesh.boneWeights[i * 4 + k]
+    result.instance = matToArray(transform)
+    result.hasInstance = true
   proc triIndex(t, k: int): int =
     if mesh.indices.len > 0: mesh.indices[t * 3 + k].int else: t * 3 + k
+  # Batch state: material shader + map bindings + auto uniforms.
+  runBeforeBatchHook()
+  var st = BatchState(
+    prim: if mode == dmSolid: pkTri else: pkLine,
+    texKind: if useTex: tkColor else: tkNone,
+    tex: if useTex: tex.internalTex else: nil,
+    sampler: if useTex: tex.internalSampler else: nil,
+    depthTest: true, depthWrite: true,
+    scissor: if scissorStack.len > 0: scissorStack[^1]
+             else: [-1, -1, -1, -1],
+    shader: materialShader, useShaderOverride: materialShader != nil,
+    hasAuto: effectiveShader != nil,
+    colDiffuse: [baseColor.r.float32 / 255, baseColor.g.float32 / 255,
+                 baseColor.b.float32 / 255, baseColor.a.float32 / 255],
+    hasColDiffuse: effectiveShader != nil)
+  if effectiveShader != nil:
+    let t = curTarget()
+    let aspect = t.w.float32 / max(t.h, 1).float32
+    if instanced:
+      # raylib DrawMeshInstanced: mvp = proj*view, the instance
+      # transform arrives as the instanceTransform attribute.
+      st.autoMvp = viewProj
+      st.autoModel = identityMat()
+      st.autoNormal = identityMat()
+    else:
+      st.autoMvp = mulMat(viewProj, matToArray(transform))
+      st.autoModel = matToArray(transform)
+      let inv = matToArray(matInvert(transform))
+      for col in 0 ..< 4:
+        for row in 0 ..< 4:
+          st.autoNormal[col * 4 + row] = inv[row * 4 + col]
+    st.autoView = viewMatrix(cam3d)
+    st.autoProj = projMatrix(cam3d, aspect)
+    if gpuSkinning:
+      for bm in mesh.boneMatrices:
+        st.boneMatrices.add matToArray(bm)
+    # Material maps -> sampler slots (diffuse is slot 0, the drawn
+    # texture; the rest bind by the shader's sampler names).
+    var extra = effectiveShader.extraTextures
+    proc bindSlot(slot: int, mapTex: Texture2D) =
+      extra.keepItIf(not (it.slot == slot and not it.vertex))
+      extra.add ShaderTexBinding(slot: slot, vertex: false,
+        tex: mapTex.internalTex, sampler: mapTex.internalSampler)
+    for mapType in 0 ..< min(material.maps.len, MAX_MATERIAL_MAPS):
+      let mapTex = resolveTexture(material.maps[mapType].texture)
+      if mapTex.internalTex == nil: continue
+      let slot = effectiveShader.mapSlots[mapType]
+      if slot > 0:
+        bindSlot(slot, mapTex)
+      elif slot < 0 and effectiveShader == materialShader:
+        # No sampler named for this map (simple_mask's `mask`):
+        # claim the first unbound fragment slot above 0.
+        for cand in effectiveShader.fragSamplerSlots:
+          if cand <= 0: continue
+          var claimed = false
+          for e in extra:
+            if e.slot == cand and not e.vertex:
+              claimed = true; break
+          if not claimed:
+            bindSlot(cand, mapTex)
+            break
+    st.extraTex = extra
+    st.useExtraTex = true
+  batchBeginEx(st)
   case mode
   of dmSolid:
-    if useTex:
-      batchBegin(pkTri, tkColor, tex.internalTex, tex.internalSampler,
-                 depth = true)
-    else:
-      batchBegin(pkTri, depth = true)
     for t in 0 ..< mesh.triangleCount:
       for k in 0 ..< 3:
         let i = triIndex(t, k)
         if i < mesh.vertexCount:
-          vert3d(pos[i], vertColor(i), uvOf(i))
+          vert3dEx(pos[i], vertColor(i), uvOf(i), attrsOf(i))
   of dmWires:
-    batchBegin(pkLine, depth = true)
     for t in 0 ..< mesh.triangleCount:
       let idx = [triIndex(t, 0), triIndex(t, 1), triIndex(t, 2)]
       if idx[0] >= mesh.vertexCount or idx[1] >= mesh.vertexCount or
          idx[2] >= mesh.vertexCount:
         continue
       for (a, b) in [(0, 1), (1, 2), (2, 0)]:
-        vert3d(pos[idx[a]], vertColor(idx[a]))
-        vert3d(pos[idx[b]], vertColor(idx[b]))
+        vert3dEx(pos[idx[a]], vertColor(idx[a]), uvOf(idx[a]),
+                 attrsOf(idx[a]))
+        vert3dEx(pos[idx[b]], vertColor(idx[b]), uvOf(idx[b]),
+                 attrsOf(idx[b]))
   of dmPoints:
     # Points as small crosses (fixed world size, like DrawPoint3D).
-    batchBegin(pkLine, depth = true)
     let s = 0.02'f32
     for i in 0 ..< mesh.vertexCount:
       let c = vertColor(i)
-      vert3d(pos[i] - vec3(s, 0, 0), c)
-      vert3d(pos[i] + vec3(s, 0, 0), c)
-      vert3d(pos[i] - vec3(0, s, 0), c)
-      vert3d(pos[i] + vec3(0, s, 0), c)
-      vert3d(pos[i] - vec3(0, 0, s), c)
-      vert3d(pos[i] + vec3(0, 0, s), c)
+      let at = attrsOf(i)
+      vert3dEx(pos[i] - vec3(s, 0, 0), c, uvOf(i), at)
+      vert3dEx(pos[i] + vec3(s, 0, 0), c, uvOf(i), at)
+      vert3dEx(pos[i] - vec3(0, s, 0), c, uvOf(i), at)
+      vert3dEx(pos[i] + vec3(0, s, 0), c, uvOf(i), at)
+      vert3dEx(pos[i] - vec3(0, 0, s), c, uvOf(i), at)
+      vert3dEx(pos[i] + vec3(0, 0, s), c, uvOf(i), at)
 
 proc DrawMesh*(mesh: Mesh, material: Material, transform: Matrix) =
-  ## Draw a 3d mesh with material and transform.
+  ## Draw a 3d mesh with material and transform. The material
+  ## shader (material.shaderId) is activated for the draw, with
+  ## material maps bound to its samplers; a BeginShaderMode shader
+  ## takes precedence, as in raylib.
   drawMeshInternal(mesh, material, transform, WHITE, dmSolid)
 
 proc DrawMeshInstanced*(mesh: Mesh, material: Material,
                         transforms: openArray[Matrix]) =
   ## Draw multiple mesh instances with material and different
   ## transforms. (raylib takes a pointer + count; here an openArray.
-  ## An overload with an explicit count is provided below.)
+  ## An overload with an explicit count is provided below.) Each
+  ## instance transform is also fed as the instanceTransform
+  ## vertex attribute, and mvp is proj*view (raylib semantics).
   for t in transforms:
-    drawMeshInternal(mesh, material, t, WHITE, dmSolid)
+    drawMeshInternal(mesh, material, t, WHITE, dmSolid,
+                     instanced = true)
 
 proc DrawMeshInstanced*(mesh: Mesh, material: Material,
                         transforms: openArray[Matrix], instances: int) =
   for i in 0 ..< min(instances, transforms.len):
-    drawMeshInternal(mesh, material, transforms[i], WHITE, dmSolid)
+    drawMeshInternal(mesh, material, transforms[i], WHITE, dmSolid,
+                     instanced = true)
 
 proc UpdateMeshBuffer*(mesh: var Mesh, index: int, data: pointer,
                        dataSize, offset: int) =
@@ -1766,7 +1911,11 @@ proc loadObj(fileName: string): Model =
   syncModelCounts(result)
 
 # ------------------------------------------------------------------- glTF
-type GltfData = object
+# ref object on purpose: the binary buffer is megabytes, and Nim
+# seq assignment is a deep copy — a value GltfData (or a
+# `let buf = g.buffers[i]`) copies the whole GLB buffer on every
+# accessor read, which made robot.glb animations take >45 s.
+type GltfData = ref object
   root: JsonNode
   buffers: seq[seq[uint8]]
   baseDir: string
@@ -1779,8 +1928,20 @@ proc jget(node: JsonNode, key: string): JsonNode =
   else:
     nil
 proc jarr(node: JsonNode, key: string): seq[JsonNode] =
+  ## Copy of the element list — fine for small arrays (nodes,
+  ## materials); use jcount/jat for accessors/bufferViews, which
+  ## number in the thousands and are read per accessor.
   let n = jget(node, key)
   if n != nil and n.kind == JArray: n.elems else: @[]
+proc jcount(node: JsonNode, key: string): int =
+  let n = jget(node, key)
+  if n != nil and n.kind == JArray: n.elems.len else: 0
+proc jat(node: JsonNode, key: string, i: int): JsonNode =
+  let n = jget(node, key)
+  if n != nil and n.kind == JArray and i >= 0 and i < n.elems.len:
+    n.elems[i]
+  else:
+    nil
 proc jint(node: JsonNode, key: string, default: int = 0): int =
   let n = jget(node, key)
   if n != nil and n.kind in {JInt, JFloat}: n.getInt else: default
@@ -1824,6 +1985,7 @@ proc decodeDataUri(uri: string): seq[uint8] =
 proc decodeUrl(s: string): string
 
 proc loadGltfData(fileName: string): GltfData =
+  result = GltfData()
   result.baseDir = fileName.parentDir
   let data = readFileBytes(fileName)
   if data.len == 0:
@@ -1902,9 +2064,9 @@ proc gltfTypeComponents(typeName: string): int =
 
 proc gltfReadAccessor(g: GltfData, accessorIdx: int): seq[float32] =
   ## Read an accessor as floats (normalized integers converted).
-  let accessors = jarr(g.root, "accessors")
-  if accessorIdx < 0 or accessorIdx >= accessors.len: return @[]
-  let acc = accessors[accessorIdx]
+  if accessorIdx < 0 or accessorIdx >= jcount(g.root, "accessors"):
+    return @[]
+  let acc = jat(g.root, "accessors", accessorIdx)
   let componentType = jint(acc, "componentType")
   let count = jint(acc, "count")
   let comps = gltfTypeComponents(jstr(acc, "type"))
@@ -1912,13 +2074,14 @@ proc gltfReadAccessor(g: GltfData, accessorIdx: int): seq[float32] =
                    jget(acc, "normalized").getBool
   if comps == 0 or count == 0: return @[]
   result = newSeq[float32](count * comps)
-  let bufferViews = jarr(g.root, "bufferViews")
   let bvIdx = jint(acc, "bufferView", -1)
-  if bvIdx >= 0 and bvIdx < bufferViews.len:
-    let bv = bufferViews[bvIdx]
+  if bvIdx >= 0 and bvIdx < jcount(g.root, "bufferViews"):
+    let bv = jat(g.root, "bufferViews", bvIdx)
     let bufferIdx = jint(bv, "buffer")
     if bufferIdx >= 0 and bufferIdx < g.buffers.len:
-      let buf = g.buffers[bufferIdx]
+      # Template, not `let`: binding the seq would deep-copy the
+      # whole binary buffer on every accessor read.
+      template buf: untyped = g.buffers[bufferIdx]
       let compSize = gltfComponentSize(componentType)
       let stride = jint(bv, "byteStride", comps * compSize)
       let base = jint(bv, "byteOffset") + jint(acc, "byteOffset")
@@ -1957,11 +2120,12 @@ proc gltfReadAccessor(g: GltfData, accessorIdx: int): seq[float32] =
       proc readSparsePart(part: JsonNode, compType, comps: int):
           seq[float32] =
         let bvIdx2 = jint(part, "bufferView", -1)
-        if bvIdx2 < 0 or bvIdx2 >= bufferViews.len: return @[]
-        let bv = bufferViews[bvIdx2]
+        if bvIdx2 < 0 or bvIdx2 >= jcount(g.root, "bufferViews"):
+          return @[]
+        let bv = jat(g.root, "bufferViews", bvIdx2)
         let bufferIdx = jint(bv, "buffer")
         if bufferIdx < 0 or bufferIdx >= g.buffers.len: return @[]
-        let buf = g.buffers[bufferIdx]
+        template buf: untyped = g.buffers[bufferIdx]
         let compSize = gltfComponentSize(compType)
         let base = jint(bv, "byteOffset") + jint(part, "byteOffset")
         result = newSeq[float32](sparseCount * comps)
@@ -2012,14 +2176,13 @@ proc gltfTexture(g: var GltfData, textureIdx: int): Texture2D =
     img = LoadImage(g.baseDir / decodeUrl(uri))
   else:
     let bvIdx = jint(image, "bufferView", -1)
-    let bufferViews = jarr(g.root, "bufferViews")
-    if bvIdx >= 0 and bvIdx < bufferViews.len:
-      let bv = bufferViews[bvIdx]
+    if bvIdx >= 0 and bvIdx < jcount(g.root, "bufferViews"):
+      let bv = jat(g.root, "bufferViews", bvIdx)
       let bufferIdx = jint(bv, "buffer")
       if bufferIdx >= 0 and bufferIdx < g.buffers.len:
         let start = jint(bv, "byteOffset")
         let length = jint(bv, "byteLength")
-        let buf = g.buffers[bufferIdx]
+        template buf: untyped = g.buffers[bufferIdx]
         if start >= 0 and length > 0 and start + length <= buf.len:
           img = LoadImageFromMemory(".png", buf[start ..< start + length])
   if img.width > 0:
@@ -2335,10 +2498,19 @@ proc loadGltfAnimations(fileName: string): seq[ModelAnimation] =
       of "rotation": channels[boneIdx].rotation = samplerIdx
       of "scale": channels[boneIdx].scale = samplerIdx
       else: continue
-      let times = gltfReadAccessor(g, jint(samplers[samplerIdx],
-                                           "input", -1))
-      if times.len > 0:
-        duration = max(duration, times[^1])
+      # Duration from the input accessor's declared max (glTF
+      # requires min/max on animation inputs); reading every
+      # channel's times here doubled the accessor work.
+      let inputAcc = jat(g.root, "accessors",
+                         jint(samplers[samplerIdx], "input", -1))
+      let maxVals = jfloats(jget(inputAcc, "max"))
+      if maxVals.len > 0:
+        duration = max(duration, maxVals[0])
+      else:
+        let times = gltfReadAccessor(g, jint(samplers[samplerIdx],
+                                             "input", -1))
+        if times.len > 0:
+          duration = max(duration, times[^1])
     const AnimDelayMs = 17.0'f32 # ~60 fps, as in raylib
     anim.frameCount = int(duration * 1000.0'f32 / AnimDelayMs) + 1
     # Cache sampler data.
@@ -2401,22 +2573,27 @@ proc loadGltfAnimations(fileName: string): seq[ModelAnimation] =
       result = newSeq[float32](comps)
       for c in 0 ..< comps:
         result[c] = v0[c] + (v1[c] - v0[c]) * t
+    # Node base transforms, parsed once per animation instead of
+    # per bone per frame.
+    var basePose = newSeq[Transform](bones.len)
+    for boneIdx, joint in joints:
+      let node = if joint >= 0 and joint < nodes.len: nodes[joint]
+                 else: nil
+      let t0 = jfloats(jget(node, "translation"))
+      let r0 = jfloats(jget(node, "rotation"))
+      let s0 = jfloats(jget(node, "scale"))
+      basePose[boneIdx] = Transform(
+        translation: if t0.len == 3: vec3(t0[0], t0[1], t0[2])
+                     else: vec3(0, 0, 0),
+        rotation: if r0.len == 4: vec4(r0[0], r0[1], r0[2], r0[3])
+                  else: vec4(0, 0, 0, 1),
+        scale: if s0.len == 3: vec3(s0[0], s0[1], s0[2])
+               else: vec3(1, 1, 1))
     for frame in 0 ..< anim.frameCount:
       let time = frame.float32 * AnimDelayMs / 1000.0'f32
       var pose = newSeq[Transform](bones.len)
-      for boneIdx, joint in joints:
-        let node = if joint >= 0 and joint < nodes.len: nodes[joint]
-                   else: nil
-        let t0 = jfloats(jget(node, "translation"))
-        let r0 = jfloats(jget(node, "rotation"))
-        let s0 = jfloats(jget(node, "scale"))
-        var tr = Transform(
-          translation: if t0.len == 3: vec3(t0[0], t0[1], t0[2])
-                       else: vec3(0, 0, 0),
-          rotation: if r0.len == 4: vec4(r0[0], r0[1], r0[2], r0[3])
-                    else: vec4(0, 0, 0, 1),
-          scale: if s0.len == 3: vec3(s0[0], s0[1], s0[2])
-                 else: vec3(1, 1, 1))
+      for boneIdx in 0 ..< joints.len:
+        var tr = basePose[boneIdx]
         let ch = channels[boneIdx]
         if ch.translation >= 0:
           let v = sampleAt(samplerData[ch.translation], time, 3, false)
@@ -2539,7 +2716,15 @@ proc loadIqm(fileName: string): Model =
     finalizeMesh(mesh)
     result.meshes.add mesh
     var mat = LoadMaterialDefault()
-    if materialName.len > 0:
+    if materialName.len > 0 and
+       (fileExists(baseDir / materialName) or
+        fileExists(materialName) or
+        fileExists(baseDir / materialName.extractFilename)):
+      # The IQM material field is a material *name*, not always a
+      # texture path (guy.iqm: "Materialcube", no such file; the
+      # example assigns guytex.png itself). raylib blindly tries
+      # LoadTexture(basePath/material) and logs a failure; only
+      # load when the file is really there.
       mat.maps[MATERIAL_MAP_ALBEDO.ord].texture =
         loadTextureRelative(baseDir, materialName)
     result.materials.add mat
@@ -2572,11 +2757,6 @@ proc loadIqmAnimations(fileName: string): seq[ModelAnimation] =
   let iqm = parseIqm(fileName)
   if not iqm.ok or iqm.numAnims == 0: return @[]
   let d = iqm.data
-  var bones: seq[BoneInfo]
-  for i in 0 ..< iqm.numJoints:
-    let off = iqm.ofsJoints + i * 48
-    bones.add BoneInfo(name: iqmText(iqm, u32At(d, off).int),
-                       parent: i32At(d, off + 4).int)
   # Poses: parent, mask, channeloffset[10], channelscale[10].
   type Pose = object
     parent, mask: int
@@ -2591,6 +2771,19 @@ proc loadIqmAnimations(fileName: string): seq[ModelAnimation] =
       pose.offset[c] = f32At(d, off + 8 + c * 4)
       pose.scale[c] = f32At(d, off + 48 + c * 4)
     poses.add pose
+  # Bones come from the poses, not the joints (raylib
+  # LoadModelAnimationsIQM: boneCount = num_poses, parent from the
+  # pose). Animation-only files like guyanim.iqm have num_joints
+  # = 0 with 14 poses; taking bones from the joints gave
+  # boneCount 0 and empty framePoses. Joint names are copied when
+  # the skeleton is in the same file, else raylib's placeholder.
+  var bones: seq[BoneInfo]
+  for i in 0 ..< poses.len:
+    let name = if i < iqm.numJoints:
+        iqmText(iqm, u32At(d, iqm.ofsJoints + i * 48).int)
+      else:
+        "ANIMJOINTNAME"
+    bones.add BoneInfo(name: name, parent: poses[i].parent)
   for a in 0 ..< iqm.numAnims:
     let off = iqm.ofsAnims + a * 20
     var anim: ModelAnimation
@@ -2604,7 +2797,7 @@ proc loadIqmAnimations(fileName: string): seq[ModelAnimation] =
       var channel = 0
       let frameOff = iqm.ofsFrames +
                      (firstFrame + frame) * iqm.numFrameChannels * 2
-      for i in 0 ..< min(poses.len, bones.len):
+      for i in 0 ..< poses.len:
         var values: array[10, float32]
         for c in 0 ..< 10:
           values[c] = poses[i].offset[c]

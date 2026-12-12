@@ -5,9 +5,14 @@
 ##   falling back to SDL's default if the forced one fails.
 ## - Optional Vulkan features disabled (the Galaxy A17's Mali-G68 does
 ##   not support shaderClipDistance, which SDL requires by default).
-## - Custom batching: vertices (clip pos + color + uv) accumulated on
-##   the CPU during the frame and uploaded at once in EndDrawing; 2D/3D
-##   projection on the CPU, a real depth buffer in 3D mode.
+## - Custom batching: vertices accumulated on the CPU during the
+##   frame and uploaded at once in EndDrawing; 2D/3D projection on
+##   the CPU, a real depth buffer in 3D mode. Each vertex also
+##   carries the raylib vertex attributes (model-space position,
+##   normal, tangent, second UV set, bone ids/weights and the
+##   instance transform) so custom vertex shaders see real data;
+##   pipelines only declare the attributes the active vertex
+##   shader actually inputs (CustomShader.attribMask).
 ## - The screen is rendered to an offscreen texture and then blitted
 ##   to the swapchain: one blit per frame, in exchange for reliable
 ##   TakeScreenshot/LoadImageFromScreen on any driver.
@@ -23,16 +28,43 @@ import ./shaders
 
 type
   Vert* = object
+    ## One batched vertex. Attribute locations: 0 clip position,
+    ## 1 color, 2 uv, 3 uv2 (xy) + padding, 4 model position,
+    ## 5 normal, 6 tangent, 7 bone ids, 8 bone weights,
+    ## 9..12 instance transform columns.
     x*, y*, z*, w*: cfloat   ## position in clip space
     r*, g*, b*, a*: cfloat
-    u*, v*: cfloat
+    u*, v*, u2*, v2*: cfloat
+    mx*, my*, mz*, mw*: cfloat ## model-space position (vertexPosition)
+    nx*, ny*, nz*, nw*: cfloat ## normal (vertexNormal)
+    tx*, ty*, tz*, tw*: cfloat ## tangent (vertexTangent)
+    bix*, biy*, biz*, biw*: cfloat ## bone ids (vertexBoneIds)
+    bwx*, bwy*, bwz*, bww*: cfloat ## bone weights (vertexBoneWeights)
+    i0x*, i0y*, i0z*, i0w*: cfloat ## instanceTransform column 0
+    i1x*, i1y*, i1z*, i1w*: cfloat
+    i2x*, i2y*, i2z*, i2w*: cfloat
+    i3x*, i3y*, i3z*, i3w*: cfloat
   PrimKind* = enum pkTri, pkLine
   TexKind* = enum tkNone, tkColor, tkAlpha
   ShaderTexBinding* = object
     ## Extra sampler binding of a custom shader (slot >= 1; slot 0 is
     ## the texture being drawn, as in raylib's texture0).
     slot*: int
+    vertex*: bool ## vertex-stage sampler (texture fetch in the VS)
     tex*, sampler*: pointer
+  AutoUniform* = object
+    ## A uniform raylib itself feeds on every draw (mvp, matModel,
+    ## matNormal, matView, matProjection, colDiffuse). The backend
+    ## patches the per-draw snapshot at `offset`; `manual` records
+    ## that the user set it explicitly, so generic (non-mesh) draws
+    ## do not overwrite their value — mesh draws always do, exactly
+    ## like raylib's DrawMesh.
+    kind*: int   ## 0 mvp, 1 matModel, 2 matNormal, 3 matView,
+                 ## 4 matProjection, 5 colDiffuse, 6 boneMatrices
+    stage*: int  ## 0 vertex, 1 fragment
+    offset*: int ## byte offset in that stage's uniform block
+    count*: int  ## array length (boneMatrices); 1 otherwise
+    manual*: bool
   CustomShader* = ref object
     ## A user shader program (see customshaders.nim). The backend only
     ## needs the SDL_GPUShader handles, the sampler count and a snapshot
@@ -41,6 +73,16 @@ type
     id*: uint32
     vertShader*, fragShader*: pointer ## SDL_GPUShader* (nil = default)
     fragSamplers*: int
+    vertSamplers*: int
+    fragCubeMask*: uint32 ## bit per frag sampler slot: samplerCube
+    vertCubeMask*: uint32
+    attribMask*: uint32   ## vertex attribute locations the VS inputs
+    autoUniforms*: seq[AutoUniform]
+    mapSlots*: array[12, int] ## MATERIAL_MAP_* -> frag sampler slot
+                              ## (-1 = shader has no sampler for it)
+    fragSamplerSlots*: seq[int] ## every frag sampler slot in use
+    vertStorageGlBindings*: seq[int] ## slot -> GLSL layout(binding)
+    fragStorageGlBindings*: seq[int]
     vertUniformSize*, fragUniformSize*: int ## bytes, 0 = no block
     vertUniformData*, fragUniformData*: seq[uint8]
     extraTextures*: seq[ShaderTexBinding]
@@ -65,6 +107,7 @@ type
     shader*: CustomShader        ## nil = default shaders
     vertUniforms*, fragUniforms*: seq[uint8] ## snapshot at draw time
     extraTex*: seq[ShaderTexBinding]
+    vertStorage*, fragStorage*: seq[pointer] ## SSBOs bound at draw time
   GpuAction* = proc(cmdBuf: GPUCommandBuffer) {.closure.}
     ## A raw GPU operation queued between draw segments (rlgl blits,
     ## compute dispatches, buffer/texture updates). It runs inside
@@ -93,6 +136,18 @@ type
     layer*: int
     mip*: int
   Mat4* = array[16, float32] ## column-major
+  RegisteredTexture* = object
+    ## A GPU texture reachable by its public id (see the registry
+    ## comment at textureIdRegistry below).
+    tex*: pointer      ## SDL_GPUTexture*
+    sampler*: pointer  ## SDL_GPUSampler* (may be nil)
+    w*, h*: int
+    gpuFormat*: GPUTextureFormat
+    isDepth*: bool
+    isCube*: bool
+  RegisteredFramebuffer* = object
+    colorTexId*: uint32
+    depthTexId*: uint32
 
 var
   sdlWindow*: Window
@@ -140,6 +195,22 @@ var
     [0x0302, 0x0303, 0x0302, 0x0303, 0x8006, 0x8006]
   activeShader*: CustomShader
   shaderStack*: seq[CustomShader]
+  # Every live user shader by its public id, so Material.shaderId
+  # (models.nim) can activate the material's shader on DrawMesh /
+  # DrawModel like raylib's material.shader. customshaders.nim
+  # registers/unregisters entries.
+  shaderById*: Table[uint32, CustomShader]
+  # Texture units bound through rlgl (rlActiveTextureSlot +
+  # rlEnableTexture), as fragment sampler bindings by unit index.
+  # Merged into every custom-shader draw below explicit
+  # SetShaderValueTexture / material-map bindings, so a texture
+  # bound the rlgl way is visible to DrawModel too, not only to
+  # rlgl's own emit path.
+  externalTexSlots*: seq[ShaderTexBinding]
+  # SSBOs bound through rlBindShaderBuffer, by GLSL layout(binding)
+  # index. Graphics shaders with a storage block get the buffer
+  # whose binding matches (see customshaders.nim).
+  boundStorageBuffers*: Table[int, pointer]
   # VR stereo (see vr.nim): while active, vert2d/vert3d duplicate each
   # primitive into the left/right halves of the current target.
   vrActive*: bool
@@ -164,12 +235,109 @@ var
   samplers: Table[string, pointer]
   shaderVert, shaderColor, shaderTex, shaderAlpha: GPUShader
   dummyTex: GPUTexture ## 1x1 white, fills unbound custom-shader samplers
+  dummyCubeTex: GPUTexture ## 1x1 white cube, for unbound samplerCube
+  dummyStorageBuf: GPUBuffer ## zeroed SSBO for unbound storage blocks
   nextTexId*: uint32 = 1
   screenshotPath*: string
+  # Id registries bridging the raylib-level API and rlgl: in raylib
+  # a Texture.id / RenderTexture.id / Mesh.vaoId IS the GL object,
+  # so code freely mixes them with rlgl calls (rlSetTexture(
+  # font.texture.id), a RenderTexture2D assembled from
+  # rlLoadFramebuffer/rlLoadTexture passed to BeginTextureMode and
+  # DrawTextureRec, rlEnableVertexArray(mesh.vaoId)). rayndl keeps
+  # the GPU pointer in Texture2D.internalTex, which such code never
+  # fills, so every texture/framebuffer/VAO created anywhere in the
+  # library registers its id here and consumers resolve by id when
+  # the pointer is missing.
+  textureIdRegistry: Table[uint32, RegisteredTexture]
+  framebufferIdRegistry: Table[uint32, RegisteredFramebuffer]
+  vaoIdRegistry: Table[uint32, bool]
   screenshotImage*: Image
   screenshotToImage*: bool
   logFile: File
   appTitle = "rayndl"
+
+# ---------------------------------------------------------- id registry
+proc samplerFor*(filter, wrap: int): pointer # forward (below)
+
+proc registerTextureId*(id: uint32, tex, sampler: pointer, w, h: int,
+                        gpuFormat: GPUTextureFormat =
+                          GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+                        isDepth: bool = false, isCube: bool = false) =
+  if id == 0 or tex == nil: return
+  textureIdRegistry[id] = RegisteredTexture(tex: tex, sampler: sampler,
+    w: w, h: h, gpuFormat: gpuFormat, isDepth: isDepth, isCube: isCube)
+
+proc registerTextureId*(texture: Texture2D) =
+  # Preserve format/depth/cube of an existing registration (this
+  # overload is used to refresh the sampler after filter changes).
+  let old = if texture.id in textureIdRegistry:
+              textureIdRegistry[texture.id]
+            else: RegisteredTexture(
+              gpuFormat: GPU_TEXTUREFORMAT_R8G8B8A8_UNORM)
+  registerTextureId(texture.id, texture.internalTex,
+                    texture.internalSampler, texture.width,
+                    texture.height, old.gpuFormat, old.isDepth,
+                    old.isCube)
+
+proc unregisterTextureId*(id: uint32, tex: pointer = nil) =
+  ## Drop the registration; with `tex` given, only when it still
+  ## points at that GPU texture (a recreated texture may have
+  ## re-registered the same id already).
+  if id in textureIdRegistry and
+     (tex == nil or textureIdRegistry[id].tex == tex):
+    textureIdRegistry.del(id)
+
+proc resolveTextureId*(id: uint32): RegisteredTexture =
+  if id != 0 and id in textureIdRegistry:
+    textureIdRegistry[id]
+  else:
+    RegisteredTexture()
+
+proc resolveTexture*(texture: Texture2D): Texture2D =
+  ## Fill internalTex/internalSampler (and missing dimensions) from
+  ## the id registry. This is what makes a Texture2D assembled by
+  ## hand from an rlgl texture id — the raylib idiom — drawable.
+  result = texture
+  if result.internalTex == nil and result.id != 0:
+    let reg = resolveTextureId(result.id)
+    if reg.tex != nil:
+      result.internalTex = reg.tex
+      if result.internalSampler == nil:
+        result.internalSampler = reg.sampler
+      if result.internalSampler == nil and ready:
+        result.internalSampler = samplerFor(result.internalFilter,
+                                            result.internalWrap)
+      if result.width <= 0: result.width = reg.w
+      if result.height <= 0: result.height = reg.h
+
+proc registerFramebufferId*(id, colorTexId, depthTexId: uint32) =
+  if id == 0: return
+  framebufferIdRegistry[id] = RegisteredFramebuffer(
+    colorTexId: colorTexId, depthTexId: depthTexId)
+
+proc unregisterFramebufferId*(id: uint32) =
+  framebufferIdRegistry.del(id)
+
+proc resolveFramebufferId*(id: uint32): RegisteredFramebuffer =
+  if id != 0 and id in framebufferIdRegistry:
+    framebufferIdRegistry[id]
+  else:
+    RegisteredFramebuffer()
+
+proc registerVaoId*(id: uint32) =
+  if id != 0: vaoIdRegistry[id] = true
+
+proc unregisterVaoId*(id: uint32) =
+  vaoIdRegistry.del(id)
+
+proc isRegisteredVaoId*(id: uint32): bool =
+  id != 0 and id in vaoIdRegistry
+
+proc clearIdRegistries*() =
+  textureIdRegistry.clear()
+  framebufferIdRegistry.clear()
+  vaoIdRegistry.clear()
 
 # ------------------------------------------------------------- diagnostics
 proc logMsg*(msg: string) =
@@ -243,10 +411,15 @@ proc supportedShaderFormats*(): uint32 =
 proc createGpuShader*(code: openArray[uint8], format: uint32,
                       fragment: bool, numSamplers,
                       numUniformBuffers: int,
-                      entrypoint = "main"): pointer =
+                      entrypoint = "main",
+                      numStorageBuffers: int = 0): pointer =
   ## Creates one SDL_GPUShader from raw code (SPIR-V/DXIL binary or
   ## MSL source). Returns nil on failure (error logged, not fatal:
-  ## a bad user shader must not kill the app).
+  ## a bad user shader must not kill the app). numStorageBuffers
+  ## must match the storage blocks the shader declares: SDL_GPU
+  ## builds the descriptor layout from these counts, and a shader
+  ## declaring an SSBO the counts do not mention crashes some
+  ## drivers at pipeline creation instead of failing cleanly.
   if device == nil or code.len == 0: return nil
   var info: GPUShaderCreateInfo
   info.codeSize = code.len.csize_t
@@ -256,6 +429,7 @@ proc createGpuShader*(code: openArray[uint8], format: uint32,
   info.stage = if fragment: GPU_SHADERSTAGE_FRAGMENT
                else: GPU_SHADERSTAGE_VERTEX
   info.numSamplers = numSamplers.uint32
+  info.numStorageBuffers = numStorageBuffers.uint32
   info.numUniformBuffers = numUniformBuffers.uint32
   result = cast[pointer](createGPUShader(device, addr info))
   if result == nil:
@@ -359,15 +533,24 @@ proc pipelineFor(cmd: DrawCmd, seg: Segment): GPUGraphicsPipeline =
   if key in pipelines: return pipelines[key]
   var bufDesc = GPUVertexBufferDescription(slot: 0,
     pitch: sizeof(Vert).uint32, inputRate: GPU_VERTEXINPUTRATE_VERTEX)
-  var attrs = [
-    GPUVertexAttribute(location: 0, bufferSlot: 0,
-      format: GPU_VERTEXELEMENTFORMAT_FLOAT4, offset: 0),
-    GPUVertexAttribute(location: 1, bufferSlot: 0,
-      format: GPU_VERTEXELEMENTFORMAT_FLOAT4,
-      offset: 4 * sizeof(cfloat).uint32),
-    GPUVertexAttribute(location: 2, bufferSlot: 0,
-      format: GPU_VERTEXELEMENTFORMAT_FLOAT2,
-      offset: 8 * sizeof(cfloat).uint32)]
+  # Declare exactly the attribute locations the vertex shader
+  # inputs (the default VS inputs 0, 1, 2). Declaring locations a
+  # shader does not consume is legal on Vulkan but not everywhere
+  # SDL_GPU runs, and the mask keeps pipelines honest per shader.
+  let attribMask = if cmd.shader != nil and
+                      cmd.shader.vertShader != nil and
+                      cmd.shader.attribMask != 0:
+                     cmd.shader.attribMask
+                   else: 0b111'u32
+  const attrOffsets: array[13, int] = [0, 4, 8, 10, 12, 16, 20, 24, 28,
+                                       32, 36, 40, 44]
+  var attrs: seq[GPUVertexAttribute]
+  for loc in 0 .. 12:
+    if (attribMask and (1'u32 shl loc)) != 0:
+      attrs.add GPUVertexAttribute(location: loc.uint32, bufferSlot: 0,
+        format: if loc in {2, 3}: GPU_VERTEXELEMENTFORMAT_FLOAT2
+                else: GPU_VERTEXELEMENTFORMAT_FLOAT4,
+        offset: (attrOffsets[loc] * sizeof(cfloat)).uint32)
   var colorDesc = GPUColorTargetDescription(format: seg.targetFormat)
   let bf = cmd.blendFactors
   colorDesc.blendState = GPUColorTargetBlendState(enableBlend: true,
@@ -399,7 +582,7 @@ proc pipelineFor(cmd: DrawCmd, seg: Segment): GPUGraphicsPipeline =
     numVertexBuffers: 1,
     vertexAttributes:
       cast[ptr UncheckedArray[GPUVertexAttribute]](addr attrs[0]),
-    numVertexAttributes: 3)
+    numVertexAttributes: attrs.len.uint32)
   info.primitiveType = if cmd.prim == pkTri:
       GPU_PRIMITIVETYPE_TRIANGLELIST else: GPU_PRIMITIVETYPE_LINELIST
   # Fill mode stays FILL: wireframe/point mode are emulated with
@@ -627,6 +810,22 @@ proc initBackend*(width, height: int, title: string): bool =
   if dummyTex != nil:
     var white = [255'u8, 255, 255, 255]
     uploadPixels(dummyTex, addr white[0], 1, 1, 4)
+  # A 2D dummy bound to a samplerCube (or no buffer bound to an
+  # SSBO the shader declares) is a descriptor mismatch: some
+  # drivers crash instead of returning a clean error, so unbound
+  # cube samplers / storage blocks get real dummy resources.
+  var cubeInfo = GPUTextureCreateInfo(type: GPU_TEXTURETYPE_CUBE,
+    format: GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+    usage: GPU_TEXTUREUSAGE_SAMPLER.uint32, width: 1, height: 1,
+    layerCountOrDepth: 6, numLevels: 1,
+    sampleCount: GPU_SAMPLECOUNT_1)
+  dummyCubeTex = createGPUTexture(device, addr cubeInfo)
+  var bufInfo = GPUBufferCreateInfo(
+    usage: GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ.uint32 or
+           GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ.uint32 or
+           GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE.uint32,
+    size: 65536)
+  dummyStorageBuf = createGPUBuffer(device, addr bufInfo)
   discard startTextInput(sdlWindow)
   var w, h: cint
   discard getWindowSize(sdlWindow, w, h)
@@ -653,6 +852,13 @@ proc shutdownBackend*() =
   if msaaTex != nil: releaseGPUTexture(device, msaaTex)
   if depthTex != nil: releaseGPUTexture(device, depthTex)
   if dummyTex != nil: releaseGPUTexture(device, dummyTex); dummyTex = nil
+  if dummyCubeTex != nil:
+    releaseGPUTexture(device, dummyCubeTex); dummyCubeTex = nil
+  if dummyStorageBuf != nil:
+    releaseGPUBuffer(device, dummyStorageBuf); dummyStorageBuf = nil
+  shaderById.clear()
+  externalTexSlots.setLen(0)
+  boundStorageBuffers.clear()
   releaseGPUShader(device, shaderVert)
   releaseGPUShader(device, shaderColor)
   releaseGPUShader(device, shaderTex)
@@ -663,6 +869,7 @@ proc shutdownBackend*() =
   releaseWindowFromGPUDevice(device, sdlWindow)
   destroyWindow(sdlWindow)
   destroyGPUDevice(device)
+  clearIdRegistries()
   sdl3.quit()
   ready = false
   logMsg("CloseWindow")
@@ -793,9 +1000,9 @@ proc screenDepthTexture*(): pointer = cast[pointer](depthTex)
 proc flushVrPending*() # forward (defined with the vertex helpers)
 
 type BatchState* = object
-  ## Full draw state for batchBeginEx (rlgl). Zero values are the
-  ## defaults except colorMask (0 means "all", normalized to 0xF)
-  ## and scissor (w < 0 means disabled).
+  ## Full draw state for batchBeginEx (rlgl, models). Zero values
+  ## are the defaults except colorMask (0 means "all", normalized
+  ## to 0xF) and scissor (w < 0 means disabled).
   prim*: PrimKind
   texKind*: TexKind
   tex*: pointer
@@ -810,20 +1017,93 @@ type BatchState* = object
   viewport*: array[4, int]
   extraTex*: seq[ShaderTexBinding] ## empty = shader's own bindings
   useExtraTex*: bool
+  shader*: CustomShader ## material shader (models); only used when
+                        ## useShaderOverride and no BeginShaderMode
+                        ## shader is active (BeginShaderMode wins,
+                        ## as the translated examples rely on)
+  useShaderOverride*: bool
+  hasAuto*: bool        ## auto* matrices are explicit (mesh draw):
+                        ## patch mvp/matModel/matNormal/matView/
+                        ## matProjection unconditionally, like
+                        ## raylib's DrawMesh
+  autoMvp*, autoModel*, autoNormal*, autoView*, autoProj*: Mat4
+  colDiffuse*: array[4, float32]
+  hasColDiffuse*: bool
+  boneMatrices*: seq[Mat4] ## mesh bone matrices (GPU skinning);
+                           ## patched into the boneMatrices uniform
+
+proc patchAutoUniforms(sh: CustomShader, st: BatchState,
+                       vertU, fragU: var seq[uint8]) =
+  ## Feeds the uniforms raylib sets itself (see AutoUniform) into
+  ## this draw's snapshot. Mesh draws pass explicit matrices;
+  ## generic draws get viewProj/identity in 3D mode and identity
+  ## in 2D (vertexPosition is then world/NDC respectively), and
+  ## never overwrite a value the user set explicitly.
+  if sh == nil or sh.autoUniforms.len == 0: return
+  var mats: array[5, Mat4]
+  if st.hasAuto:
+    mats = [st.autoMvp, st.autoModel, st.autoNormal, st.autoView,
+            st.autoProj]
+  elif inMode3d:
+    let t = curTarget()
+    let aspect = t.w.float32 / max(t.h, 1).float32
+    mats = [viewProj, identityMat(), identityMat(),
+            viewMatrix(cam3d), projMatrix(cam3d, aspect)]
+  else:
+    for i in 0 .. 4: mats[i] = identityMat()
+  for au in sh.autoUniforms:
+    let data = if au.stage == 0: addr vertU else: addr fragU
+    if au.kind == 5:
+      if st.hasColDiffuse and au.offset + 16 <= data[].len:
+        copyMem(addr data[][au.offset], unsafeAddr st.colDiffuse[0], 16)
+      continue
+    if au.kind == 6:
+      let n = min(st.boneMatrices.len, max(au.count, 1))
+      for i in 0 ..< n:
+        let off = au.offset + i * 64
+        if off + 64 <= data[].len:
+          copyMem(addr data[][off],
+                  unsafeAddr st.boneMatrices[i][0], 64)
+      continue
+    if not st.hasAuto and au.manual: continue
+    if au.offset + 64 <= data[].len:
+      copyMem(addr data[][au.offset], unsafeAddr mats[au.kind][0], 64)
 
 proc batchBeginEx*(st: BatchState) =
-  ## batchBegin with explicit state (rlgl). Does not run the rlgl
-  ## hook: the caller is rlgl itself, flushing its render batch.
+  ## batchBegin with explicit state (rlgl, models). Does not run
+  ## the rlgl hook: rlgl calls it while flushing its own batch,
+  ## and models calls batchBegin (which runs the hook) first.
   flushVrPending()
   var seg = addr curSegment()
   let bf = if st.blendFactors == [0, 0, 0, 0, 0, 0]:
              blendFactorsForMode(blendMode)
            else: st.blendFactors
   let mask = if st.colorMask == 0: 0xF'u8 else: st.colorMask
-  let sh = activeShader
-  let extra = if st.useExtraTex: st.extraTex
+  let sh = if activeShader != nil: activeShader
+           elif st.useShaderOverride: st.shader
+           else: nil
+  var extra = if st.useExtraTex: st.extraTex
               elif sh != nil: sh.extraTextures
               else: @[]
+  if sh != nil:
+    # rlgl-bound texture units fill sampler slots nothing else
+    # claimed (explicit/material bindings above win).
+    for b in externalTexSlots:
+      if b.slot == 0 and not b.vertex: continue
+      var claimed = false
+      for e in extra:
+        if e.slot == b.slot and e.vertex == b.vertex:
+          claimed = true; break
+      if not claimed: extra.add b
+  var vertU = if sh != nil: sh.vertUniformData else: @[]
+  var fragU = if sh != nil: sh.fragUniformData else: @[]
+  patchAutoUniforms(sh, st, vertU, fragU)
+  var vertStorage, fragStorage: seq[pointer]
+  if sh != nil:
+    for glBinding in sh.vertStorageGlBindings:
+      vertStorage.add boundStorageBuffers.getOrDefault(glBinding)
+    for glBinding in sh.fragStorageGlBindings:
+      fragStorage.add boundStorageBuffers.getOrDefault(glBinding)
   if seg.cmds.len > 0:
     let last = seg.cmds[^1]
     if last.prim == st.prim and last.texKind == st.texKind and
@@ -835,8 +1115,9 @@ proc batchBeginEx*(st: BatchState) =
        last.viewportOn == st.viewportOn and
        last.viewport == st.viewport and last.shader == sh and
        last.extraTex == extra and
-       (sh == nil or (last.vertUniforms == sh.vertUniformData and
-                      last.fragUniforms == sh.fragUniformData)) and
+       last.vertUniforms == vertU and last.fragUniforms == fragU and
+       last.vertStorage == vertStorage and
+       last.fragStorage == fragStorage and
        last.first + last.count == verts.len:
       return
   seg.cmds.add DrawCmd(first: verts.len, count: 0, prim: st.prim,
@@ -846,9 +1127,8 @@ proc batchBeginEx*(st: BatchState) =
     scissorOn: st.scissor[2] >= 0, scissor: st.scissor,
     cullMode: st.cullMode, colorMask: mask,
     viewportOn: st.viewportOn, viewport: st.viewport, shader: sh,
-    vertUniforms: if sh != nil: sh.vertUniformData else: @[],
-    fragUniforms: if sh != nil: sh.fragUniformData else: @[],
-    extraTex: extra)
+    vertUniforms: vertU, fragUniforms: fragU, extraTex: extra,
+    vertStorage: vertStorage, fragStorage: fragStorage)
 
 proc batchBegin*(prim: PrimKind, texKind: TexKind = tkNone,
                  tex: pointer = nil, sampler: pointer = nil,
@@ -883,19 +1163,67 @@ proc requestClear*(color: Color) =
     segments[^1].clearDepth = true
     segments[^1].clearColor = color
 
+type VertAttrs* = object
+  ## The raylib vertex attributes beyond clip/color/uv, for custom
+  ## vertex shaders. Zero values get sensible defaults in
+  ## makeVert: modelPos = clip xyz/w (NDC), normal = +Z (or the
+  ## caller's), tangent = +X with w=1, boneWeights = (1,0,0,0),
+  ## instance = identity.
+  modelPos*: Vector3
+  hasModelPos*: bool
+  normal*: Vector3
+  tangent*: Vector4
+  uv2*: Vector2
+  boneIds*: array[4, float32]
+  boneWeights*: array[4, float32]
+  instance*: Mat4
+  hasInstance*: bool
+
+proc makeVert(clip: array[4, float32], r, g, b, a: float32,
+              uv: Vector2, at: VertAttrs): Vert =
+  let w = if abs(clip[3]) < 1e-9: 1.0'f32 else: clip[3]
+  let mp = if at.hasModelPos: at.modelPos
+           else: vec3(clip[0] / w, clip[1] / w, clip[2] / w)
+  let nor = if at.normal.length > 1e-9: at.normal else: vec3(0, 0, 1)
+  let tan = if at.tangent.x != 0 or at.tangent.y != 0 or
+               at.tangent.z != 0: at.tangent
+            else: vec4(1, 0, 0, 1)
+  let bw = if at.boneWeights == [0'f32, 0, 0, 0]:
+             [1'f32, 0, 0, 0] else: at.boneWeights
+  let inst = if at.hasInstance: at.instance else: identityMat()
+  Vert(x: clip[0], y: clip[1], z: clip[2], w: clip[3],
+    r: r, g: g, b: b, a: a, u: uv.x, v: uv.y,
+    u2: at.uv2.x, v2: at.uv2.y,
+    mx: mp.x, my: mp.y, mz: mp.z, mw: 1,
+    nx: nor.x, ny: nor.y, nz: nor.z, nw: 0,
+    tx: tan.x, ty: tan.y, tz: tan.z, tw: tan.w,
+    bix: at.boneIds[0], biy: at.boneIds[1],
+    biz: at.boneIds[2], biw: at.boneIds[3],
+    bwx: bw[0], bwy: bw[1], bwz: bw[2], bww: bw[3],
+    i0x: inst[0], i0y: inst[1], i0z: inst[2], i0w: inst[3],
+    i1x: inst[4], i1y: inst[5], i1z: inst[6], i1w: inst[7],
+    i2x: inst[8], i2y: inst[9], i2z: inst[10], i2w: inst[11],
+    i3x: inst[12], i3y: inst[13], i3z: inst[14], i3w: inst[15])
+
+proc batchVertEx*(clip: array[4, float32], col: Color, uv: Vector2,
+                  at: VertAttrs) =
+  verts.add makeVert(clip, col.r.float32 / 255, col.g.float32 / 255,
+                     col.b.float32 / 255, col.a.float32 / 255, uv, at)
+  segments[^1].cmds[^1].count += 1
+
 proc batchVert*(clip: array[4, float32], col: Color,
                 uv: Vector2 = vec2(0, 0)) =
-  verts.add Vert(x: clip[0], y: clip[1], z: clip[2], w: clip[3],
-    r: col.r.float32 / 255, g: col.g.float32 / 255,
-    b: col.b.float32 / 255, a: col.a.float32 / 255, u: uv.x, v: uv.y)
+  batchVertEx(clip, col, uv, VertAttrs())
+
+proc batchVertFEx*(clip: array[4, float32], r, g, b, a: float32,
+                   uv: Vector2, at: VertAttrs) =
+  verts.add makeVert(clip, r, g, b, a, uv, at)
   segments[^1].cmds[^1].count += 1
 
 proc batchVertF*(clip: array[4, float32], r, g, b, a: float32,
                  uv: Vector2 = vec2(0, 0)) =
   ## batchVert with float color (rlgl rlColor4f / vertex buffers).
-  verts.add Vert(x: clip[0], y: clip[1], z: clip[2], w: clip[3],
-    r: r, g: g, b: b, a: a, u: uv.x, v: uv.y)
-  segments[^1].cmds[^1].count += 1
+  batchVertFEx(clip, r, g, b, a, uv, VertAttrs())
 
 # VR stereo duplication: primitives are buffered until complete
 # (3 verts for triangles, 2 for lines, from the current cmd's prim)
@@ -904,6 +1232,7 @@ type VrPendingVert = object
   clip: array[2, array[4, float32]] ## per eye, before half mapping
   col: Color
   uv: Vector2
+  at: VertAttrs
 var vrPending: seq[VrPendingVert]
 
 proc flushVrPending*() =
@@ -917,10 +1246,12 @@ proc flushVrPending*() =
       # clip space by scaling x and offsetting by half of w.
       clip[0] = clip[0] * 0.5'f32 +
                 (if eye == 0: -0.5'f32 else: 0.5'f32) * clip[3]
-      batchVert(clip, v.col, v.uv)
+      batchVertEx(clip, v.col, v.uv, v.at)
 
-proc vrVert(clipL, clipR: array[4, float32], col: Color, uv: Vector2) =
-  vrPending.add VrPendingVert(clip: [clipL, clipR], col: col, uv: uv)
+proc vrVert(clipL, clipR: array[4, float32], col: Color, uv: Vector2,
+            at: VertAttrs = VertAttrs()) =
+  vrPending.add VrPendingVert(clip: [clipL, clipR], col: col, uv: uv,
+                              at: at)
   let group = if segments.len > 0 and segments[^1].cmds.len > 0 and
                  segments[^1].cmds[^1].prim == pkLine: 2 else: 3
   if vrPending.len >= group: flushVrPending()
@@ -936,16 +1267,28 @@ proc vertScreen*(p: Vector2, col: Color, uv: Vector2 = vec2(0, 0)) =
   ## use it directly.
   batchVert(clip2d(p), col, uv)
 
-proc vert3d*(p: Vector3, col: Color, uv: Vector2 = vec2(0, 0)) =
+proc vert3dEx*(p: Vector3, col: Color, uv: Vector2, at: VertAttrs) =
+  ## vert3d with explicit vertex attributes (models). `p` is the
+  ## world-space position used for the CPU clip transform;
+  ## at.modelPos is what a custom vertex shader sees as
+  ## vertexPosition (the mesh-space position for DrawMesh).
+  var attrs = at
+  if not attrs.hasModelPos:
+    attrs.modelPos = p
+    attrs.hasModelPos = true
   if vrActive:
     let view = viewMatrix(cam3d)
     var clips: array[2, array[4, float32]]
     for eye in 0 .. 1:
       let m = mulMat(vrProj[eye], mulMat(vrViewOffset[eye], view))
       clips[eye] = transformPoint(m, p)
-    vrVert(clips[0], clips[1], col, uv)
+    vrVert(clips[0], clips[1], col, uv, attrs)
   else:
-    batchVert(transformPoint(viewProj, p), col, uv)
+    batchVertEx(transformPoint(viewProj, p), col, uv, attrs)
+
+proc vert3d*(p: Vector3, col: Color, uv: Vector2 = vec2(0, 0),
+             normal: Vector3 = vec3(0, 1, 0)) =
+  vert3dEx(p, col, uv, VertAttrs(normal: normal))
 
 proc tri2d*(a, b, c: Vector2, col: Color) =
   batchBegin(pkTri)
@@ -1216,31 +1559,67 @@ proc endFrame*() =
         if cmd.fragUniforms.len > 0:
           pushGPUFragmentUniformData(cmdBuf, 0,
             unsafeAddr cmd.fragUniforms[0], cmd.fragUniforms.len.uint32)
-        # Bind every sampler the fragment shader declared: slot 0 is
-        # the drawn texture, extra slots come from
-        # SetShaderValueTexture, gaps get a 1x1 white dummy so the
-        # pipeline never sees an unbound sampler.
-        let nSamplers = cmd.shader.fragSamplers
-        if nSamplers > 0:
+        # Bind every sampler the shader declared, per stage:
+        # fragment slot 0 is the drawn texture, extra slots come
+        # from SetShaderValueTexture / material maps / rlgl units,
+        # gaps get a 1x1 white dummy (a cube dummy for samplerCube)
+        # so the pipeline never sees an unbound sampler or a
+        # descriptor type mismatch.
+        let dummySampler = samplerFor(TEXTURE_FILTER_POINT.ord,
+                                      TEXTURE_WRAP_CLAMP.ord)
+        for vertexStage in [false, true]:
+          let nSamplers = if vertexStage: cmd.shader.vertSamplers
+                          else: cmd.shader.fragSamplers
+          if nSamplers <= 0: continue
+          let cubeMask = if vertexStage: cmd.shader.vertCubeMask
+                         else: cmd.shader.fragCubeMask
           var bindings = newSeq[GPUTextureSamplerBinding](nSamplers)
           for slot in 0 ..< nSamplers:
+            let isCube = slot < 32 and
+              (cubeMask and (1'u32 shl slot)) != 0
             bindings[slot] = GPUTextureSamplerBinding(
-              texture: cast[ptr GPUTexture](dummyTex),
-              sampler: cast[ptr GPUSampler](
-                samplerFor(TEXTURE_FILTER_POINT.ord,
-                           TEXTURE_WRAP_CLAMP.ord)))
-          if cmd.tex != nil:
+              texture: cast[ptr GPUTexture](
+                if isCube and dummyCubeTex != nil: dummyCubeTex
+                else: dummyTex),
+              sampler: cast[ptr GPUSampler](dummySampler))
+          if not vertexStage and cmd.tex != nil:
             bindings[0] = GPUTextureSamplerBinding(
               texture: cast[ptr GPUTexture](cmd.tex),
-              sampler: cast[ptr GPUSampler](cmd.sampler))
+              sampler: cast[ptr GPUSampler](
+                if cmd.sampler != nil: cmd.sampler
+                else: dummySampler))
           for extra in cmd.extraTex:
-            if extra.slot >= 0 and extra.slot < nSamplers and
-               extra.tex != nil:
+            if extra.vertex == vertexStage and extra.slot >= 0 and
+               extra.slot < nSamplers and extra.tex != nil:
               bindings[extra.slot] = GPUTextureSamplerBinding(
                 texture: cast[ptr GPUTexture](extra.tex),
-                sampler: cast[ptr GPUSampler](extra.sampler))
-          bindGPUFragmentSamplers(pass, 0, addr bindings[0],
+                sampler: cast[ptr GPUSampler](
+                  if extra.sampler != nil: extra.sampler
+                  else: dummySampler))
+          if vertexStage:
+            bindGPUVertexSamplers(pass, 0, addr bindings[0],
                                   nSamplers.uint32)
+          else:
+            bindGPUFragmentSamplers(pass, 0, addr bindings[0],
+                                    nSamplers.uint32)
+        # Storage buffers (SSBO blocks in graphics shaders): the
+        # buffers rlBindShaderBuffer bound, by GLSL binding index;
+        # unbound blocks get a zeroed dummy instead of a missing
+        # descriptor.
+        if cmd.vertStorage.len > 0:
+          var bufs = newSeq[GPUBuffer](cmd.vertStorage.len)
+          for i, b in cmd.vertStorage:
+            bufs[i] = cast[GPUBuffer](
+              if b != nil: b else: cast[pointer](dummyStorageBuf))
+          bindGPUVertexStorageBuffers(pass, 0, addr bufs[0],
+                                      bufs.len.uint32)
+        if cmd.fragStorage.len > 0:
+          var bufs = newSeq[GPUBuffer](cmd.fragStorage.len)
+          for i, b in cmd.fragStorage:
+            bufs[i] = cast[GPUBuffer](
+              if b != nil: b else: cast[pointer](dummyStorageBuf))
+          bindGPUFragmentStorageBuffers(pass, 0, addr bufs[0],
+                                        bufs.len.uint32)
       elif cmd.texKind != tkNone and cmd.tex != nil:
         var sb = GPUTextureSamplerBinding(
           texture: cast[ptr GPUTexture](cmd.tex),
@@ -1318,7 +1697,11 @@ proc captureScreenImage*(): Image =
   Image(data: pixels, width: offscreenW, height: offscreenH, mipmaps: 1,
         format: PIXELFORMAT_UNCOMPRESSED_R8G8B8A8.ord)
 
-# stb_image_write (vendor) to save PNGs.
+# stb_image / stb_image_write (vendor) to load/save images. The
+# implementations live here (backend is imported by text, images and
+# textures alike) so every module can declare the stb_image entry
+# points it needs without import cycles or duplicate symbols.
+{.compile: "vendor/stb_image_impl.c".}
 {.compile: "vendor/stb_image_write_impl.c".}
 proc stbiWritePng(filename: cstring, w, h, comp: cint, data: pointer,
                   stride: cint): cint

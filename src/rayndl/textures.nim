@@ -123,6 +123,9 @@ proc makeTexture(w, h: int, usage: uint32, levels: int = 1,
   inc nextTexId
   result.internalSampler = samplerFor(result.internalFilter,
                                       result.internalWrap)
+  registerTextureId(result.id, result.internalTex,
+                    result.internalSampler, w, h, format,
+                    isCube = texType == GPU_TEXTURETYPE_CUBE)
 
 proc compressedGpuFormat(format: int): GPUTextureFormat =
   case format
@@ -189,11 +192,13 @@ proc LoadTexture*(fileName: string): Texture2D =
   UnloadImage(image)
 
 proc UnloadTexture*(texture: Texture2D) =
+  let texture = resolveTexture(texture)
   if texture.internalTex != nil and ready:
+    unregisterTextureId(texture.id, texture.internalTex)
     releaseGPUTexture(device, cast[GPUTexture](texture.internalTex))
 
 proc IsTextureReady*(texture: Texture2D): bool =
-  texture.internalTex != nil
+  resolveTexture(texture).internalTex != nil
 
 proc IsTextureValid*(texture: Texture2D): bool =
   IsTextureReady(texture)
@@ -210,14 +215,22 @@ proc LoadRenderTexture*(width, height: int): RenderTexture2D =
   result.depth = Texture2D(id: nextTexId, width: width, height: height,
     mipmaps: 1, format: 0, internalTex: cast[pointer](depth))
   inc nextTexId
+  registerTextureId(result.depth.id, result.depth.internalTex, nil,
+                    width, height, depthFormat, isDepth = true)
+  registerFramebufferId(result.id, result.texture.id, result.depth.id)
 
 proc UnloadRenderTexture*(target: RenderTexture2D) =
+  unregisterFramebufferId(target.id)
   UnloadTexture(target.texture)
-  if target.internalDepthTex != nil and ready:
-    releaseGPUTexture(device, cast[GPUTexture](target.internalDepthTex))
+  let depthTex = if target.internalDepthTex != nil:
+                   target.internalDepthTex
+                 else: resolveTexture(target.depth).internalTex
+  if depthTex != nil and ready:
+    unregisterTextureId(target.depth.id, depthTex)
+    releaseGPUTexture(device, cast[GPUTexture](depthTex))
 
 proc IsRenderTextureReady*(target: RenderTexture2D): bool =
-  target.texture.internalTex != nil
+  resolveTexture(target.texture).internalTex != nil
 
 proc IsRenderTextureValid*(target: RenderTexture2D): bool =
   IsRenderTextureReady(target)
@@ -326,6 +339,7 @@ proc UpdateTextureRec*(texture: Texture2D, rec: Rectangle,
                        pixels: openArray[uint8]) =
   ## Pixels are in texture.format (converted to RGBA8 on upload for
   ## uncompressed formats; raw for compressed).
+  let texture = resolveTexture(texture)
   if texture.internalTex == nil or not ready or pixels.len == 0:
     return
   let x = clamp(rec.x.int, 0, texture.width)
@@ -364,6 +378,7 @@ proc GenTextureMipmaps*(texture: var Texture2D) =
   ## a full mip chain (same id/filter/wrap/format fields), the base
   ## level is re-uploaded and SDL generates the smaller levels.
   ## Not meaningful for render textures or compressed textures.
+  texture = resolveTexture(texture)
   if texture.internalTex == nil or not ready: return
   if isCompressedFormat(texture.format):
     logMsg("GenTextureMipmaps: not supported for compressed textures")
@@ -405,24 +420,30 @@ proc GenTextureMipmaps*(texture: var Texture2D) =
   fresh.internalWrap = keepWrap
   fresh.internalSampler = effectiveSampler(keepFilter, keepWrap)
   dec nextTexId # makeTexture consumed an id we are not using
+  unregisterTextureId(fresh.id, fresh.internalTex)
   texture = fresh
+  registerTextureId(texture)
 
 # ---------------------------------------------------------- parameters
 proc SetTextureFilter*(texture: var Texture2D, filter: int) =
   ## All TextureFilter modes; anisotropic modes degrade to trilinear
   ## while the device has the anisotropy feature disabled (see the
   ## module header).
+  texture = resolveTexture(texture)
   texture.internalFilter = filter
   if ready:
     texture.internalSampler = effectiveSampler(filter,
                                                texture.internalWrap)
+    registerTextureId(texture)
 proc SetTextureFilter*(texture: var Texture2D, filter: TextureFilter) =
   SetTextureFilter(texture, filter.ord)
 proc SetTextureWrap*(texture: var Texture2D, wrap: int) =
+  texture = resolveTexture(texture)
   texture.internalWrap = wrap
   if ready:
     texture.internalSampler = effectiveSampler(texture.internalFilter,
                                                wrap)
+    registerTextureId(texture)
 proc SetTextureWrap*(texture: var Texture2D, wrap: TextureWrap) =
   SetTextureWrap(texture, wrap.ord)
 
@@ -440,8 +461,9 @@ proc emitTexQuad(texture: Texture2D, corners: array[4, Vector2],
   vert2d(corners[2], tint, vec2(u1, v1))
   vert2d(corners[3], tint, vec2(u0, v1))
 
-proc drawTexQuad(texture: Texture2D, source, dest: Rectangle,
+proc drawTexQuad(textureIn: Texture2D, source, dest: Rectangle,
                  origin: Vector2, rotation: float32, tint: Color) =
+  let texture = resolveTexture(textureIn)
   if texture.internalTex == nil: return
   var src = source
   var dst = dest
@@ -512,6 +534,7 @@ proc DrawTextureNPatch*(texture: Texture2D, nPatchInfo: NPatchInfo,
   ## Nine-patch (or three-patch vertical/horizontal): corners keep
   ## their size, edges/center stretch. When dest is smaller than the
   ## borders, borders shrink proportionally.
+  let texture = resolveTexture(texture)
   if texture.internalTex == nil: return
   let src = nPatchInfo.source
   let layout = nPatchInfo.layout

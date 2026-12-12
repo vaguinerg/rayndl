@@ -111,20 +111,36 @@
 ## in order within each category). SSBOs are real SDL_GPU storage
 ## buffers (read/write/copy/update are GPU operations, queued in
 ## drawing order inside a frame, synchronous outside). Binding an
-## SSBO for a *graphics* shader is recorded but not visible to it:
-## customshaders.nim has no storage-buffer support in fragment
-## shaders, so the raylib Game-of-Life render pass (fragment SSBO
-## read) does not work; the compute passes do.
+## SSBO for a *graphics* shader works on Vulkan: a vertex/fragment
+## shader declaring `layout(std430, binding = N) buffer ...` reads
+## the buffer bound with rlBindShaderBuffer(id, N) (the raylib
+## Game-of-Life render pass). On Metal/D3D12 graphics SSBOs are
+## not supported yet and such shaders fail to load with a logged
+## error instead of crashing.
 ##
 ## ## Ids and integration
 ##
 ## rlgl ids are rayndl handles from one counter (starting at
-## 100000, so they never alias raylib Texture/Shader ids). A
-## raylib Texture.id is not known to rlgl (textures.nim keeps no
-## id registry); call rlRegisterTexture(texture) once to use it
-## with rlSetTexture/rlEnableTexture/rlBindImageTexture, and
-## rlRegisterRenderTexture(target) to get a framebuffer id for a
-## RenderTexture2D. Shader.id values work without registration.
+## 100000, so they never alias raylib Texture/Shader ids). The
+## two id spaces interoperate through the backend id registry:
+## every texture/framebuffer/mesh-VAO created by the library
+## registers its public id, so rlSetTexture(font.texture.id),
+## rlEnableTexture(perlinNoiseMap.id),
+## rlEnableVertexArray(mesh.vaoId), a RenderTexture2D assembled
+## from rlLoadFramebuffer/rlLoadTexture ids passed to
+## BeginTextureMode/DrawTextureRec, and rlEnableFramebuffer(
+## renderTexture.id) all resolve to the real GPU objects, as in
+## raylib where the id IS the GL object. rlRegisterTexture /
+## rlRegisterRenderTexture remain for explicit registration.
+## Shader.id values work without registration.
+##
+## rlSetUniformSampler(loc, value): raylib's own examples pass a
+## texture *unit* (0/1/2 in deferred_render, 1 in
+## vertex_displacement), not a texture id, so values below 16 are
+## treated as units: the sampler is bound to whatever texture is
+## enabled in that unit (rlActiveTextureSlot + rlEnableTexture),
+## now and on later rebinds. Real texture ids (>= 100000 from
+## rlgl, or a registered raylib Texture.id >= 16) bind directly.
 ## rlReadTexturePixels/rlReadScreenPixels return calloc'd memory:
 ## free it with MemFree. Readbacks inside a frame return the last
 ## completed GPU contents (queued draws of the current frame are
@@ -511,6 +527,8 @@ type
     stencil: AttachEntry
     hasStencil: bool
     drawBuffers: int
+    own: bool               ## created by rlgl (vs synthesized alias
+                            ## for a raylib RenderTexture2D id)
     ownDepth: pointer       ## auto-created depth when none attached
     ownDepthW, ownDepthH: int
   BufEntry = ref object
@@ -631,7 +649,10 @@ type StateEntry = object
                                   readonly: bool]]
   # framebuffers
   activeFbo, readFbo: uint32
+  fboTargetPushed: bool ## activeFbo has a target on targetStack
   fboStack: seq[tuple[id: uint32, stackLen: int]]
+  # rlSetUniformSampler unit bindings: (shader, loc, unit)
+  samplerUnits: seq[tuple[shader: Shader, loc, unit: int]]
   # vertex arrays
   currentVao, currentVbo, currentElementVbo: uint32
   enabledAttribs: seq[bool]
@@ -715,6 +736,10 @@ proc releaseAllRlResources(releaseGpu: bool) =
   if releaseGpu and device != nil:
     for _, s in samplerCache: releaseSamplerPtr(device, s)
   samplerCache.clear()
+  for _, t in textures:
+    if t.own: unregisterTextureId(t.id, t.tex)
+  for _, f in framebuffers:
+    if f.own: unregisterFramebufferId(f.id)
   textures.clear(); framebuffers.clear(); buffers.clear()
   vaos.clear(); shaderStages.clear(); programs.clear(); ssbos.clear()
 
@@ -886,12 +911,33 @@ type EmitVert = object
   pos: array[3, float32]
   uv: array[2, float32]
   col: array[4, float32]
+  nor: array[3, float32] ## vertexNormal for custom shaders
 
 proc samplerForTexFull(t: TexEntry): pointer # forward (textures)
 proc samplerForTex(t: TexEntry): pointer = samplerForTexFull(t)
 
 proc texEntry(id: uint32): TexEntry =
-  if id != 0 and id in textures: textures[id] else: nil
+  ## rlgl texture entry for an id, materializing an alias entry
+  ## for raylib-level textures (font atlas, LoadTexture, render
+  ## texture attachments...) found in the backend id registry.
+  ## This is what makes rlSetTexture(font.texture.id) work.
+  if id == 0: return nil
+  if id in textures: return textures[id]
+  let reg = resolveTextureId(id)
+  if reg.tex == nil: return nil
+  result = TexEntry(id: id, tex: reg.tex, w: reg.w, h: reg.h,
+    format: 0, gpuFormat: reg.gpuFormat, levels: 1,
+    isCube: reg.isCube, isDepth: reg.isDepth, own: false,
+    usage: GPU_TEXTUREUSAGE_SAMPLER.uint32 or
+           GPU_TEXTUREUSAGE_COLOR_TARGET.uint32,
+    filter: TEXTURE_FILTER_POINT.ord,
+    wrapS: TEXTURE_WRAP_REPEAT.ord, wrapT: TEXTURE_WRAP_REPEAT.ord,
+    minFilter: RL_TEXTURE_FILTER_NEAREST,
+    magFilter: RL_TEXTURE_FILTER_NEAREST, aniso: 1,
+    external: Texture2D(id: id, width: reg.w, height: reg.h,
+                        internalTex: reg.tex,
+                        internalSampler: reg.sampler))
+  textures[id] = result
 
 proc currentBlendFactors(): array[6, int] =
   if S.blendEnabled: blendFactorsForMode(blendMode)
@@ -946,12 +992,21 @@ proc clipVert(mvp: Matrix, v: EmitVert): array[4, float32] =
   result = transformVec4(mvp, v.pos[0], v.pos[1], v.pos[2], 1)
   result[2] = (result[2] + result[3]) * 0.5'f32 # GL z -> Vulkan z
 
+proc emitAttrs(v: EmitVert): VertAttrs =
+  ## vertexPosition is the emitted (pre-matrix) position, as in
+  ## raylib: rlLoadDrawCube's skybox shader reads the cube
+  ## position there and applies matView/matProjection itself.
+  VertAttrs(modelPos: vec3(v.pos[0], v.pos[1], v.pos[2]),
+            hasModelPos: true,
+            normal: vec3(v.nor[0], v.nor[1], v.nor[2]))
+
 proc emitClipTri(texId: uint32, clips: array[3, array[4, float32]],
                  vs: array[3, EmitVert]) =
   batchBeginEx(emitState(pkTri, texId))
   for i in 0 ..< 3:
-    batchVertF(clips[i], vs[i].col[0], vs[i].col[1], vs[i].col[2],
-               vs[i].col[3], vec2(vs[i].uv[0], vs[i].uv[1]))
+    batchVertFEx(clips[i], vs[i].col[0], vs[i].col[1], vs[i].col[2],
+                 vs[i].col[3], vec2(vs[i].uv[0], vs[i].uv[1]),
+                 emitAttrs(vs[i]))
 
 proc emitClipLine(texId: uint32, clips: array[2, array[4, float32]],
                   vs: array[2, EmitVert]) =
@@ -984,8 +1039,9 @@ proc emitClipLine(texId: uint32, clips: array[2, array[4, float32]],
   else:
     batchBeginEx(emitState(pkLine, texId))
     for i in 0 ..< 2:
-      batchVertF(clips[i], vs[i].col[0], vs[i].col[1], vs[i].col[2],
-                 vs[i].col[3], vec2(vs[i].uv[0], vs[i].uv[1]))
+      batchVertFEx(clips[i], vs[i].col[0], vs[i].col[1], vs[i].col[2],
+                   vs[i].col[3], vec2(vs[i].uv[0], vs[i].uv[1]),
+                   emitAttrs(vs[i]))
 
 proc emitClipPoint(texId: uint32, clip: array[4, float32],
                    v: EmitVert) =
@@ -1187,7 +1243,11 @@ proc flushBatch(batch: rlRenderBatch) =
         col: [buf.colors[vi * 4].float32 / 255,
               buf.colors[vi * 4 + 1].float32 / 255,
               buf.colors[vi * 4 + 2].float32 / 255,
-              buf.colors[vi * 4 + 3].float32 / 255])
+              buf.colors[vi * 4 + 3].float32 / 255],
+        nor: if vi * 3 + 2 < buf.normals.len:
+               [buf.normals[vi * 3], buf.normals[vi * 3 + 1],
+                buf.normals[vi * 3 + 2]]
+             else: [0'f32, 0, 1])
     emitVertices(draw.textureId, draw.mode, vs)
   resetBatch(batch)
 
@@ -1269,8 +1329,7 @@ proc rlSetTexture*(id: uint32) =
   if batch == nil: return
   let texId = if id == 0: S.defaultTexId else: id
   if id != 0 and texEntry(id) == nil:
-    logMsg("rlgl: rlSetTexture unknown texture id " & $id &
-           " (register raylib textures with rlRegisterTexture)")
+    logMsg("rlgl: rlSetTexture unknown texture id " & $id)
   let cur = batch.draws[batch.drawCounter - 1]
   if cur.textureId != texId:
     batchNewDraw(batch, cur.mode, texId)
@@ -1966,6 +2025,10 @@ proc createRlTexture(w, h, format, mipmapCount: int,
     minFilter: RL_TEXTURE_FILTER_NEAREST,
     magFilter: RL_TEXTURE_FILTER_NEAREST, aniso: 1)
   textures[result.id] = result
+  # Reachable by id from the raylib-level API too (a Texture2D
+  # assembled from this id, BeginTextureMode, DrawTextureRec).
+  registerTextureId(result.id, result.tex, nil, w, h, gpuFormat,
+                    isCube = isCube)
 
 proc maybeGenMips(entry: TexEntry, providedLevels: int) =
   if entry.levels > providedLevels and
@@ -2033,6 +2096,8 @@ proc rlLoadTextureDepth*(width, height: int,
     minFilter: RL_TEXTURE_FILTER_NEAREST,
     magFilter: RL_TEXTURE_FILTER_NEAREST, aniso: 1)
   textures[entry.id] = entry
+  registerTextureId(entry.id, entry.tex, nil, width, height,
+                    depthFormat, isDepth = true)
   entry.id
 
 proc rlLoadTextureCubemap*(data: pointer, size, format,
@@ -2155,6 +2220,8 @@ proc rlUnloadTexture*(id: uint32) =
   textures.del(id)
   for slot in 0 ..< S.texSlots.len:
     if S.texSlots[slot] == id: S.texSlots[slot] = 0
+  if entry.own:
+    unregisterTextureId(id, entry.tex)
   if entry.own and entry.tex != nil and device != nil:
     releaseGPUTexture(device, cast[GPUTexture](entry.tex))
   if entry.roCopy != nil and device != nil:
@@ -2305,12 +2372,29 @@ proc rlActiveTextureSlot*(slot: int) =
   else:
     logMsg("rlgl: texture slot out of range: " & $slot)
 
+proc applySamplerUnits(slot: int) # forward (shader section)
+
+proc syncExternalTexSlot(slot: int) =
+  ## Mirror the rlgl texture unit into the backend's external
+  ## slots, so custom shaders (material shaders, SetShaderValue
+  ## with a unit number) see the same bindings at draw time.
+  while externalTexSlots.len <= slot:
+    externalTexSlots.add ShaderTexBinding(slot: externalTexSlots.len)
+  let e = texEntry(S.texSlots[slot])
+  if e != nil and e.tex != nil:
+    externalTexSlots[slot] = ShaderTexBinding(slot: slot, tex: e.tex,
+                                              sampler: samplerForTex(e))
+  else:
+    externalTexSlots[slot] = ShaderTexBinding(slot: slot)
+
 proc rlEnableTexture*(id: uint32) =
   ## Enable texture (bind to the active slot; slot 0 also becomes
   ## the batch draw texture).
   ensureInit()
   S.texSlots[S.activeSlot] = id
   S.cubeSlots[S.activeSlot] = false
+  syncExternalTexSlot(S.activeSlot)
+  applySamplerUnits(S.activeSlot)
   if S.activeSlot == 0:
     rlSetTexture(id)
 
@@ -2319,6 +2403,7 @@ proc rlDisableTexture*() =
   ensureInit()
   S.texSlots[S.activeSlot] = 0
   S.cubeSlots[S.activeSlot] = false
+  syncExternalTexSlot(S.activeSlot)
   if S.activeSlot == 0:
     rlSetTexture(0)
 
@@ -2327,6 +2412,8 @@ proc rlEnableTextureCubemap*(id: uint32) =
   ensureInit()
   S.texSlots[S.activeSlot] = id
   S.cubeSlots[S.activeSlot] = true
+  syncExternalTexSlot(S.activeSlot)
+  applySamplerUnits(S.activeSlot)
   if S.activeSlot == 0:
     rlSetTexture(id)
 
@@ -2356,16 +2443,41 @@ proc rlRegisterTexture*(texture: Texture2D): uint32 =
     magFilter: RL_TEXTURE_FILTER_NEAREST, aniso: 1,
     external: texture)
   textures[entry.id] = entry
+  registerTextureId(texture)
+  registerTextureId(entry.id, entry.tex, texture.internalSampler,
+                    entry.w, entry.h, entry.gpuFormat)
   entry.id
 
 # ------------------------------------------------------------ framebuffers
+proc pushFboTarget(fbo: FboEntry) # forward (below)
+
 proc fboEntry(id: uint32): FboEntry =
-  if id != 0 and id in framebuffers: framebuffers[id] else: nil
+  ## rlgl framebuffer entry, synthesizing an alias for a raylib
+  ## RenderTexture2D id found in the backend registry (so
+  ## rlEnableFramebuffer(renderTexture.id) works).
+  if id == 0: return nil
+  if id in framebuffers: return framebuffers[id]
+  let reg = resolveFramebufferId(id)
+  if reg.colorTexId == 0: return nil
+  let color = texEntry(reg.colorTexId)
+  if color == nil: return nil
+  result = FboEntry(id: id, drawBuffers: 1, own: false)
+  result.color[0] = AttachEntry(texId: reg.colorTexId, tex: color.tex,
+    gpuFormat: color.gpuFormat, w: color.w, h: color.h)
+  result.hasColor[0] = true
+  if reg.depthTexId != 0:
+    let depth = texEntry(reg.depthTexId)
+    if depth != nil:
+      result.depth = AttachEntry(texId: reg.depthTexId,
+        tex: depth.tex, gpuFormat: depth.gpuFormat,
+        w: depth.w, h: depth.h)
+      result.hasDepth = true
+  framebuffers[id] = result
 
 proc rlLoadFramebuffer*(): uint32 =
   ## Load an empty framebuffer (no textures attached).
   ensureInit()
-  let entry = FboEntry(id: newRlId(), drawBuffers: 1)
+  let entry = FboEntry(id: newRlId(), drawBuffers: 1, own: true)
   framebuffers[entry.id] = entry
   entry.id
 
@@ -2399,6 +2511,16 @@ proc rlFramebufferAttach*(fboId, texId: uint32, attachType,
   else:
     logMsg("rlgl: rlFramebufferAttach unknown attach type " &
            $attachType)
+    return
+  registerFramebufferId(fboId,
+    if fbo.hasColor[0]: fbo.color[0].texId else: 0,
+    if fbo.hasDepth: fbo.depth.texId else: 0)
+  # Bound while still empty (the hybrid/write-depth idiom:
+  # rlEnableFramebuffer, then create + attach textures): now that
+  # a color attachment exists, the target goes on the stack.
+  if S.activeFbo == fboId and not S.fboTargetPushed and
+     fbo.hasColor[0]:
+    pushFboTarget(fbo)
 
 proc rlFramebufferComplete*(id: uint32): bool =
   ## Verify framebuffer is complete.
@@ -2430,27 +2552,13 @@ proc rlUnloadFramebuffer*(id: uint32) =
   if S.readFbo == id: S.readFbo = 0
   if fbo.ownDepth != nil and device != nil:
     releaseGPUTexture(device, cast[GPUTexture](fbo.ownDepth))
+  if fbo.own:
+    unregisterFramebufferId(id)
   framebuffers.del(id)
 
-proc enableFbo(id: uint32) =
-  flushActiveBatch()
-  if id == 0:
-    # Back to the previous target (screen or render texture).
-    if S.fboStack.len > 0:
-      let entry = S.fboStack[^1]
-      S.fboStack.setLen(S.fboStack.len - 1)
-      if targetStack.len > entry.stackLen:
-        targetStack.setLen(entry.stackLen)
-      pushSegmentForTarget(flushHook = false)
-    S.activeFbo = 0
-    return
-  let fbo = fboEntry(id)
-  if fbo == nil:
-    logMsg("rlgl: rlEnableFramebuffer unknown id " & $id)
-    return
-  if not fbo.hasColor[0]:
-    logMsg("rlgl: framebuffer has no color attachment")
-    return
+proc pushFboTarget(fbo: FboEntry) =
+  ## Put the framebuffer's color attachment on the target stack
+  ## (caller guarantees hasColor[0]).
   let color = fbo.color[0]
   var depthTex: pointer
   if fbo.hasDepth:
@@ -2465,15 +2573,45 @@ proc enableFbo(id: uint32) =
       fbo.ownDepthW = color.w
       fbo.ownDepthH = color.h
     depthTex = fbo.ownDepth
-  S.fboStack.add (id, targetStack.len)
+  S.fboStack.add (fbo.id, targetStack.len)
   targetStack.add Target(tex: color.tex, depth: depthTex,
     w: color.w, h: color.h, format: color.gpuFormat,
     samples: GPU_SAMPLECOUNT_1, isScreen: false,
     layer: color.layer, mip: color.mip)
   pushSegmentForTarget(flushHook = false)
-  S.activeFbo = id
+  S.fboTargetPushed = true
   S.fbWidth = color.w
   S.fbHeight = color.h
+
+proc enableFbo(id: uint32) =
+  flushActiveBatch()
+  if id == 0:
+    # Back to the previous target (screen or render texture).
+    if S.fboTargetPushed and S.fboStack.len > 0:
+      let entry = S.fboStack[^1]
+      S.fboStack.setLen(S.fboStack.len - 1)
+      if targetStack.len > entry.stackLen:
+        targetStack.setLen(entry.stackLen)
+      pushSegmentForTarget(flushHook = false)
+    S.activeFbo = 0
+    S.fboTargetPushed = false
+    return
+  let fbo = fboEntry(id)
+  if fbo == nil:
+    logMsg("rlgl: rlEnableFramebuffer unknown id " & $id)
+    return
+  S.activeFbo = id
+  if fbo.hasColor[0]:
+    pushFboTarget(fbo)
+  else:
+    # Binding an empty framebuffer is legal in OpenGL and is how
+    # the hybrid/write-depth examples build their target
+    # (rlEnableFramebuffer, create textures, attach, complete,
+    # rlDisableFramebuffer). Record the binding; the target is
+    # pushed when the color attachment arrives. Drawing into it
+    # before that goes to the previous target, as with an
+    # incomplete FBO in GL (undefined, but not an error here).
+    S.fboTargetPushed = false
 
 proc rlEnableFramebuffer*(id: uint32) =
   ## Enable render texture (fbo).
@@ -2658,6 +2796,9 @@ proc rlRegisterRenderTexture*(target: RenderTexture2D): uint32 =
       minFilter: RL_TEXTURE_FILTER_NEAREST,
       magFilter: RL_TEXTURE_FILTER_NEAREST)
     textures[depthEntry.id] = depthEntry
+    registerTextureId(depthEntry.id, depthEntry.tex, nil,
+                      depthEntry.w, depthEntry.h, depthFormat,
+                      isDepth = true)
     rlFramebufferAttach(result, depthEntry.id,
                         RL_ATTACHMENT_DEPTH.ord,
                         RL_ATTACHMENT_TEXTURE2D.ord, 0)
@@ -2737,6 +2878,13 @@ proc loadBuffer(data: pointer, size: int, dynamic, isElement: bool):
     copyMem(addr entry.data[0], data, size)
     uploadBufferRegion(entry.gpu, entry.data, 0)
   buffers[entry.id] = entry
+  # rlLoadVertexBuffer binds the buffer in rlgl (glBindBuffer), so
+  # a following rlSetVertexAttribute captures it — the lightmap
+  # example relies on this for its texcoords2 buffer.
+  if isElement:
+    S.currentElementVbo = entry.id
+  else:
+    S.currentVbo = entry.id
   entry.id
 
 proc rlLoadVertexBuffer*(buffer: pointer, size: int,
@@ -2819,11 +2967,19 @@ proc currentVaoEntry(): VaoEntry =
   vaos[0]
 
 proc rlEnableVertexArray*(vaoId: uint32): bool =
-  ## Enable vertex array (VAO, if supported).
+  ## Enable vertex array (VAO, if supported). Mesh VAOs from
+  ## UploadMesh/GenMesh*/LoadModel are accepted too (registered
+  ## in the backend id registry): in raylib mesh.vaoId is a real
+  ## GL vertex array, and the lightmap example binds it to add a
+  ## texcoords2 attribute buffer.
   ensureInit()
   if vaoId != 0 and vaoId notin vaos:
-    logMsg("rlgl: rlEnableVertexArray unknown id " & $vaoId)
-    return false
+    if isRegisteredVaoId(vaoId):
+      vaos[vaoId] = VaoEntry(id: vaoId,
+                             attribs: initTable[int, AttribEntry]())
+    else:
+      logMsg("rlgl: rlEnableVertexArray unknown id " & $vaoId)
+      return false
   S.currentVao = vaoId
   if vaoId != 0:
     S.currentElementVbo = vaos[vaoId].elementBufferId
@@ -3003,6 +3159,7 @@ proc drawVertexStream(indices: seq[int], instances: int) =
     for vi in indices:
       let pos = attribFor(0, vi, instance)
       let uv = attribFor(1, vi, instance)
+      let nor = attribFor(2, vi, instance)
       var col = attribFor(3, vi, instance)
       # Color attribute: normalized ubyte/float in [0,1]; a
       # non-normalized ubyte attribute reads as 0..255 in GL only
@@ -3011,7 +3168,8 @@ proc drawVertexStream(indices: seq[int], instances: int) =
       if col[0] > 1 or col[1] > 1 or col[2] > 1 or col[3] > 1:
         for c in 0 ..< 4: col[c] /= 255
       vs.add EmitVert(pos: [pos[0], pos[1], pos[2]],
-                      uv: [uv[0], uv[1]], col: col)
+                      uv: [uv[0], uv[1]], col: col,
+                      nor: [nor[0], nor[1], nor[2]])
     emitVertices(texId, RL_TRIANGLES, vs)
 
 proc rlDrawVertexArray*(offset, count: int) =
@@ -3120,7 +3278,7 @@ proc rlLoadDrawCube*() =
     S.curNormal = [v[3], v[4], v[5]]
     # v flipped for rayndl's top-row texcoord convention.
     vs.add EmitVert(pos: [v[0], v[1], v[2]], uv: [v[6], 1 - v[7]],
-                    col: [1'f32, 1, 1, 1])
+                    col: [1'f32, 1, 1, 1], nor: [v[3], v[4], v[5]])
   emitClipVertices(S.texSlots[0], RL_TRIANGLES, vs)
 
 # -------------------------------------------------------- graphics shaders
@@ -3401,14 +3559,51 @@ proc rlSetUniformMatrices*(locIndex: int, matrices: openArray[Matrix]) =
     rlSetUniformMatrices(locIndex, unsafeAddr matrices[0],
                          matrices.len)
 
+proc applySamplerUnits(slot: int) =
+  ## Bind sampler uniforms registered for a texture unit to the
+  ## texture currently enabled in that unit (rlSetUniformSampler
+  ## with a unit value; see its doc).
+  if S.samplerUnits.len == 0: return
+  let tex = texEntry(S.texSlots[slot])
+  if tex == nil: return
+  for binding in S.samplerUnits:
+    if binding.unit == slot:
+      SetShaderValueTexture(binding.shader, binding.loc,
+        Texture2D(id: tex.id, width: tex.w, height: tex.h,
+                  internalTex: tex.tex,
+                  internalSampler: samplerForTex(tex)))
+
 proc rlSetUniformSampler*(locIndex: int, textureId: uint32) =
-  ## Set shader value sampler: registers the texture in a free
-  ## texture unit and binds it to the sampler.
+  ## Set shader value sampler.
+  ##
+  ## raylib's signature says textureId, and a real texture id
+  ## (rlgl id, or a registered raylib Texture.id) binds that
+  ## texture to the sampler. But raylib's own examples pass a
+  ## texture *unit* instead — deferred_render passes 0/1/2 for
+  ## gPosition/gNormal/gAlbedoSpec, vertex_displacement passes 1
+  ## after rlActiveTextureSlot(1) + rlEnableTexture(perlin.id) —
+  ## relying on the unit being bound at draw time. Values below
+  ## 16 (the number of texture units) are therefore treated as
+  ## units: the sampler follows whatever texture is enabled in
+  ## that unit, now and on every later rebind. This also matches
+  ## the observable raylib behavior for those examples, where
+  ## the sampler uniform ends up pointing at the unit the example
+  ## binds its texture to each frame.
   ensureInit()
-  # Already active in a unit?
+  if textureId < 16:
+    let unit = textureId.int
+    if S.currentShader.id != 0:
+      S.samplerUnits.keepItIf(not (it.shader.id == S.currentShader.id and
+                                   it.loc == locIndex))
+      S.samplerUnits.add (shader: S.currentShader, loc: locIndex,
+                          unit: unit)
+      applySamplerUnits(unit)
+    return
+  # Real texture id: register it in a free texture unit (as rlgl
+  # does) and bind it to the sampler.
   var unit = -1
   for i in 0 ..< RL_DEFAULT_BATCH_MAX_TEXTURE_UNITS:
-    if S.texSlots[i + 1] == textureId and textureId != 0:
+    if S.texSlots[i + 1] == textureId:
       unit = i + 1
       break
   if unit < 0:
@@ -4182,13 +4377,22 @@ proc rlUpdateShaderBuffer*(id: uint32, data: pointer,
 
 proc rlBindShaderBuffer*(id: uint32, index: int) =
   ## Bind SSBO buffer to a binding index (GLSL layout(binding)).
-  ## For graphics shaders the binding is recorded but not visible
-  ## to the shader (see module header).
+  ## The buffer is bound for real in graphics shaders too: a
+  ## fragment/vertex shader declaring
+  ## `layout(std430, binding = index) buffer ...` reads it (the
+  ## Game-of-Life render pass). Readonly on the Metal/D3D12
+  ## backends, where graphics SSBOs are not supported yet.
   ensureInit()
   if id == 0:
     S.ssboBindings.del(index)
+    boundStorageBuffers.del(index)
   else:
     S.ssboBindings[index] = id
+    let entry = bufferEntry(id)
+    if entry != nil and entry.gpu != nil:
+      boundStorageBuffers[index] = entry.gpu
+    else:
+      boundStorageBuffers.del(index)
 
 proc rlReadShaderBuffer*(id: uint32, dest: pointer,
                          count, offset: int) =
