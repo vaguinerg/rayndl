@@ -46,7 +46,7 @@
 ##   dropped whole on this path. GenMesh*/LoadModel/
 ##   LoadModelFromMesh upload automatically, as in raylib.
 ##   Custom/material shaders (BeginShaderMode or material
-##   shaderId, incl. rlights) draw from the same buffers: the
+##   shaderId) draw from the same buffers: the
 ##   basic layout when the shader only inputs position/normal/
 ##   uv/color, otherwise a full 48-byte layout (StaticVertFull:
 ##   plus snorm8x4 tangent, float2 uv2, unorm8x4 bone ids/
@@ -57,8 +57,9 @@
 ##   the instance matrices (64 bytes each) as instanceTransform
 ##   attributes. Animated meshes skin on the GPU from the full
 ##   layout: the default material, fragment-only shaders and
-##   rlights use internal skinning (boneMatrices uniform array,
-##   128 bones max, pushed per draw), custom shaders declaring
+##   attached-variant shaders use internal skinning (boneMatrices
+##   uniform array, 128 bones max, pushed per draw), custom
+##   shaders declaring
 ##   boneMatrices skin themselves with the auto-fed matrices;
 ##   UpdateModelAnimation therefore only computes bone matrices
 ##   and animVertices/animNormals are CPU-deformed on demand by
@@ -1125,7 +1126,7 @@ proc LoadMaterialDefault*(): Material =
   ## Load default material (diffuse/specular maps, white colors).
   ## Like raylib, only the diffuse and specular map colors are
   ## white; the other maps start black (so e.g. the emission color
-  ## of a default material does not glow under rlights/PBR shaders).
+  ## of a default material does not glow under PBR shaders).
   result.shaderId = 0
   result.maps = newSeq[MaterialMap](MAX_MATERIAL_MAPS)
   for i in 0 ..< MAX_MATERIAL_MAPS:
@@ -1260,7 +1261,7 @@ proc drawMeshInternal(meshIn: Mesh, material: Material,
   # boneMatrices and skins itself (user skinning, auto-fed through
   # the uniform snapshot), or the variant skins internally from
   # bone matrices the backend pushes (default material,
-  # fragment-only shaders, rlights; capacity MaxGpuBones or the
+  # fragment-only shaders; capacity MaxGpuBones or the
   # attached variant's boneCount). Anything else animated keeps
   # CPU skinning (animVertices deformed on demand).
   var userBoneCapacity = 0
@@ -2141,7 +2142,7 @@ proc UpdateModelAnimation*(model: var Model, anim: ModelAnimation,
                            frame: int) =
   ## Update model animation pose. Only the bone matrices are
   ## computed here: GPU-skinned draws (default material,
-  ## fragment-only shaders, rlights, and custom shaders declaring
+  ## fragment-only shaders and custom shaders declaring
   ## boneMatrices) pose the mesh on the GPU from the static
   ## buffers, and animVertices/animNormals are CPU-deformed on
   ## demand by the first library reader that needs them (CPU

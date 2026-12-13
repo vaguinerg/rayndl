@@ -71,7 +71,7 @@
 ## sizes may be #defines or const ints), struct uniforms and
 ## arrays of structs (`uniform Light lights[4]`, flattened to
 ## per-field arrays in the uniform block; GetShaderLocation with
-## "lights[0].position" works, as rlights.h expects), uniform
+## "lights[0].position" works), uniform
 ## blocks, storage blocks (`layout(std430, binding = N) buffer`,
 ## bound from rlBindShaderBuffer by binding index; Vulkan only —
 ## Metal/D3D12 log a clear error), varyings fragTexCoord/fragColor
@@ -151,7 +151,7 @@
 ## static-capable for single draws and needs no variant;
 ## attachStaticVertexShaderVariant registers dedicated
 ## static/instanced/skinned variants for shaders whose main
-## vertex stage is not (rlights does this, including internal
+## vertex stage is not (lighting shaders do this, including internal
 ## skinning through a boneMatrices array appended to the uniform
 ## block). Everything else — DXIL/HLSL binaries, exotic
 ## attributes, a variant that fails to compile — keeps the CPU
@@ -368,8 +368,8 @@ const
                  ## + element (array element offset, usually 0)
   SamplerLocOffset = 1_000_000 ## sampler locations live far above
                  ## uniform locations: a shader may declare hundreds
-                 ## of flattened uniforms (rlights' model shader has
-                 ## ~170), which the old +10000 offset aliased
+                 ## of flattened uniforms (a lighting model shader can
+                 ## have ~170), which the old +10000 offset aliased
 
 proc shaderError(msg: string) = logMsg("shader: " & msg)
 
@@ -2752,7 +2752,7 @@ proc buildStaticVariant(entry: ShaderEntry, idx: int): bool =
   ## then aliases the corresponding non-skinned variant, whose
   ## generated code already inputs the bone attributes the shader
   ## declared. Internal skinning (boneCount > 0) is only available
-  ## through attachStaticVertexShaderVariant (rlights) and the
+  ## through attachStaticVertexShaderVariant and the
   ## embedded default family.
   let gpu = entry.gpu
   if gpu.variants[idx].state != 0:
@@ -2831,7 +2831,7 @@ proc attachStaticVertexShaderVariant*(shader: Shader, vsCode: string,
   ## static-mesh vertex shader variant for a shader whose main
   ## vertex stage cannot draw from the persistent static buffers
   ## (e.g. it inputs the clip position at location 0, like
-  ## rlights' model shader). vsCode is a precompiled SPIR-V/MSL
+  ## some lighting model shaders). vsCode is a precompiled SPIR-V/MSL
   ## vertex stage with the same sampler count as the shader's
   ## vertex stage, computing gl_Position itself (typically
   ## mvp * model position). Variants:

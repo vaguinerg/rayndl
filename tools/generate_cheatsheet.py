@@ -5,7 +5,7 @@ The cheatsheet lists every public symbol reachable through
 `import rayndl`: all exported procs/funcs/templates (with overloads),
 types, enums and constants, grouped like the raylib cheatsheet
 (core / shapes / textures / text / models / audio, then rlgl and
-raymath) plus the extra modules (rlights, raygui, reasings, mobile)
+raymath) plus the extra modules (raygui, reasings, mobile)
 and rayndl's own extensions.
 
 Signatures and doc comments are extracted from the Nim sources, so
@@ -938,7 +938,6 @@ SUBCAT_RENAME = {
         "Text codepoints management functions",
 }
 MODULE_SECTIONS = [
-    ("rlights", "rlights (lighting)"),
     ("raygui", "raygui (immediate-mode GUI)"),
     ("reasings", "reasings (easing functions)"),
     ("mobile", "mobile (rayndl extension)"),
@@ -956,7 +955,7 @@ EXTENSIONS = {
     "length", "normalize", "cross", "dot",
 }
 # Marked inline as rayndl extensions inside their module section.
-INLINE_EXTENSIONS = {"RLG_DrawMeshInstanced"}
+INLINE_EXTENSIONS = set()
 
 DECL = re.compile(
     r"^(proc|func|template|iterator|converter)\s+`?([A-Za-z_]\w*)`?\s*\*")
@@ -1073,7 +1072,10 @@ def parse_functions(path):
                 k += 1
             if parts:
                 doc = " ".join(p for p in parts if p)
-        out.append((name, clean_signature(raw), doc))
+        # Forward declarations (no body) duplicate the real
+        # definition later in the file; list only the definition.
+        if not re.search(r"#\s*forward\b", raw):
+            out.append((name, clean_signature(raw), doc))
         i = j + 1
     return out
 
@@ -1280,9 +1282,8 @@ def main():
     out.append(
         "The raylib/rlgl/raymath API (880 functions) mirrors "
         "[raylib](https://github.com/raysan5/raylib) 5.5 by "
-        "raysan5. Extra modules: **rlights** lighting by "
-        "[Bigfoot71](https://github.com/Bigfoot71/rlights), "
-        "**raygui** and **reasings** by raysan5. The **mobile** "
+        "raysan5. Extra modules: **raygui** and **reasings** by "
+        "raysan5. The **mobile** "
         "module and the functions marked *(rayndl extension)* are "
         "rayndl additions, not raylib API.")
     out.append("")
@@ -1322,9 +1323,6 @@ def main():
 
     # ---- extra modules
     module_notes = {
-        "rlights": "Lighting library by Bigfoot71 (MIT), "
-                   "reimplemented over SDL_GPU. `RLG_DrawMeshInstanced` "
-                   "is a rayndl extension.",
         "raygui": "Immediate-mode GUI by raysan5 (zlib/libpng), "
                   "complete raygui v4.5 API.",
         "reasings": "Easing functions by Robert Penner / "
