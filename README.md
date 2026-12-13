@@ -459,7 +459,8 @@ to MSL at runtime.
 ### Android
 
 Example APK (arm64, no Gradle) via `android/build.sh`. Requires JDK 17,
-Android SDK (platform 34, build-tools 34.0.0), NDK r27c, Nim, the
+Android SDK (platform 34, build-tools 34.0.0), NDK r27c, Nim 2.2.14
+(the version rayndl is developed and tested with), the
 bindings at `../nim-sdl3` and the SDL3 source at `~/workspace/SDL3` (or
 `$SDL3_SRC`):
 
@@ -472,7 +473,8 @@ orbital camera; dragging a finger orbits manually. Fatal errors show in
 an on-screen dialog and in the log
 (`Android/data/com.carlos.rayndl/files/log.txt`), never closing silently.
 The full library (including the audio decoders) is compiled into
-`libmain.so`; the APK is about 3.3 MB, most of it `libSDL3.so`.
+`libmain.so` with full LTO by default (`NIM_LTO=0` disables it); the
+APK is about 3.3 MB, most of it `libSDL3.so`.
 
 ## Examples
 

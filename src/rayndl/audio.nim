@@ -1127,6 +1127,11 @@ proc SetAudioStreamCallback*(stream: AudioStream,
     let v = findVoice(stream.internalId)
     if v != nil:
       v.callback = callback
+      # Preallocate the callback scratch here, on the caller's thread:
+      # the mixer runs on SDL's audio thread and must not allocate
+      # (Nim 2.2.14 ORC segfaults on seq growth from a foreign thread).
+      let cbBytes = v.bufferFrames * v.channels * (v.sampleSize div 8)
+      if v.cbBuf.len < cbBytes: v.cbBuf.setLen(cbBytes)
       if voiceBuf.len < v.bufferFrames * v.channels:
         voiceBuf.setLen(v.bufferFrames * v.channels)
 
