@@ -199,7 +199,7 @@ optimizations came out of profiling on a Galaxy A17 (Mali-G68,
   HUD/2D drawn outside the block stays at full resolution. The
   dynamic governor adjusts the scale every 30 frames from the
   frame-time EMA with a hysteresis dead band (down 15% when
-  >10% over budget, up 10% when <75% of budget; frame time
+  \>10% over budget, up 10% when <75% of budget; frame time
   includes vsync/target-FPS waiting, so the scale only rises
   when frames finish early). Trade-offs: scene sharpness, and
   one fullscreen composite pass — with
