@@ -53,24 +53,29 @@ proc shapeBatch(prim: PrimKind) =
       shapesTexture.internalSampler =
         samplerFor(shapesTexture.internalFilter, shapesTexture.internalWrap)
     batchBegin(prim, tkColor, shapesTexture.internalTex,
-               shapesTexture.internalSampler)
+               shapesTexture.internalSampler, slim = true)
   else:
-    batchBegin(prim)
-proc shapeVert(p: Vector2, col: Color) =
-  var uv = vec2(0, 0)
+    batchBegin(prim, slim = true)
+proc shapeUv(): Vector2 =
   if shapesTexture.internalTex != nil and shapesTexture.width > 0 and
      shapesTexture.height > 0:
-    uv = vec2((shapesTextureRec.x + shapesTextureRec.width / 2) /
-              shapesTexture.width.float32,
-              (shapesTextureRec.y + shapesTextureRec.height / 2) /
-              shapesTexture.height.float32)
-  vert2d(p, col, uv)
+    vec2((shapesTextureRec.x + shapesTextureRec.width / 2) /
+           shapesTexture.width.float32,
+         (shapesTextureRec.y + shapesTextureRec.height / 2) /
+           shapesTexture.height.float32)
+  else:
+    vec2(0, 0)
+proc shapeVert(p: Vector2, col: Color) =
+  vert2d(p, col, shapeUv())
 proc shapeTri(a, b, c: Vector2, col: Color) =
   shapeBatch(pkTri)
   shapeVert(a, col); shapeVert(b, col); shapeVert(c, col)
 proc shapeQuad(a, b, c, d: Vector2, col: Color) =
-  ## a-b-c-d in order (perimeter).
-  shapeTri(a, b, c, col); shapeTri(a, c, d, col)
+  ## a-b-c-d in order (perimeter): one quad, 4 slim vertices +
+  ## 6 indices on the slim path.
+  shapeBatch(pkTri)
+  let uv = shapeUv()
+  quad2dUv(a, b, c, d, col, [uv, uv, uv, uv])
 proc shapeLine(a, b: Vector2, col: Color) =
   shapeBatch(pkLine)
   shapeVert(a, col); shapeVert(b, col)

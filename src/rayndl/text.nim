@@ -109,14 +109,15 @@ proc freeSDF(bitmap: ptr uint8, userdata: pointer)
 # invalid sequence yields '?' (0x3f) and consumes the bytes raylib
 # would consume, so scanning never stalls or reads out of bounds.
 
-proc decodeUtf8(text: string, start: int, size: var int): int =
+proc decodeUtf8(text: openArray[char], start: int,
+                size: var int): int =
   ## Decode the codepoint at byte offset `start`.
   size = 1
   if start < 0 or start >= text.len: return 0x3f
   let octet = text[start].uint8
   if octet <= 0x7f:
     return octet.int
-  proc tailAt(pos: int): int =
+  template tailAt(pos: int): int =
     if pos >= text.len: -1 else: text[pos].uint8.int
   if (octet and 0xe0) == 0xc0:
     let o1 = tailAt(start + 1)
@@ -167,6 +168,22 @@ proc decodeUtf8(text: string, start: int, size: var int): int =
     if result > 0x10ffff: result = 0x3f
     return result
   0x3f
+
+iterator codepointsOf(text: openArray[char]): int {.inline.} =
+  ## Inline UTF-8 scan with an ASCII fast path: no codepoint seq
+  ## is allocated (DrawText/MeasureText run per frame). Decoding
+  ## is exactly decodeUtf8's, invalid sequences included.
+  var i = 0
+  while i < text.len:
+    let octet = text[i].uint8
+    if octet <= 0x7f:
+      yield octet.int
+      inc i
+    else:
+      var size = 1
+      let cp = decodeUtf8(text, i, size)
+      yield cp
+      i += max(size, 1)
 
 proc encodeUtf8(codepoint: int, into: var string) =
   ## Append one codepoint as UTF-8; invalid values become '?'.
@@ -1320,11 +1337,7 @@ proc MeasureTextEx*(font: Font, text: string, fontSize,
   var lines = 1
   var first = true
   var prevCp = -1
-  var i = 0
-  while i < text.len:
-    var size = 1
-    let cp = decodeUtf8(text, i, size)
-    i += max(size, 1)
+  for cp in codepointsOf(text):
     if cp == '\n'.ord:
       maxW = max(maxW, lineW)
       lineW = 0
@@ -1345,54 +1358,64 @@ proc MeasureText*(text: string, fontSize: int): int =
   ## Measure string width for default font.
   int(MeasureTextEx(GetFontDefault(), text, fontSize.float32, 1).x + 0.5)
 
+template drawGlyphRun(font: Font, position: Vector2,
+                      fontSize, spacing: float32, tint: Color,
+                      source: untyped) =
+  ## Shared glyph loop; `source` is a codepoint iterable (an
+  ## openArray[int] or the inline codepointsOf iterator, which
+  ## allocates nothing). Glyph quads go through the slim indexed
+  ## 2D batch (4 vertices + 6 indices per glyph).
+  let f = if font.glyphCount > 0: font else: GetFontDefault()
+  if f.baseSize != 0 and f.texture.internalTex != nil:
+    let scale = fontSize / f.baseSize.float32
+    let tw = f.texture.width.float32
+    let th = f.texture.height.float32
+    var cx = position.x
+    var baseline = position.y + f.internalAscent * scale
+    # Grayscale atlases sample as alpha; color atlases (image fonts
+    # from LoadFontFromImage) sample as RGBA multiplied by the tint.
+    batchBegin(pkTri, if f.internalAlphaTex: tkAlpha else: tkColor,
+               f.texture.internalTex, f.texture.internalSampler,
+               slim = true)
+    var prevCp = -1
+    for cp in source:
+      if cp == '\n'.ord:
+        cx = position.x
+        baseline += fontSize + textLineSpacing.float32
+        prevCp = -1
+        continue
+      if prevCp >= 0:
+        cx += kernAmount(f, prevCp, cp).float32 * scale
+      prevCp = cp
+      let g = glyphFor(f, cp)
+      let rec = g.internalRec
+      if rec.width > 0 and rec.height > 0:
+        let x0 = cx + g.offsetX.float32 * scale
+        let y0 = baseline + g.offsetY.float32 * scale
+        let x1 = x0 + rec.width * scale
+        let y1 = y0 + rec.height * scale
+        let u0 = rec.x / tw
+        let v0 = rec.y / th
+        let u1 = (rec.x + rec.width) / tw
+        let v1 = (rec.y + rec.height) / th
+        quad2dUv(vec2(x0, y0), vec2(x1, y0), vec2(x1, y1),
+                 vec2(x0, y1), tint,
+                 [vec2(u0, v0), vec2(u1, v0), vec2(u1, v1),
+                  vec2(u0, v1)])
+      cx += g.internalAdvance * scale + spacing
+
 proc drawCodepoints(font: Font, codepoints: openArray[int],
                     position: Vector2, fontSize, spacing: float32,
                     tint: Color) =
-  let f = if font.glyphCount > 0: font else: GetFontDefault()
-  if f.baseSize == 0 or f.texture.internalTex == nil: return
-  let scale = fontSize / f.baseSize.float32
-  let tw = f.texture.width.float32
-  let th = f.texture.height.float32
-  var cx = position.x
-  var baseline = position.y + f.internalAscent * scale
-  # Grayscale atlases sample as alpha; color atlases (image fonts
-  # from LoadFontFromImage) sample as RGBA multiplied by the tint.
-  batchBegin(pkTri, if f.internalAlphaTex: tkAlpha else: tkColor,
-             f.texture.internalTex, f.texture.internalSampler)
-  var prevCp = -1
-  for cp in codepoints:
-    if cp == '\n'.ord:
-      cx = position.x
-      baseline += fontSize + textLineSpacing.float32
-      prevCp = -1
-      continue
-    if prevCp >= 0:
-      cx += kernAmount(f, prevCp, cp).float32 * scale
-    prevCp = cp
-    let g = glyphFor(f, cp)
-    let rec = g.internalRec
-    if rec.width > 0 and rec.height > 0:
-      let x0 = cx + g.offsetX.float32 * scale
-      let y0 = baseline + g.offsetY.float32 * scale
-      let x1 = x0 + rec.width * scale
-      let y1 = y0 + rec.height * scale
-      let u0 = rec.x / tw
-      let v0 = rec.y / th
-      let u1 = (rec.x + rec.width) / tw
-      let v1 = (rec.y + rec.height) / th
-      vert2d(vec2(x0, y0), tint, vec2(u0, v0))
-      vert2d(vec2(x1, y0), tint, vec2(u1, v0))
-      vert2d(vec2(x1, y1), tint, vec2(u1, v1))
-      vert2d(vec2(x0, y0), tint, vec2(u0, v0))
-      vert2d(vec2(x1, y1), tint, vec2(u1, v1))
-      vert2d(vec2(x0, y1), tint, vec2(u0, v1))
-    cx += g.internalAdvance * scale + spacing
+  drawGlyphRun(font, position, fontSize, spacing, tint, codepoints)
 
 proc DrawTextEx*(font: Font, text: string, position: Vector2,
                  fontSize, spacing: float32, tint: Color) =
-  ## Draw text using font and additional parameters.
-  drawCodepoints(font, LoadCodepoints(text), position, fontSize,
-                 spacing, tint)
+  ## Draw text using font and additional parameters. The UTF-8
+  ## scan is inline (ASCII fast path): no codepoint seq is
+  ## allocated per call.
+  drawGlyphRun(font, position, fontSize, spacing, tint,
+               codepointsOf(text))
 
 proc DrawText*(text: string, posX, posY, fontSize: int, color: Color) =
   ## Draw text (using default font).
@@ -1429,8 +1452,28 @@ proc DrawTextCodepoints*(font: Font, codepoints: openArray[int],
   drawCodepoints(font, codepoints, position, fontSize, spacing, tint)
 
 proc DrawFPS*(posX, posY: int) =
-  ## Draw current FPS.
-  DrawText("FPS: " & $fps, posX, posY, 20, LIME)
+  ## Draw current FPS. Formatted into a stack buffer: no string
+  ## or codepoint allocation per frame.
+  var buf: array[24, char]
+  var n = 0
+  for c in "FPS: ":
+    buf[n] = c; inc n
+  var value = fps
+  if value < 0:
+    buf[n] = '-'; inc n
+    value = -value
+  var digits: array[12, char]
+  var d = 0
+  if value == 0:
+    digits[d] = '0'; inc d
+  while value > 0:
+    digits[d] = char('0'.ord + value mod 10); inc d
+    value = value div 10
+  while d > 0:
+    dec d
+    buf[n] = digits[d]; inc n
+  drawGlyphRun(GetFontDefault(), vec2(posX.float32, posY.float32),
+               20, 1, LIME, codepointsOf(buf.toOpenArray(0, n - 1)))
 
 # ------------------------------------------------- image font (XNA style)
 proc imagePixelsRgba(image: Image): seq[uint8] =

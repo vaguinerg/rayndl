@@ -40,6 +40,10 @@ type
     internalWrap*: int
     internalFlipY*: bool       ## RenderTexture: SDL_GPU already delivers it right;
                                ## kept for API compatibility
+    internalOpaque*: bool      ## alpha proven 1 everywhere (set by
+                               ## LoadTextureFromImage; cleared by
+                               ## UpdateTexture*; unknown = false).
+                               ## Used only by FLAG_OPAQUE_NO_BLEND_HINT
   Texture* = Texture2D
 
   RenderTexture2D* = object
@@ -114,6 +118,11 @@ type ConfigFlags* = enum
   FLAG_BORDERLESS_WINDOWED_MODE = 0x00008000
   FLAG_MSAA_4X_HINT = 0x00000020
   FLAG_INTERLACED_HINT = 0x00010000
+  FLAG_OPAQUE_NO_BLEND_HINT = 0x00040000 ## rayndl extra: opt-in;
+    ## DrawMesh/DrawModel draws proven fully opaque (default shader,
+    ## BLEND_ALPHA, material/tint/vertex-color/texture alpha all 1)
+    ## use a pipeline with blending disabled. Anything unproven
+    ## keeps the normal blended pipeline. See README Performance.
   FLAG_DIRECT_SWAPCHAIN_HINT = 0x00020000 ## rayndl extra: render
     ## straight into the swapchain (no offscreen + fullscreen blit;
     ## much cheaper on tile-based mobile GPUs). Trade-off:

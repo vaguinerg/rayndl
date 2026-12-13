@@ -5,12 +5,24 @@
 ## (converted on upload, whatever the source PixelFormat), so every
 ## texture samples the same way in the batch shader; `texture.format`
 ## still reports the source format and UpdateTexture expects pixels
-## in that format. Compressed images (DXT/BC, ASTC) upload raw when
-## the driver supports the format; ETC/PVRT have no SDL_GPU equivalent
-## and fail with a log message.
+## in that format. Compressed images (DXT/BC incl. BC7, every 2D
+## ASTC footprint) upload raw, mip chain included, when the driver
+## supports the format — load them from .astc/.ktx/.ktx2 files via
+## LoadImage/LoadTexture (images.nim). ETC/PVRT have no SDL_GPU
+## equivalent, and a GPU without ASTC (most desktop D3D/Vulkan)
+## cannot sample ASTC blocks: both fail with a clear log message,
+## except that an ASTC image made only of constant-color
+## (void-extent) blocks is CPU-decoded to RGBA8 as a fallback.
+## There is no full ASTC software decoder and no ASTC encoding at
+## load time; bake the format your target GPU supports (ASTC on
+## mobile, BC7/DXT on desktop) into a .ktx offline. Mipmaps for
+## compressed textures must be baked into that file too:
+## GenTextureMipmaps cannot generate into block-compressed
+## textures (no color-target/blit destination), it only works on
+## uncompressed textures, via GPU blit + SDL_GenerateMipmaps.
 ##
-## SetTextureFilter anisotropic modes: backend.samplerFor requests
-## maxAnisotropy 4/8/16, but the device is created with the optional
+## SetTextureFilter anisotropic modes request maxAnisotropy
+## 4/8/16, but the device is created with the optional
 ## anisotropy feature disabled (backend.nim createDevice, for the
 ## Galaxy A17's Mali-G68) — and SDL *asserts* (it does not fail
 ## gracefully) when a sampler asks for anisotropy on such a device.
@@ -37,10 +49,25 @@ const FmtRGBA8 = PIXELFORMAT_UNCOMPRESSED_R8G8B8A8.ord
 
 var anisotropyProbed = false
 var anisotropySupported = false
+# The bindings type GPUSampler as an object; declare the pointer
+# version, as backend.nim does.
+proc createSamplerPtr(device: GPUDevice,
+                      info: ptr GPUSamplerCreateInfo): pointer
+  {.importc: "SDL_CreateGPUSampler", cdecl, dynlib: LibName.}
+var samplerCache: seq[tuple[filter, wrap: int, sampler: pointer]]
 proc effectiveSampler(filter, wrap: int): pointer =
-  ## samplerFor, but never asking SDL for anisotropy the device was
-  ## created without (that is an SDL assertion failure, not an error
-  ## return — verified headless on SwiftShader).
+  ## Sampler for a raylib filter/wrap pair, cached. Two things
+  ## backend.samplerFor cannot do: never ask SDL for anisotropy the
+  ## device was created without (that is an SDL assertion failure,
+  ## not an error return — verified headless on SwiftShader), and
+  ## set maxLod. samplerFor leaves maxLod at 0, which clamps every
+  ## sample to the base level and makes mipmaps dead weight
+  ## (verified: a baked ASTC chain and a generated checkerboard
+  ## chain both sampled level 0 when minified). Trilinear and
+  ## anisotropic modes get maxLod 32; point/bilinear keep maxLod 0,
+  ## matching raylib's non-mipmapped min filters. The same maxLod
+  ## fix is still needed in backend.samplerFor and rlgl's sampler
+  ## creation for shapes/text/vr/rlgl textures.
   var f = filter
   if f >= TEXTURE_FILTER_ANISOTROPIC_4X.ord:
     if not anisotropyProbed and ready:
@@ -53,7 +80,40 @@ proc effectiveSampler(filter, wrap: int): pointer =
               else: "feature disabled, using trilinear"))
     if not anisotropySupported:
       f = TEXTURE_FILTER_TRILINEAR.ord
-  samplerFor(f, wrap)
+  for entry in samplerCache:
+    if entry.filter == f and entry.wrap == wrap:
+      return entry.sampler
+  let lin = f != TEXTURE_FILTER_POINT.ord
+  let addrMode = case wrap
+    of TEXTURE_WRAP_CLAMP.ord: GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE
+    of TEXTURE_WRAP_MIRROR_REPEAT.ord, TEXTURE_WRAP_MIRROR_CLAMP.ord:
+      GPU_SAMPLERADDRESSMODE_MIRRORED_REPEAT
+    else: GPU_SAMPLERADDRESSMODE_REPEAT
+  let aniso = anisotropySupported and
+              f >= TEXTURE_FILTER_ANISOTROPIC_4X.ord
+  var info = GPUSamplerCreateInfo(
+    minFilter: if lin: GPU_FILTER_LINEAR else: GPU_FILTER_NEAREST,
+    magFilter: if lin: GPU_FILTER_LINEAR else: GPU_FILTER_NEAREST,
+    mipmapMode: if f >= TEXTURE_FILTER_TRILINEAR.ord:
+        GPU_SAMPLERMIPMAPMODE_LINEAR else: GPU_SAMPLERMIPMAPMODE_NEAREST,
+    addressModeU: addrMode, addressModeV: addrMode,
+    addressModeW: addrMode,
+    maxAnisotropy: (if aniso:
+        case f
+        of TEXTURE_FILTER_ANISOTROPIC_4X.ord: 4.0'f32
+        of TEXTURE_FILTER_ANISOTROPIC_8X.ord: 8.0'f32
+        else: 16.0'f32
+      else: 1.0'f32),
+    minLod: 0,
+    maxLod: if f >= TEXTURE_FILTER_TRILINEAR.ord: 32.0'f32
+            else: 0.0'f32,
+    enableAnisotropy: aniso)
+  result = createSamplerPtr(device, addr info)
+  if result == nil and info.enableAnisotropy:
+    info.enableAnisotropy = false
+    info.maxAnisotropy = 1
+    result = createSamplerPtr(device, addr info)
+  samplerCache.add((f, wrap, result))
 
 proc uploadRegion(tex: GPUTexture, pixels: pointer, x, y, w, h,
                   layer, level, bpp: int) =
@@ -82,10 +142,11 @@ proc uploadRegion(tex: GPUTexture, pixels: pointer, x, y, w, h,
   releaseGPUTransferBuffer(device, tb)
 
 proc uploadRaw(tex: GPUTexture, pixels: pointer, byteCount, w, h,
-               layer, level: int) =
+               layer, level: int, x: int = 0, y: int = 0) =
   ## Upload an exact byte count (compressed blocks). pixelsPerRow is
   ## in texels; for block formats SDL expects the block-row texel
-  ## count, which for a full level equals w.
+  ## count, which for a full level equals w. x/y must be aligned to
+  ## the block footprint (checked by the caller).
   var tbInfo = GPUTransferBufferCreateInfo(
     usage: GPU_TRANSFERBUFFERUSAGE_UPLOAD, size: byteCount.uint32)
   let tb = createGPUTransferBuffer(device, addr tbInfo)
@@ -99,7 +160,7 @@ proc uploadRaw(tex: GPUTexture, pixels: pointer, byteCount, w, h,
     pixelsPerRow: w.uint32, rowsPerLayer: h.uint32)
   var dst = GPUTextureRegion(texture: cast[ptr GPUTexture](tex),
     mipLevel: level.uint32, layer: layer.uint32,
-    w: w.uint32, h: h.uint32, d: 1)
+    x: x.uint32, y: y.uint32, w: w.uint32, h: h.uint32, d: 1)
   uploadToGPUTexture(copy, addr src, addr dst, false)
   endGPUCopyPass(copy)
   discard submitGPUCommandBuffer(c)
@@ -121,8 +182,8 @@ proc makeTexture(w, h: int, usage: uint32, levels: int = 1,
     internalFilter: TEXTURE_FILTER_POINT.ord,
     internalWrap: TEXTURE_WRAP_REPEAT.ord)
   inc nextTexId
-  result.internalSampler = samplerFor(result.internalFilter,
-                                      result.internalWrap)
+  result.internalSampler = effectiveSampler(result.internalFilter,
+                                            result.internalWrap)
   registerTextureId(result.id, result.internalTex,
                     result.internalSampler, w, h, format,
                     isCube = texType == GPU_TEXTURETYPE_CUBE)
@@ -133,36 +194,99 @@ proc compressedGpuFormat(format: int): GPUTextureFormat =
      PIXELFORMAT_COMPRESSED_DXT1_RGBA: GPU_TEXTUREFORMAT_BC1_RGBA_UNORM
   of PIXELFORMAT_COMPRESSED_DXT3_RGBA: GPU_TEXTUREFORMAT_BC2_RGBA_UNORM
   of PIXELFORMAT_COMPRESSED_DXT5_RGBA: GPU_TEXTUREFORMAT_BC3_RGBA_UNORM
+  of PIXELFORMAT_COMPRESSED_BC7_RGBA: GPU_TEXTUREFORMAT_BC7_RGBA_UNORM
   of PIXELFORMAT_COMPRESSED_ASTC_4x4_RGBA:
     GPU_TEXTUREFORMAT_ASTC_4x4_UNORM
+  of PIXELFORMAT_COMPRESSED_ASTC_5x4_RGBA:
+    GPU_TEXTUREFORMAT_ASTC_5x4_UNORM
+  of PIXELFORMAT_COMPRESSED_ASTC_5x5_RGBA:
+    GPU_TEXTUREFORMAT_ASTC_5x5_UNORM
+  of PIXELFORMAT_COMPRESSED_ASTC_6x5_RGBA:
+    GPU_TEXTUREFORMAT_ASTC_6x5_UNORM
+  of PIXELFORMAT_COMPRESSED_ASTC_6x6_RGBA:
+    GPU_TEXTUREFORMAT_ASTC_6x6_UNORM
+  of PIXELFORMAT_COMPRESSED_ASTC_8x5_RGBA:
+    GPU_TEXTUREFORMAT_ASTC_8x5_UNORM
+  of PIXELFORMAT_COMPRESSED_ASTC_8x6_RGBA:
+    GPU_TEXTUREFORMAT_ASTC_8x6_UNORM
   of PIXELFORMAT_COMPRESSED_ASTC_8x8_RGBA:
     GPU_TEXTUREFORMAT_ASTC_8x8_UNORM
+  of PIXELFORMAT_COMPRESSED_ASTC_10x5_RGBA:
+    GPU_TEXTUREFORMAT_ASTC_10x5_UNORM
+  of PIXELFORMAT_COMPRESSED_ASTC_10x6_RGBA:
+    GPU_TEXTUREFORMAT_ASTC_10x6_UNORM
+  of PIXELFORMAT_COMPRESSED_ASTC_10x8_RGBA:
+    GPU_TEXTUREFORMAT_ASTC_10x8_UNORM
+  of PIXELFORMAT_COMPRESSED_ASTC_10x10_RGBA:
+    GPU_TEXTUREFORMAT_ASTC_10x10_UNORM
+  of PIXELFORMAT_COMPRESSED_ASTC_12x10_RGBA:
+    GPU_TEXTUREFORMAT_ASTC_12x10_UNORM
+  of PIXELFORMAT_COMPRESSED_ASTC_12x12_RGBA:
+    GPU_TEXTUREFORMAT_ASTC_12x12_UNORM
   else: GPU_TEXTUREFORMAT_INVALID
+  # ETC1/ETC2/PVRT fall through: SDL_GPU has no such format, even
+  # on GPUs (Mali) whose Vulkan driver supports ETC2 natively.
+
+proc GenTextureMipmaps*(texture: var Texture2D) # forward (below)
 
 proc LoadTextureFromImage*(image: Image): Texture2D =
+  ## Upload an image, mip chain included. Compressed images upload
+  ## raw when the GPU supports the format; when it does not, an
+  ## ASTC image of constant-color blocks falls back to a CPU
+  ## decode (texture.format becomes RGBA8), anything else fails
+  ## with a log message naming the format.
   if not IsImageValid(image) or not ready:
     if not ready:
       logMsg("LoadTextureFromImage: no window/GPU yet")
     return Texture2D()
-  let levels = max(image.mipmaps, 1)
+  let maxLevels = maxMipLevels(image.width, image.height)
+  let levels = clamp(max(image.mipmaps, 1), 1, maxLevels)
+  if image.mipmaps > levels:
+    logMsg("LoadTextureFromImage: clamping mipmaps " &
+           $image.mipmaps & " to " & $levels & " for " &
+           $image.width & "x" & $image.height)
+  if image.data.len < mipLevelOffset(image, levels):
+    logMsg("LoadTextureFromImage: image data truncated for " &
+           $levels & " mip levels")
+    return Texture2D()
   if isCompressedFormat(image.format):
     let gpuFormat = compressedGpuFormat(image.format)
     if gpuFormat == GPU_TEXTUREFORMAT_INVALID or
        not gpuTextureSupportsFormat(device, gpuFormat,
              GPU_TEXTURETYPE_2D, GPU_TEXTUREUSAGE_SAMPLER.uint32):
+      let bs = astcBlockSize(image.format)
+      if bs.w > 0:
+        var decoded = decodeAstcConstantBlocks(image)
+        if IsImageValid(decoded):
+          logMsg("LoadTextureFromImage: GPU has no ASTC " & $bs.w &
+                 "x" & $bs.h & " support; constant-color blocks " &
+                 "CPU-decoded to RGBA8")
+          result = LoadTextureFromImage(decoded)
+          if levels > 1 and result.internalTex != nil:
+            GenTextureMipmaps(result)
+          return
       logMsg("LoadTextureFromImage: compressed format " &
-             $image.format & " not supported by this GPU/SDL_GPU")
+             $image.format &
+             (if bs.w > 0: " (ASTC " & $bs.w & "x" & $bs.h & ")"
+              else: "") &
+             " not supported by this GPU/SDL_GPU; bake a format " &
+             "it supports (ASTC on mobile, BC7/DXT on desktop) " &
+             "into a .ktx, or load the image uncompressed")
       return Texture2D()
     result = makeTexture(image.width, image.height,
       GPU_TEXTUREUSAGE_SAMPLER.uint32, levels, gpuFormat)
     if result.internalTex == nil: return Texture2D()
     result.format = image.format
+    # Only DXT1_RGB is provably opaque among compressed formats
+    # (the rest carry alpha we do not decode to check).
+    result.internalOpaque =
+      image.format == PIXELFORMAT_COMPRESSED_DXT1_RGB.ord
+    setTextureOpaque(result.id, result.internalOpaque)
     for level in 0 ..< levels:
       let lw = max(image.width shr level, 1)
       let lh = max(image.height shr level, 1)
       let size = GetPixelDataSize(lw, lh, image.format)
       let off = mipLevelOffset(image, level)
-      if off + size > image.data.len: break
       uploadRaw(cast[GPUTexture](result.internalTex),
                 unsafeAddr image.data[off], size, lw, lh, 0, level)
     return
@@ -178,11 +302,21 @@ proc LoadTextureFromImage*(image: Image): Texture2D =
     let off = mipLevelOffset(image, level)
     let size = mipLevelSize(image.width, image.height, image.format,
                             level)
-    if off + size > image.data.len: break
     var levelImage = Image(width: lw, height: lh, mipmaps: 1,
                            format: image.format)
     levelImage.data = image.data[off ..< off + size]
     let rgba = imageToRgba8(levelImage)
+    if level == 0:
+      # Proven-opaque proof for FLAG_OPAQUE_NO_BLEND_HINT: every
+      # base-level alpha is 255 (mip levels average alphas, so
+      # they stay 255 too). Formats without alpha convert to 255.
+      result.internalOpaque = rgba.len >= lw * lh * 4
+      if result.internalOpaque:
+        for i in 0 ..< lw * lh:
+          if rgba[i * 4 + 3] != 255:
+            result.internalOpaque = false
+            break
+      setTextureOpaque(result.id, result.internalOpaque)
     uploadRegion(cast[GPUTexture](result.internalTex),
                  unsafeAddr rgba[0], 0, 0, lw, lh, 0, level, 4)
 
@@ -198,6 +332,7 @@ proc UnloadTexture*(texture: Texture2D) =
     releaseGPUTexture(device, cast[GPUTexture](texture.internalTex))
 
 proc IsTextureReady*(texture: Texture2D): bool =
+  ## Check whether a texture is loaded on the GPU
   resolveTexture(texture).internalTex != nil
 
 proc IsTextureValid*(texture: Texture2D): bool =
@@ -230,6 +365,7 @@ proc UnloadRenderTexture*(target: RenderTexture2D) =
     releaseGPUTexture(device, cast[GPUTexture](depthTex))
 
 proc IsRenderTextureReady*(target: RenderTexture2D): bool =
+  ## Check whether a render texture is loaded on the GPU
   resolveTexture(target.texture).internalTex != nil
 
 proc IsRenderTextureValid*(target: RenderTexture2D): bool =
@@ -342,15 +478,26 @@ proc UpdateTextureRec*(texture: Texture2D, rec: Rectangle,
   let texture = resolveTexture(texture)
   if texture.internalTex == nil or not ready or pixels.len == 0:
     return
+  # New pixels are unproven: drop the opaque proof for every
+  # copy of this texture id.
+  setTextureOpaque(texture.id, false)
   let x = clamp(rec.x.int, 0, texture.width)
   let y = clamp(rec.y.int, 0, texture.height)
   let w = clamp(rec.width.int, 0, texture.width - x)
   let h = clamp(rec.height.int, 0, texture.height - y)
   if w <= 0 or h <= 0: return
   if isCompressedFormat(texture.format):
+    # Block uploads must start on a block boundary.
+    let bs = astcBlockSize(texture.format)
+    let (bw, bh) = if bs.w > 0: bs else: (4, 4)
+    if x mod bw != 0 or y mod bh != 0:
+      logMsg("UpdateTextureRec: compressed update at " & $x & "," &
+             $y & " is not aligned to the " & $bw & "x" & $bh &
+             " block footprint")
+      return
     let size = min(GetPixelDataSize(w, h, texture.format), pixels.len)
     uploadRaw(cast[GPUTexture](texture.internalTex),
-              unsafeAddr pixels[0], size, w, h, 0, 0)
+              unsafeAddr pixels[0], size, w, h, 0, 0, x, y)
     return
   let rgba = convertPixels(pixels, w, h, texture.format)
   uploadRegion(cast[GPUTexture](texture.internalTex),
@@ -373,28 +520,101 @@ proc UpdateTexture*(texture: Texture2D, pixels: pointer) =
   UpdateTextureRec(texture,
     rect(0, 0, texture.width.float32, texture.height.float32), pixels)
 
+proc downloadRegion(tex: pointer, w, h, bpp: int): seq[uint8] =
+  ## Synchronous download of a texture's base level with an
+  ## explicit bytes-per-pixel (backend.downloadPixels is RGBA8).
+  if tex == nil or not ready: return @[]
+  let size = (w * h * bpp).uint32
+  var tbInfo = GPUTransferBufferCreateInfo(
+    usage: GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, size: size)
+  let tb = createGPUTransferBuffer(device, addr tbInfo)
+  let c = acquireGPUCommandBuffer(device)
+  let copy = beginGPUCopyPass(c)
+  var src = GPUTextureRegion(texture: cast[ptr GPUTexture](tex),
+    w: w.uint32, h: h.uint32, d: 1)
+  var dst = GPUTextureTransferInfo(
+    transferBuffer: cast[ptr GPUTransferBuffer](tb),
+    pixelsPerRow: w.uint32, rowsPerLayer: h.uint32)
+  downloadFromGPUTexture(copy, addr src, addr dst)
+  endGPUCopyPass(copy)
+  let fence = submitGPUCommandBufferAndAcquireFence(c)
+  var fences = [fence]
+  discard waitForGPUFences(device, true, fences)
+  releaseGPUFence(device, fence)
+  let mapped = mapGPUTransferBuffer(device, tb, false)
+  result = newSeq[uint8](size.int)
+  copyMem(addr result[0], mapped, size.int)
+  unmapGPUTransferBuffer(device, tb)
+  releaseGPUTransferBuffer(device, tb)
+
+proc boxDownsample(src: openArray[uint8], w, h, bpp: int):
+    tuple[data: seq[uint8], w, h: int] =
+  ## One mip level from the previous: 2x2 box average with edge
+  ## replication, same rule as ImageMipmaps (CPU fallback path).
+  result.w = max(w div 2, 1)
+  result.h = max(h div 2, 1)
+  result.data = newSeq[uint8](result.w * result.h * bpp)
+  for y in 0 ..< result.h:
+    for x in 0 ..< result.w:
+      for ch in 0 ..< bpp:
+        var acc = 0
+        for dy in 0 .. 1:
+          let sy = min(y * 2 + dy, h - 1)
+          for dx in 0 .. 1:
+            let sx = min(x * 2 + dx, w - 1)
+            acc += src[(sy * w + sx) * bpp + ch].int
+        result.data[(y * result.w + x) * bpp + ch] =
+          uint8((acc + 2) div 4)
+
 proc GenTextureMipmaps*(texture: var Texture2D) =
-  ## SDL_GPU textures are immutable, so the texture is recreated with
-  ## a full mip chain (same id/filter/wrap/format fields), the base
-  ## level is re-uploaded and SDL generates the smaller levels.
-  ## Not meaningful for render textures or compressed textures.
+  ## Generate the full mip chain. SDL_GPU textures are immutable,
+  ## so the texture is recreated with all levels (same id, filter,
+  ## wrap and format fields), the base level is blitted across on
+  ## the GPU and SDL_GenerateMipmapsForGPUTexture fills the rest;
+  ## when the internal format cannot be a color target, the chain
+  ## is box-filtered on the CPU and uploaded level by level.
+  ## Call outside BeginDrawing/EndDrawing. Not for render/depth/
+  ## cubemap textures, and not for compressed textures: block
+  ## formats have no color-target/blit destination, so their mip
+  ## chain must be baked into the .ktx file (a compressed texture
+  ## that already has the full chain is a no-op). Neither path is
+  ## sRGB- or alpha-weighted, matching raylib/SDL behavior.
   texture = resolveTexture(texture)
   if texture.internalTex == nil or not ready: return
-  if isCompressedFormat(texture.format):
-    logMsg("GenTextureMipmaps: not supported for compressed textures")
+  if inFrame:
+    logMsg("GenTextureMipmaps: call outside BeginDrawing/EndDrawing")
     return
-  var levels = 1
-  var w = texture.width
-  var h = texture.height
-  while w > 1 or h > 1:
-    w = max(w div 2, 1)
-    h = max(h div 2, 1)
-    inc levels
+  let reg = resolveTextureId(texture.id)
+  if reg.tex == texture.internalTex and (reg.isDepth or reg.isCube):
+    logMsg("GenTextureMipmaps: not supported for depth/cubemap " &
+           "textures")
+    return
+  let levels = maxMipLevels(texture.width, texture.height)
   if levels == 1:
     texture.mipmaps = 1
     return
-  let pixels = downloadPixels(cast[GPUTexture](texture.internalTex),
-                              texture.width, texture.height)
+  if isCompressedFormat(texture.format):
+    if texture.mipmaps >= levels: return
+    logMsg("GenTextureMipmaps: cannot generate mipmaps for " &
+           "compressed format " & $texture.format & " (" &
+           $texture.mipmaps & " of " & $levels &
+           " levels); bake the chain into the .ktx file")
+    return
+  let gpuFormat = if reg.tex == texture.internalTex and
+                     reg.gpuFormat != GPU_TEXTUREFORMAT_INVALID:
+                    reg.gpuFormat
+                  else: GPU_TEXTUREFORMAT_R8G8B8A8_UNORM
+  let bpp = case gpuFormat
+    of GPU_TEXTUREFORMAT_R8_UNORM: 1
+    of GPU_TEXTUREFORMAT_R8G8B8A8_UNORM: 4
+    else: 0
+  if bpp == 0:
+    logMsg("GenTextureMipmaps: unsupported internal format " &
+           $gpuFormat)
+    return
+  let canColorTarget = gpuTextureSupportsFormat(device, gpuFormat,
+    GPU_TEXTURETYPE_2D, GPU_TEXTUREUSAGE_SAMPLER.uint32 or
+    GPU_TEXTUREUSAGE_COLOR_TARGET.uint32)
   let oldTex = texture.internalTex
   let keepId = texture.id
   let keepFormat = texture.format
@@ -402,25 +622,58 @@ proc GenTextureMipmaps*(texture: var Texture2D) =
   let keepWrap = texture.internalWrap
   var fresh = makeTexture(texture.width, texture.height,
     GPU_TEXTUREUSAGE_SAMPLER.uint32 or
-    GPU_TEXTUREUSAGE_COLOR_TARGET.uint32, levels)
+    (if canColorTarget: GPU_TEXTUREUSAGE_COLOR_TARGET.uint32 else: 0),
+    levels, gpuFormat)
   if fresh.internalTex == nil:
     logMsg("GenTextureMipmaps: could not recreate texture")
     return
-  uploadRegion(cast[GPUTexture](fresh.internalTex),
-               unsafeAddr pixels[0], 0, 0, texture.width,
-               texture.height, 0, 0, 4)
-  let c = acquireGPUCommandBuffer(device)
-  generateMipmapsForGPUTexture(c,
-    cast[GPUTexture](fresh.internalTex))
-  discard submitGPUCommandBuffer(c)
+  if canColorTarget:
+    # GPU path: blit the base level, generate the chain, one
+    # command buffer, no CPU round-trip.
+    let c = acquireGPUCommandBuffer(device)
+    var blit: GPUBlitInfo
+    blit.source = GPUBlitRegion(
+      texture: cast[ptr GPUTexture](oldTex),
+      w: texture.width.uint32, h: texture.height.uint32)
+    blit.destination = GPUBlitRegion(
+      texture: cast[ptr GPUTexture](fresh.internalTex),
+      w: texture.width.uint32, h: texture.height.uint32)
+    blit.loadOp = GPU_LOADOP_DONT_CARE
+    blit.filter = GPU_FILTER_NEAREST
+    blitGPUTexture(c, addr blit)
+    generateMipmapsForGPUTexture(c,
+      cast[GPUTexture](fresh.internalTex))
+    discard submitGPUCommandBuffer(c)
+  else:
+    # CPU fallback: download once, box-filter, upload each level.
+    logMsg("GenTextureMipmaps: format cannot be a color target, " &
+           "generating mipmaps on the CPU")
+    var pixels = downloadRegion(oldTex, texture.width,
+                                texture.height, bpp)
+    if pixels.len == 0:
+      unregisterTextureId(fresh.id, fresh.internalTex)
+      releaseGPUTexture(device, cast[GPUTexture](fresh.internalTex))
+      logMsg("GenTextureMipmaps: base level download failed")
+      return
+    uploadRegion(cast[GPUTexture](fresh.internalTex),
+                 unsafeAddr pixels[0], 0, 0, texture.width,
+                 texture.height, 0, 0, bpp)
+    var (lw, lh) = (texture.width, texture.height)
+    for level in 1 ..< levels:
+      let next = boxDownsample(pixels, lw, lh, bpp)
+      pixels = next.data
+      lw = next.w
+      lh = next.h
+      uploadRegion(cast[GPUTexture](fresh.internalTex),
+                   unsafeAddr pixels[0], 0, 0, lw, lh, 0, level, bpp)
+  unregisterTextureId(fresh.id, fresh.internalTex)
   releaseGPUTexture(device, cast[GPUTexture](oldTex))
   fresh.id = keepId
   fresh.format = keepFormat
+  fresh.internalOpaque = texture.internalOpaque
   fresh.internalFilter = keepFilter
   fresh.internalWrap = keepWrap
   fresh.internalSampler = effectiveSampler(keepFilter, keepWrap)
-  dec nextTexId # makeTexture consumed an id we are not using
-  unregisterTextureId(fresh.id, fresh.internalTex)
   texture = fresh
   registerTextureId(texture)
 
@@ -453,13 +706,9 @@ proc emitTexQuad(texture: Texture2D, corners: array[4, Vector2],
   ## corners in perimeter order: top-left, top-right, bottom-right,
   ## bottom-left (already transformed).
   batchBegin(pkTri, tkColor, texture.internalTex,
-             texture.internalSampler)
-  vert2d(corners[0], tint, vec2(u0, v0))
-  vert2d(corners[1], tint, vec2(u1, v0))
-  vert2d(corners[2], tint, vec2(u1, v1))
-  vert2d(corners[0], tint, vec2(u0, v0))
-  vert2d(corners[2], tint, vec2(u1, v1))
-  vert2d(corners[3], tint, vec2(u0, v1))
+             texture.internalSampler, slim = true)
+  quad2dUv(corners[0], corners[1], corners[2], corners[3], tint,
+           [vec2(u0, v0), vec2(u1, v0), vec2(u1, v1), vec2(u0, v1)])
 
 proc drawTexQuad(textureIn: Texture2D, source, dest: Rectangle,
                  origin: Vector2, rotation: float32, tint: Color) =
