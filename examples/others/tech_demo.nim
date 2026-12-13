@@ -72,7 +72,7 @@ const SceneTech = [
 # elements, MSAA 4x, all on frame one) reset the Android GUI
 # on a Galaxy A17, likely GPU memory/watchdog. Ceilings are
 # sized for that class of device (Mali-G68, shared memory).
-const MaxCounts = [3000, 4, 2500, 1600, 48, 3000, 240]
+const MaxCounts = [15000, 4, 5000, 5000, 250, 4000, 150]
   # trees, lights, smoke, buildings, creatures, 2D elements, spheres
 const RampStartFraction = 0.08'f32 # start at 8% of the ceiling
 const RampStepSecs  = 0.75'f32

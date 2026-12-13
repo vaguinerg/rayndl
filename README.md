@@ -518,9 +518,9 @@ shadow-casting lights, transparent smoke billboards, a
 frustum-culled city with drawn/culled counters, GPU-skinned
 procedural creatures, a heavy 2D HUD, and mipmapped checker
 spheres. It is a benchmark **by quantity with a fixed ceiling per
-scene** (3,000 trees = 6,000 instances, 4 shadow lights, 2,500
-smoke billboards, 1,600 buildings, 48 creatures, 3,000 2D
-elements, 240 spheres): each scene starts at 8% of its ceiling
+scene** (15,000 trees = 30,000 instances, 4 shadow lights, 5,000
+smoke billboards, 5,000 buildings, 250 creatures, 4,000 2D
+elements, 150 spheres): each scene starts at 8% of its ceiling
 and ramps the quantity up every 0.75 s while the FPS stays at or
 above 58, stepping back (x0.8) whenever the FPS drops below 55.
 The HUD shows current count, ceiling, maximum reached (the
