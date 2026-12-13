@@ -59,16 +59,204 @@ optimizations came out of profiling on a Galaxy A17 (Mali-G68,
   (~10 MB/frame at 2340x1080) was pure waste. Always on, no flag, no
   trade-off; render textures keep their own depth behavior.
 
-- **Static meshes live on the GPU**: `UploadMesh(mesh, false)` (also
-  done automatically by `GenMesh*`, `LoadModel` and
-  `LoadModelFromMesh`, as in raylib) creates a persistent GPU vertex
-  buffer. `DrawMesh`/`DrawModel` with the default material then draw
-  straight from it with an MVP uniform — no per-frame CPU vertex
+- **Static meshes live on the GPU, in a slim indexed format**:
+  `UploadMesh(mesh, false)` (also done automatically by `GenMesh*`,
+  `LoadModel` and `LoadModelFromMesh`, as in raylib) creates
+  persistent GPU buffers holding 32-byte vertices (float3 position,
+  snorm8x4 packed normal, float2 uv, unorm8x4 color, 4 bytes of
+  padding) plus a uint16 index buffer (uint32 above 65536
+  vertices). `DrawMesh`/`DrawModel` then draw indexed straight
+  from them with an MVP uniform — no per-frame CPU vertex
   expansion or upload (a 63x63-cell maze scene dropped from
-  ~16.5 MB/frame of vertex upload to ~30 KB, just the HUD).
-  Custom/material shaders, instancing, skinning, wires/points and
-  `dynamic=true` meshes keep the CPU batch path; `UpdateMeshBuffer`
-  re-uploads the static buffer.
+  ~16.5 MB/frame of vertex upload to ~30 KB, just the HUD), and
+  far less GPU memory/bandwidth than the old triangle-expanded
+  192-byte format: an 80k-triangle plane (40,401 vertices) takes
+  1,772,832 bytes of buffers instead of 46,080,000 (26x less).
+  Indexed meshes keep their vertices as-is; unindexed meshes are
+  deduplicated by exact packed vertex at upload time (a one-time
+  CPU cost) instead of getting sequential indices. Missing
+  colors default to white, missing uvs to (0,0), missing normals
+  to +Y, and a zero normal shades ambient-only, matching the CPU
+  path; normals are stored normalized in 1/127 steps, which is
+  invisible in the fixed-light shading.
+  Custom/material shaders (`BeginShaderMode`, `material.shaderId`,
+  including rlights' model and shadow-depth shaders) draw from
+  the same buffers: a fragment-only shader uses a passthrough
+  static vertex shader (raw vertex color, no CPU lighting), a
+  GLSL vertex shader gets a generated static variant (same body
+  and uniforms; the `gl_Position` preset becomes
+  `mvp * vertexPosition`, `instanceTransform` reads as the draw
+  transform, built lazily on the first static mesh draw), and a
+  precompiled SPIR-V/MSL vertex shader whose inputs fit the
+  static layouts is used as-is (rlights registers dedicated
+  static variants of its embedded shaders through the
+  `attachStaticVertexShaderVariant` extension, so nothing needs
+  glslc on the device). Shaders inputting tangent, second UV set
+  or bone data use a full 48-byte layout (plus snorm8x4 tangent,
+  float2 uv2, unorm8x4 bone ids/weights) uploaded lazily on
+  first need; GPU skinning (`boneMatrices`) works from it. A
+  20k-triangle plane under a custom shader or rlights (shadow
+  cast included) went from 11,520,000 bytes of vertex upload per
+  frame to 0. Wires/points, VR, `dynamic=true` meshes, animated
+  meshes beyond the GPU bone capacity, and shaders that do not
+  qualify (DXIL binaries, clip-position inputs in precompiled
+  stages) keep the CPU batch path (full 192-byte vertices with
+  every raylib attribute). Triangles with out-of-range indices
+  are dropped whole on the static path (the CPU path skips the
+  offending vertices). Editing a
+  mesh's CPU arrays after `UploadMesh` does not change what is
+  drawn until `UpdateMeshBuffer`, which repacks and re-uploads
+  both layouts; `UnloadMesh` frees them. On the static path
+  `vertexNormal`/`vertexTangent` arrive normalized in snorm8
+  steps and bone weights in 1/255 steps (the CPU path passes
+  them raw); bone ids are exact.
+
+- **Slim indexed 2D batch**: default-shader 2D drawing (shapes,
+  sprites/`DrawTexture*`, text, raygui, HUD) no longer expands
+  into 192-byte vertices. It accumulates 20-byte indexed vertices
+  (clip-space xy as float2 — 2D clip z is always 0 and w always
+  1, restored by a dedicated embedded vertex shader — uv float2,
+  unorm8x4 color) plus uint32 indices; a quad is 4 vertices + 6
+  indices = 104 bytes uploaded instead of 6 x 192 = 1152 (11x
+  less). A HUD frame of 100 text glyphs + 10 rectangles uploads
+  11,440 bytes instead of 126,720. Colors are stored as the exact
+  `uint8/255` values the full batch computed from a `Color`, and
+  positions/uvs keep full float32 precision, so output is
+  identical. Merging only happens within the same format and
+  state (texture, blend, scissor, ...), so drawing order —
+  transparency and HUD layering included — is preserved exactly;
+  `BeginShaderMode` in the middle of a HUD switches to the full
+  batch for those draws and back afterwards. The full 192-byte
+  batch remains for custom shaders, rlgl, 3D immediate geometry
+  (`DrawCube`/`DrawGrid`/3D lines/billboards), wires/points and
+  VR. Indices are uint32, so there is no 64k-vertex flush
+  boundary: the slim vertex/index buffers simply grow to the
+  largest frame and cycle per frame like the full batch.
+  `DrawText`/`DrawTextEx`/`DrawFPS`/`MeasureText` also scan
+  UTF-8 inline with an ASCII fast path — no codepoint sequence
+  (or, for `DrawFPS`, string) is allocated per call; codepoints
+  outside the font and invalid UTF-8 keep the exact `'?'`
+  fallback behavior.
+
+- **Real GPU instancing and GPU skinning**: `DrawMeshInstanced`
+  on an uploaded mesh is one indexed instanced draw call from the
+  static buffers; the only per-frame upload is the instance
+  matrices (64 bytes each — 1,000 instances = 64,000 bytes and 1
+  draw call, `gl_InstanceID` is the real instance index).
+  Animated meshes skin in the vertex shader from the full layout:
+  custom shaders declaring `boneMatrices` skin themselves with
+  the auto-fed matrices, while the default material, fragment-only
+  shaders and rlights use internal skinning variants (128 bones
+  max, bone matrices pushed per draw). `UpdateModelAnimation`
+  therefore only computes bone matrices; `animVertices`/
+  `animNormals` are CPU-deformed lazily by the library readers
+  that need them (CPU fallback draws, wires/points,
+  `GetRayCollisionMesh`), so reading them directly right after
+  `UpdateModelAnimation` may return the previous pose. Bone
+  weights pack in 1/255 steps on the GPU path. Dynamic meshes,
+  VR, shaders without an instanced/skinned variant and meshes
+  over the bone capacity keep the per-instance / CPU-skinning
+  paths with identical semantics.
+
+- **Opt-in frustum culling** (`rlEnableFrustumCulling()`, off by
+  default): `BeginMode3D` stores the current frustum (nested
+  blocks save/restore it, so the rlights shadow cast tests
+  against the light frustum) and `DrawMesh`/`DrawModel` skip
+  draws whose cached bind-pose bounding sphere (computed at
+  `UploadMesh`, recomputed by `UpdateMeshBuffer` index 0) is
+  fully outside it — before any vertex work. Instanced draws,
+  VR, animated meshes, billboards, 3D primitives and rlgl draws
+  are never culled. Enabling it must not change the image
+  (verified pixel-identical, shadow scene included); the one
+  exception is a custom vertex shader that displaces vertices
+  beyond the bounding sphere (wind, explosions) — add slack with
+  `rlSetFrustumCullingMargin(worldUnits)` or leave culling off
+  for that content. `frustumCullingStats()` reports
+  tested/culled counts for on-device verification. There is no
+  mesh LOD; culling plus mipmaps are the distance tools.
+
+- **Opt-in opaque no-blend** (`FLAG_OPAQUE_NO_BLEND_HINT`, off by
+  default): a `DrawMesh`/`DrawModel` draw whose fragment alpha
+  is *proven* 1 — default shader only, `BLEND_ALPHA`, material
+  diffuse color and tint alpha 255, vertex colors proven opaque
+  at upload, diffuse texture proven opaque at load (or none) —
+  uses a pipeline with blending disabled, skipping the
+  destination read on tile GPUs. At alpha 1, alpha blending is
+  `src*1 + dst*0`, so this is pixel-identical (verified);
+  anything unproven (custom shader, other blend modes,
+  translucent tint/texture, instancing, VR, dynamic/CPU path)
+  keeps the normal blended pipeline. `UpdateTexture` drops a
+  texture's opaque proof. Without the flag, behavior is exactly
+  as before.
+
+- **Opt-in render scale** (`SetRenderScale(scale)`,
+  `SetDynamicRenderScale(targetFps, minScale = 0.5)`): the 3D
+  scene inside `BeginMode3D` blocks on the screen target renders
+  into a reduced target (scale clamped 0.5..1.0, so shading cost
+  drops with scale² — 0.5 is quarter pixels) and composites back
+  upscaled with linear filtering and premultiplied alpha, so
+  the `ClearBackground` color/2D backdrop shows through and
+  HUD/2D drawn outside the block stays at full resolution. The
+  dynamic governor adjusts the scale every 30 frames from the
+  frame-time EMA with a hysteresis dead band (down 15% when
+  >10% over budget, up 10% when <75% of budget; frame time
+  includes vsync/target-FPS waiting, so the scale only rises
+  when frames finish early). Trade-offs: scene sharpness, and
+  one fullscreen composite pass — with
+  `FLAG_DIRECT_SWAPCHAIN_HINT` the composite quad reintroduces
+  a fullscreen pass into the swapchain (sampling the reduced
+  target); with MSAA the scene renders MSAA at the reduced size,
+  resolves, and composites into the MSAA screen target. Render
+  textures (shadow maps) and VR are not scaled. Screenshots are
+  the full-resolution composited image (inside the frame, or
+  outside it without the direct-swapchain flag). Translucent 3D
+  content composites premultiplied — exact for one layer over
+  the backdrop, approximate for stacked translucency — and depth
+  resets between separate `BeginMode3D` blocks of a frame.
+
+- **Compressed textures and real mipmaps**: ASTC (every 2D
+  footprint) and BC/DXT textures upload raw, mip chain included,
+  from `.astc`/`.ktx`/`.ktx2` files when the GPU supports the
+  format (`LoadTexture`/`LoadTextureFromImage`, helpers
+  `astcBlockSize`/`astcFormatForBlockSize`); `GenTextureMipmaps`
+  generates the full chain on the GPU for uncompressed textures.
+  Samplers now set `maxLod` correctly (32 for
+  trilinear/anisotropic and mipmapped rlgl filters, 0 for
+  point/bilinear) in every sampler cache — SDL_GPU's default
+  `maxLod` 0 clamped sampling to the base level, so mip chains
+  used to be dead weight; minified textures now actually sample
+  them, which can change (improve) the look of minified
+  textured surfaces. Limits: no general ASTC software decoder
+  (only constant-color void-extent blocks decode on the CPU as a
+  fallback), no ASTC encoding at load time (bake offline), KTX2
+  supercompression (zstd/zlib/Basis) is not supported, and
+  `GenTextureMipmaps` cannot generate into block-compressed
+  textures — bake their chains into the file.
+
+- **Cheap CPU draw state**: pipeline and sampler caches are keyed
+  by packed integers (no string built per draw) with a 1-entry
+  front cache, view/projection matrices are cached per camera and
+  target instead of being rebuilt per mesh, the `matNormal`
+  inverse is only computed when the active shader declares that
+  uniform, mesh drawing reuses scratch buffers instead of
+  allocating per draw, and shader uniform blocks are snapshotted
+  once and shared by consecutive draws until a `SetShaderValue*`
+  call changes them (a version counter forces a fresh snapshot,
+  so mid-frame value changes still affect only later draws).
+
+Behavior changes from this performance work, in one place:
+normals/tangents on the static path are normalized snorm8
+(1/127 steps); out-of-range-index triangles drop whole on the
+static path; `animVertices`/`animNormals` deform lazily (see
+GPU skinning above); GPU skinning caps at 128 bones with weights
+in 1/255 steps; `gl_InstanceID` is the real instance index;
+frustum culling, opaque no-blend and render scale are opt-in
+and off by default (culling needs margin for vertex-displacing
+shaders, render scale trades scene sharpness and composites
+premultiplied); ASTC has no general decoder/encoder and KTX2
+supercompression is unsupported; and mipmaps are now actually
+sampled (`maxLod` fix), so minified textures can look different
+— better — than before.
 
 ## API coverage: 100% of the raylib cheat sheet
 
@@ -492,9 +680,10 @@ python3 tools/check_api_coverage.py   # 880/880 functions, types, enum values
 nim c -r tests/test_rayndl.nim        # one test file
 ```
 
-The suite is fifteen files in `tests/` (the original eleven plus
-`test_rlights`, `test_raygui`, `test_reasings` and `test_mobile`),
-1,365 checks in total at the time of writing. Coverage scripts:
+The suite is eighteen files in `tests/` (the original eleven plus
+`test_rlights`, `test_raygui`, `test_reasings`, `test_mobile`,
+`test_culling`, `test_astc_mipmap` and `test_perf_final`),
+1,625 checks in total at the time of writing. Coverage scripts:
 `tools/check_raygui_coverage.py` (57/57), `check_reasings_coverage.py`
 (28/28) and `check_rlights_coverage.py` (58/58).
 Math/CPU asserts always run; with a GPU available (Vulkan/Metal) the

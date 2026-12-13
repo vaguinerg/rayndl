@@ -1,0 +1,461 @@
+## culling.nim — opt-in frustum culling (rayndl extension, not raylib).
+##
+## Pure math + a small amount of global state. This module imports
+## only `types` and `std/math`: no SDL, no backend, no GPU. It can be
+## unit-tested headless (tests/test_culling.nim) and used from any
+## module without creating an import cycle.
+##
+## Extension commands (re-exported by the top-level `rayndl.nim`):
+##
+##   rlEnableFrustumCulling()        ## turn culling on (default: off)
+##   rlDisableFrustumCulling()       ## turn culling off
+##   rlIsFrustumCullingEnabled()     ## query the switch
+##   rlSetFrustumCullingMargin(m)    ## extra world-space slack, >= 0
+##   rlGetFrustumCullingMargin()
+##
+## Culling is OFF by default and stays off until explicitly enabled:
+## enabling it must never change what is drawn, only skip draws whose
+## bounding sphere is provably outside the current frustum. Every
+## degenerate input (invalid frustum, unknown/NaN sphere, NaN margin)
+## resolves to "visible", never to "culled".
+##
+## Clip-space convention: rayndl's backend projection (backend.nim
+## `projMatrix`, rlights `orthoMat`/`perspMat`) is Vulkan-style,
+## clip z in [0, w]. That is the default here (`clipVulkan`). The
+## OpenGL convention (clip z in [-w, w], e.g. raymath's
+## MatrixPerspective/MatrixOrtho or rlgl's glProjFromVk output) is
+## available as `clipOpenGL`; only the near plane differs. Passing a
+## GL matrix with the Vulkan convention (or vice versa) misplaces the
+## near plane, so pick the convention that matches the matrix.
+##
+## Integration (done by the draw paths, not by user code):
+## BeginMode3D stores the frustum (nested Begin/EndMode3D saves and
+## restores it, so the rlights shadow cast tests against the light
+## frustum), and DrawMesh/DrawModel gate on the mesh's cached
+## bounding sphere. Instanced draws, VR, billboards, 3D primitives
+## and rlgl draws are never culled; animated meshes are not culled
+## either (bind-pose bounds may not contain the pose).
+##
+##   # once per BeginMode3D, after backend.updateViewProj():
+##   updateCurrentFrustum(viewProj)          # backend Mat4 == array
+##   # per mesh draw, before any vertex work:
+##   if not sphereVisibleNow(transformBoundingSphere(meshSphere,
+##                                                  transform)):
+##     return                                # culled
+##
+## `sphereVisibleNow` returns true immediately while culling is
+## disabled, so the disabled path costs one boolean check.
+
+import std/math
+import ./types
+
+type
+  FrustumClip* = enum
+    clipVulkan ## clip z in [0, w] (rayndl backend / rlights)
+    clipOpenGL ## clip z in [-w, w] (raymath / rlgl GL matrices)
+
+  FrustumPlaneIndex* = enum
+    fpLeft, fpRight, fpBottom, fpTop, fpNear, fpFar
+
+  FrustumPlane* = object
+    ## Half-space `dot(normal, p) + d >= 0` is inside the frustum.
+    ## `normal` is unit length for planes built by this module.
+    normal*: Vector3
+    d*: float32
+
+  Frustum* = object
+    planes*: array[6, FrustumPlane] ## indexed by FrustumPlaneIndex
+    valid*: bool
+      ## false when built from a degenerate/non-finite matrix.
+      ## An invalid frustum culls nothing (everything is visible).
+
+  BoundingSphere* = object
+    center*: Vector3
+    radius*: float32 = -1
+      ## radius < 0 means "unknown bounds": never culled (the
+      ## default). Builders return that for empty/non-finite input.
+
+  FrustumVisibility* = enum
+    fvOutside      ## provably outside: safe to skip the draw
+    fvIntersecting ## crosses a plane (or unknown): must draw
+    fvInside       ## fully inside every plane
+
+# ------------------------------------------------------------ helpers
+
+proc isFinite32(x: float32): bool {.inline.} =
+  x == x and x != Inf.float32 and x != NegInf.float32
+
+proc isValidSphere*(s: BoundingSphere): bool {.inline.} =
+  ## True when the sphere has usable bounds (finite, radius >= 0).
+  s.radius >= 0 and isFinite32(s.radius) and
+    isFinite32(s.center.x) and isFinite32(s.center.y) and
+    isFinite32(s.center.z)
+
+proc planeDistance*(plane: FrustumPlane, p: Vector3): float32 {.inline.} =
+  ## Signed distance from `p` to the plane; >= 0 is inside.
+  dot(plane.normal, p) + plane.d
+
+# ------------------------------------------------------- frustum build
+
+proc makePlane(a, b, c, d: float32): tuple[plane: FrustumPlane, ok: bool] =
+  let len = sqrt(a * a + b * b + c * c)
+  if not isFinite32(len) or len < 1e-12'f32 or not isFinite32(d):
+    return (FrustumPlane(), false)
+  let inv = 1.0'f32 / len
+  (FrustumPlane(normal: vec3(a * inv, b * inv, c * inv), d: d * inv), true)
+
+proc frustumFromViewProj*(vp: Matrix,
+                          clip: FrustumClip = clipVulkan): Frustum =
+  ## Extract the six frustum planes from a view-projection matrix
+  ## (Gribb-Hartmann). `vp` is column-major raylib-style, i.e. it maps
+  ## a world point p to clip space as vp * (p, 1). Inside clip space
+  ## is -w <= x <= w, -w <= y <= w and z in [0, w] (Vulkan) or
+  ## [-w, w] (OpenGL). Planes are normalized, so planeDistance is a
+  ## true world-space distance and sphere radii compare directly.
+  ##
+  ## A degenerate or non-finite matrix yields `valid == false`,
+  ## which culls nothing.
+  # Rows of the column-major matrix.
+  let r0 = [vp.m0, vp.m4, vp.m8, vp.m12]
+  let r1 = [vp.m1, vp.m5, vp.m9, vp.m13]
+  let r2 = [vp.m2, vp.m6, vp.m10, vp.m14]
+  let r3 = [vp.m3, vp.m7, vp.m11, vp.m15]
+  var raw: array[6, array[4, float32]]
+  for i in 0 ..< 4:
+    raw[fpLeft.ord][i] = r3[i] + r0[i]   # x >= -w
+    raw[fpRight.ord][i] = r3[i] - r0[i]  # x <=  w
+    raw[fpBottom.ord][i] = r3[i] + r1[i] # y >= -w
+    raw[fpTop.ord][i] = r3[i] - r1[i]    # y <=  w
+    raw[fpFar.ord][i] = r3[i] - r2[i]    # z <=  w
+  case clip
+  of clipVulkan:
+    raw[fpNear.ord] = r2                 # z >= 0
+  of clipOpenGL:
+    for i in 0 ..< 4:
+      raw[fpNear.ord][i] = r3[i] + r2[i] # z >= -w
+  result.valid = true
+  for i in 0 ..< 6:
+    let (plane, ok) = makePlane(raw[i][0], raw[i][1], raw[i][2], raw[i][3])
+    if not ok:
+      return Frustum(valid: false)
+    result.planes[i] = plane
+
+proc frustumFromViewProj*(vp: array[16, float32],
+                          clip: FrustumClip = clipVulkan): Frustum =
+  ## Same as above for a raw column-major array — this is exactly the
+  ## backend's `Mat4` layout, so `frustumFromViewProj(viewProj)` works
+  ## in backend/models code without importing this module's types
+  ## into the backend or vice versa.
+  frustumFromViewProj(Matrix(
+    m0: vp[0], m1: vp[1], m2: vp[2], m3: vp[3],
+    m4: vp[4], m5: vp[5], m6: vp[6], m7: vp[7],
+    m8: vp[8], m9: vp[9], m10: vp[10], m11: vp[11],
+    m12: vp[12], m13: vp[13], m14: vp[14], m15: vp[15]), clip)
+
+# ------------------------------------------------------ bounding sphere
+
+proc unknownSphere*(): BoundingSphere {.inline.} =
+  ## Bounds unknown: never culled.
+  BoundingSphere(center: vec3(0, 0, 0), radius: -1)
+
+proc boxIsFinite(box: BoundingBox): bool {.inline.} =
+  ## Checked before any min/max: Nim's min/max would silently drop a
+  ## NaN component and turn a NaN box into a finite-looking one.
+  isFinite32(box.min.x) and isFinite32(box.min.y) and
+    isFinite32(box.min.z) and isFinite32(box.max.x) and
+    isFinite32(box.max.y) and isFinite32(box.max.z)
+
+proc boundingSphereFromBox*(box: BoundingBox): BoundingSphere =
+  ## Sphere around an axis-aligned box (half the space diagonal).
+  ## Inverted min/max is tolerated; non-finite input is unknown.
+  if not boxIsFinite(box):
+    return unknownSphere()
+  let
+    lo = vec3(min(box.min.x, box.max.x), min(box.min.y, box.max.y),
+              min(box.min.z, box.max.z))
+    hi = vec3(max(box.min.x, box.max.x), max(box.min.y, box.max.y),
+              max(box.min.z, box.max.z))
+    half = vec3((hi.x - lo.x) * 0.5'f32, (hi.y - lo.y) * 0.5'f32,
+                (hi.z - lo.z) * 0.5'f32)
+  result = BoundingSphere(
+    center: vec3(lo.x + half.x, lo.y + half.y, lo.z + half.z),
+    radius: half.length)
+  if not result.isValidSphere:
+    result = unknownSphere()
+
+proc boundingSphereFromPoints*(points: openArray[Vector3]): BoundingSphere =
+  ## Bounding sphere of a point set: the smallest of three candidate
+  ## spheres (AABB center, centroid, Ritter), each expanded so
+  ## containment of every point is guaranteed exactly. No single
+  ## heuristic is tight for every distribution (Ritter is loose on a
+  ## cube, the AABB center on a diagonal cloud); taking the best of
+  ## three is still O(n) and only runs at cache-build time.
+  ## Empty or non-finite input returns an unknown sphere.
+  if points.len == 0:
+    return unknownSphere()
+  var lo = points[0]
+  var hi = points[0]
+  var centroid = vec3(0, 0, 0)
+  for p in points:
+    if not (isFinite32(p.x) and isFinite32(p.y) and isFinite32(p.z)):
+      return unknownSphere()
+    lo = vec3(min(lo.x, p.x), min(lo.y, p.y), min(lo.z, p.z))
+    hi = vec3(max(hi.x, p.x), max(hi.y, p.y), max(hi.z, p.z))
+    centroid = centroid + p
+  centroid = centroid * (1.0'f32 / points.len.float32)
+
+  proc sphereAround(points: openArray[Vector3],
+                    center: Vector3): BoundingSphere =
+    var radius = 0.0'f32
+    for p in points:
+      radius = max(radius, (p - center).length)
+    BoundingSphere(center: center, radius: radius)
+
+  result = sphereAround(points, vec3((lo.x + hi.x) * 0.5'f32,
+                             (lo.y + hi.y) * 0.5'f32,
+                             (lo.z + hi.z) * 0.5'f32))
+  let byCentroid = sphereAround(points, centroid)
+  if byCentroid.radius < result.radius:
+    result = byCentroid
+
+  # Ritter candidate, seeded by the farthest pair among the six
+  # axis-extreme points.
+  var extremes: array[6, Vector3]
+  for i in 0 ..< 6: extremes[i] = points[0]
+  for p in points:
+    if p.x < extremes[0].x: extremes[0] = p
+    if p.x > extremes[1].x: extremes[1] = p
+    if p.y < extremes[2].y: extremes[2] = p
+    if p.y > extremes[3].y: extremes[3] = p
+    if p.z < extremes[4].z: extremes[4] = p
+    if p.z > extremes[5].z: extremes[5] = p
+  var pMin = extremes[0]
+  var pMax = extremes[1]
+  var bestDistSq = -1.0'f32
+  for i in 0 ..< 6:
+    for j in i + 1 ..< 6:
+      let d = extremes[j] - extremes[i]
+      let distSq = dot(d, d)
+      if distSq > bestDistSq:
+        bestDistSq = distSq
+        pMin = extremes[i]
+        pMax = extremes[j]
+  var center = vec3((pMin.x + pMax.x) * 0.5'f32,
+                    (pMin.y + pMax.y) * 0.5'f32,
+                    (pMin.z + pMax.z) * 0.5'f32)
+  var radius = (pMax - pMin).length * 0.5'f32
+  for p in points:
+    let d = (p - center).length
+    if d > radius:
+      # Grow to include p, shifting the center toward it (Ritter).
+      let newRadius = (radius + d) * 0.5'f32
+      if d > 0:
+        center = center + (p - center) * ((newRadius - radius) / d)
+      radius = newRadius
+  let byRitter = sphereAround(points, center) # expansion guarantees containment
+  if byRitter.radius < result.radius:
+    result = byRitter
+  if not result.isValidSphere:
+    result = unknownSphere()
+
+proc boundingSphereFromVertices*(vertices: openArray[float32]):
+    BoundingSphere =
+  ## Bounding sphere of flat XYZ vertex data (Mesh.vertices layout).
+  ## A trailing partial vertex is ignored. This is the per-mesh cache
+  ## builder: run it once at UploadMesh time, not per frame.
+  let count = vertices.len div 3
+  if count == 0:
+    return unknownSphere()
+  var points = newSeq[Vector3](count)
+  for i in 0 ..< count:
+    points[i] = vec3(vertices[i * 3], vertices[i * 3 + 1],
+                     vertices[i * 3 + 2])
+  boundingSphereFromPoints(points)
+
+proc transformBoundingSphere*(s: BoundingSphere, m: Matrix):
+    BoundingSphere =
+  ## World-space sphere for a model transform: center transformed as
+  ## a point, radius scaled by the transform's largest axis scale.
+  ## Exact for translate/rotate/scale (including non-uniform scale).
+  ## If the basis columns are not (near-)orthogonal — shear — the
+  ## Frobenius norm of the 3x3 part is used instead: a safe upper
+  ## bound on the largest singular value, at the cost of a looser
+  ## sphere. Unknown/non-finite input stays unknown.
+  if not s.isValidSphere:
+    return unknownSphere()
+  let
+    c0 = vec3(m.m0, m.m1, m.m2)
+    c1 = vec3(m.m4, m.m5, m.m6)
+    c2 = vec3(m.m8, m.m9, m.m10)
+    l0 = c0.length
+    l1 = c1.length
+    l2 = c2.length
+  var scale = max(l0, max(l1, l2))
+  let orthoTol = 1e-4'f32
+  if abs(dot(c0, c1)) > orthoTol * l0 * l1 or
+     abs(dot(c0, c2)) > orthoTol * l0 * l2 or
+     abs(dot(c1, c2)) > orthoTol * l1 * l2:
+    scale = sqrt(l0 * l0 + l1 * l1 + l2 * l2) # Frobenius bound
+  result = BoundingSphere(
+    center: vec3(m.m0 * s.center.x + m.m4 * s.center.y +
+                   m.m8 * s.center.z + m.m12,
+                 m.m1 * s.center.x + m.m5 * s.center.y +
+                   m.m9 * s.center.z + m.m13,
+                 m.m2 * s.center.x + m.m6 * s.center.y +
+                   m.m10 * s.center.z + m.m14),
+    radius: s.radius * scale)
+  if not result.isValidSphere:
+    result = unknownSphere()
+
+# ------------------------------------------------------------ visibility
+
+proc classifySphere*(f: Frustum, s: BoundingSphere,
+                     margin: float32 = 0): FrustumVisibility =
+  ## Classify a sphere against the frustum. `margin` is extra
+  ## world-space slack added to the radius (vertex displacement,
+  ## skinning, particles): negative margins are clamped to 0 and a
+  ## NaN margin makes the sphere intersecting, so a bad margin can
+  ## only draw more, never cull something visible.
+  if not f.valid or not s.isValidSphere or not isFinite32(margin):
+    return fvIntersecting
+  let r = s.radius + max(margin, 0.0'f32)
+  result = fvInside
+  for plane in f.planes:
+    let dist = planeDistance(plane, s.center)
+    if dist < -r:
+      return fvOutside
+    if dist < r:
+      result = fvIntersecting
+
+proc sphereInFrustum*(f: Frustum, s: BoundingSphere,
+                      margin: float32 = 0): bool {.inline.} =
+  ## True when the sphere may be visible (inside or intersecting).
+  classifySphere(f, s, margin) != fvOutside
+
+proc pointInFrustum*(f: Frustum, p: Vector3,
+                     margin: float32 = 0): bool =
+  ## True when the point is inside every plane (with slack).
+  if not f.valid or not isFinite32(margin):
+    return true
+  let m = max(margin, 0.0'f32)
+  for plane in f.planes:
+    if planeDistance(plane, p) < -m:
+      return false
+  true
+
+proc classifyBox*(f: Frustum, box: BoundingBox,
+                  margin: float32 = 0): FrustumVisibility =
+  ## Classify an axis-aligned box with the p-vertex/n-vertex test
+  ## (tighter than the box's bounding sphere). Same margin rules as
+  ## classifySphere; non-finite boxes are intersecting.
+  if not f.valid or not isFinite32(margin) or not boxIsFinite(box):
+    return fvIntersecting
+  let
+    lo = vec3(min(box.min.x, box.max.x), min(box.min.y, box.max.y),
+              min(box.min.z, box.max.z))
+    hi = vec3(max(box.min.x, box.max.x), max(box.min.y, box.max.y),
+              max(box.min.z, box.max.z))
+  let m = max(margin, 0.0'f32)
+  result = fvInside
+  for plane in f.planes:
+    let n = plane.normal
+    # p-vertex: farthest corner along the normal; if even it is
+    # outside, the whole box is outside.
+    let p = vec3(if n.x >= 0: hi.x else: lo.x,
+                 if n.y >= 0: hi.y else: lo.y,
+                 if n.z >= 0: hi.z else: lo.z)
+    if planeDistance(plane, p) < -m:
+      return fvOutside
+    # n-vertex: nearest corner; if it is outside, the box crosses
+    # this plane.
+    let q = vec3(if n.x >= 0: lo.x else: hi.x,
+                 if n.y >= 0: lo.y else: hi.y,
+                 if n.z >= 0: lo.z else: hi.z)
+    if planeDistance(plane, q) < -m:
+      result = fvIntersecting
+
+proc boxInFrustum*(f: Frustum, box: BoundingBox,
+                   margin: float32 = 0): bool {.inline.} =
+  ## True when the box may be visible (inside or intersecting).
+  classifyBox(f, box, margin) != fvOutside
+
+# ------------------------------------------------- enable/disable state
+
+var
+  cullingEnabled: bool          # opt-in: default off
+  cullingMargin: float32 = 0
+  current: Frustum              # valid=false until first update
+  testedCount: int
+  culledCount: int
+
+proc rlEnableFrustumCulling*() =
+  ## rayndl extension: enable frustum culling in the 3D draw paths.
+  ## Draws whose bounding sphere is fully outside the current
+  ## frustum are skipped. Off by default; enabling it must not
+  ## change the rendered image (see module doc for the exceptions
+  ## the integration guards: VR, instancing, billboards, animated
+  ## meshes and vertex-displacing shaders need margin or exclusion).
+  cullingEnabled = true
+
+proc rlDisableFrustumCulling*() =
+  ## rayndl extension: disable frustum culling (the default).
+  cullingEnabled = false
+
+proc rlIsFrustumCullingEnabled*(): bool {.inline.} =
+  ## rayndl extension: true while frustum culling is enabled.
+  cullingEnabled
+
+proc rlSetFrustumCullingMargin*(margin: float32) =
+  ## rayndl extension: world-space slack added to every bounding
+  ## sphere before testing. Use it for content that can move outside
+  ## its bind-pose bounds (wind, skinning, particles). Negative or
+  ## NaN values are stored as 0.
+  cullingMargin = if isFinite32(margin): max(margin, 0.0'f32) else: 0
+
+proc rlGetFrustumCullingMargin*(): float32 {.inline.} =
+  ## rayndl extension: current culling margin (see setter).
+  cullingMargin
+
+proc updateCurrentFrustum*(vp: Matrix, clip: FrustumClip = clipVulkan) =
+  ## Store the frustum for the draws that follow. Integration calls
+  ## this from BeginMode3D right after updateViewProj(), so the
+  ## shadow pass (which also goes through BeginMode3D with the light
+  ## camera) automatically tests against the light frustum.
+  current = frustumFromViewProj(vp, clip)
+
+proc updateCurrentFrustum*(vp: array[16, float32],
+                           clip: FrustumClip = clipVulkan) =
+  ## array[16] overload for the backend's Mat4 viewProj.
+  current = frustumFromViewProj(vp, clip)
+
+proc currentFrustum*(): Frustum {.inline.} =
+  ## The frustum stored by updateCurrentFrustum (invalid until the
+  ## first update, and an invalid frustum culls nothing). Save and
+  ## restore it around a nested BeginMode3D with setCurrentFrustum.
+  current
+
+proc setCurrentFrustum*(f: Frustum) {.inline.} =
+  ## Restore a frustum saved with currentFrustum.
+  current = f
+
+proc sphereVisibleNow*(s: BoundingSphere): bool =
+  ## Draw-path gate: false only when culling is enabled AND the
+  ## (world-space) sphere is provably outside the current frustum,
+  ## using the global margin. Always true while disabled. Updates
+  ## the tested/culled counters only while enabled.
+  if not cullingEnabled:
+    return true
+  inc testedCount
+  result = sphereInFrustum(current, s, cullingMargin)
+  if not result:
+    inc culledCount
+
+proc frustumCullingStats*(): tuple[tested, culled: int] {.inline.} =
+  ## Draws gated by sphereVisibleNow since the last reset, and how
+  ## many of them were culled. For on-device verification/logging.
+  (testedCount, culledCount)
+
+proc resetFrustumCullingStats*() =
+  ## Zero the tested/culled counters.
+  testedCount = 0
+  culledCount = 0

@@ -116,6 +116,50 @@
 ## SetShaderValue between two draws in one frame affects only the
 ## second. Sampler slot 0 is the texture being drawn; pinning it
 ## with SetShaderValueTexture overrides the drawn texture.
+##
+## Static-mesh variants: DrawMesh/DrawModel/DrawMeshInstanced of
+## an UploadMesh mesh under a custom shader draws indexed from
+## the persistent GPU buffers (basic 32-byte layout, or the
+## 48-byte full layout when the shader inputs tangent/uv2/bone
+## data) instead of expanding 192-byte vertices on the CPU every
+## frame. For a GLSL vertex shader rayndl generates variants of
+## it lazily on the first such draw (one extra glslc/dxc run per
+## variant on desktop, none on Metal): same
+## uniforms/samplers/varyings and body, but the gl_Position
+## preset is mvp * vec4(vertexPosition, 1) instead of the CPU
+## clip position, instanceTransform reads as matModel on single
+## draws (the DrawMesh transform, as on the CPU path),
+## vertexBoneIds are unscaled back from their packed unorm8
+## form, and vertexNormal/vertexTangent arrive normalized in
+## snorm8 steps (the CPU path passes them raw). The instanced
+## variant inputs the instance matrix columns at locations
+## 9..12 from a per-frame instance buffer (64 bytes per
+## instance, one indexed instanced draw call): instanceTransform
+## is the per-instance matrix and the gl_Position preset is
+## mvp * instanceTransform * vec4(vertexPosition, 1), so shaders
+## that never read instanceTransform still place every instance,
+## exactly like the CPU path. A shader declaring boneMatrices
+## skins on the GPU from the full layout in both variants (the
+## bone matrices are auto-fed per draw; a mesh with more bones
+## than the declared array keeps CPU skinning). If the shader
+## declares no mvp (or uses instanceTransform without matModel),
+## an internal rayndlStaticMvp/rayndlStaticModel mat4 uniform is
+## appended to the vertex uniform block and fed like
+## mvp/matModel on mesh draws. A precompiled SPIR-V/MSL vertex
+## shader whose reflected inputs stay within locations 1..8 (no
+## clip position at 0, no instance columns at 9..12) is itself
+## static-capable for single draws and needs no variant;
+## attachStaticVertexShaderVariant registers dedicated
+## static/instanced/skinned variants for shaders whose main
+## vertex stage is not (rlights does this, including internal
+## skinning through a boneMatrices array appended to the uniform
+## block). Everything else — DXIL/HLSL binaries, exotic
+## attributes, a variant that fails to compile — keeps the CPU
+## batch path, as do wires/points, VR and dynamic meshes. Note
+## gl_VertexID in the static variants is the mesh index (indexed
+## draw), not the expanded-vertex counter of the CPU path, and
+## gl_InstanceID is the real instance index on the instanced
+## variant (the CPU path always reported 0).
 
 import std/[algorithm, os, sequtils, strutils, tables]
 # External shader compilers run as child processes on desktop. On
@@ -303,6 +347,9 @@ type
     uniforms: seq[UniformInfo]
     samplers: seq[SamplerInfo]
     attribs: Table[string, int]
+    vsStage: GlslStage   ## analyzed GLSL vertex stage, retained
+    hasVsStage: bool     ## for the lazy static-mesh variant
+    vsOrigin: string
   StageKind = enum skDefault, skSpirv, skMsl, skDxil, skHlsl, skGlsl
   StageInput = object
     kind: StageKind
@@ -1615,7 +1662,25 @@ proc attribLocalDecls(st: GlslStage, lang: TargetLang,
       result.add "    " & (if declare: t & " " else: "") & a.name &
                  " = " & zeroInit(a.glslType, lang) & ";\n"
 
-proc generateGlsl450(st: GlslStage): string =
+proc staticMvpExpr(st: GlslStage, lang: TargetLang): string =
+  ## The mvp the static variant presets gl_Position from: the
+  ## shader's own mvp uniform when declared, else the internal
+  ## rayndlStaticMvp appended at load (see loadShaderInternal).
+  let prefix = if lang == tlHlsl: "" else: "rayndlU."
+  for u in st.uniforms:
+    if u.name == "mvp": return prefix & "mvp"
+  prefix & "rayndlStaticMvp"
+
+proc staticModelExpr(st: GlslStage, lang: TargetLang): string =
+  ## instanceTransform in the static variant: the draw transform,
+  ## i.e. matModel (or the internal rayndlStaticModel).
+  let prefix = if lang == tlHlsl: "" else: "rayndlU."
+  for u in st.uniforms:
+    if u.name == "matModel": return prefix & "matModel"
+  prefix & "rayndlStaticModel"
+
+proc generateGlsl450(st: GlslStage, staticVariant: bool = false,
+                  instancedVariant: bool = false): string =
   result = "#version 450\n"
   let customs = ioVaryingsOf(st)
   let locs = varyingLocations(customs)
@@ -1639,10 +1704,24 @@ proc generateGlsl450(st: GlslStage): string =
     for s in st.samplers:
       result.add samplerDeclGlsl(s, true)
   else:
-    result.add "layout(location = 0) in vec4 rayndlInPos;\n"
+    if not staticVariant:
+      result.add "layout(location = 0) in vec4 rayndlInPos;\n"
     result.add "layout(location = 1) in vec4 rayndlInColor;\n"
     result.add "layout(location = 2) in vec2 rayndlInUV;\n"
-    let mask = attribMaskOf(st)
+    var mask = attribMaskOf(st)
+    if staticVariant:
+      # modelPos feeds the gl_Position preset; instance columns
+      # are only in the instanced variant's layout (otherwise
+      # instanceTransform reads matModel, see srcNames below).
+      # The instanced variant always inputs them: the preset
+      # gl_Position applies the instance transform even when the
+      # shader body never reads instanceTransform, matching the
+      # CPU path where clip position already includes it.
+      mask = mask or (1'u32 shl 4)
+      if instancedVariant:
+        mask = mask or (0b1111'u32 shl 9)
+      else:
+        mask = mask and not (0b1111'u32 shl 9)
     const extraInputs = [
       (3, "vec2", "rayndlInUV2"), (4, "vec4", "rayndlInModelPos"),
       (5, "vec4", "rayndlInNormal"), (6, "vec4", "rayndlInTangent"),
@@ -1722,10 +1801,14 @@ proc generateGlsl450(st: GlslStage): string =
     srcNames["vertexNormal"] = "rayndlInNormal"
     srcNames["vertexTangent"] = "rayndlInTangent"
     srcNames["vertexTexCoord2"] = "rayndlInUV2"
-    srcNames["vertexBoneIds"] = "rayndlInBoneIds"
+    srcNames["vertexBoneIds"] =
+      if staticVariant: "floor(rayndlInBoneIds * 255.0 + 0.5)"
+      else: "rayndlInBoneIds"
     srcNames["vertexBoneWeights"] = "rayndlInBoneWeights"
     srcNames["instanceTransform"] =
-      "mat4(rayndlInInst0, rayndlInInst1, rayndlInInst2, rayndlInInst3)"
+      if staticVariant and not instancedVariant:
+        staticModelExpr(st, tlGlsl450)
+      else: "mat4(rayndlInInst0, rayndlInInst1, rayndlInInst2, rayndlInInst3)"
     result.add attribLocalDecls(st, tlGlsl450, srcNames,
                                declare = false)
     result.add "    fragColor = rayndlInColor;\n"
@@ -1739,12 +1822,21 @@ proc generateGlsl450(st: GlslStage): string =
       else:
         result.add "    " & v.name & " = " &
                    zeroInit(v.glslType, tlGlsl450) & ";\n"
-    result.add "    gl_Position = rayndlInPos;\n"
+    result.add "    gl_Position = " &
+      (if staticVariant and instancedVariant:
+         staticMvpExpr(st, tlGlsl450) &
+           " * mat4(rayndlInInst0, rayndlInInst1, rayndlInInst2, " &
+           "rayndlInInst3) * vec4(rayndlInModelPos.xyz, 1.0)"
+       elif staticVariant:
+         staticMvpExpr(st, tlGlsl450) &
+           " * vec4(rayndlInModelPos.xyz, 1.0)"
+       else: "rayndlInPos") & ";\n"
     result.add transformBody(st.body, st, tlGlsl450)
     result.add "\n    rayndlOutColor = fragColor;\n" &
                "    rayndlOutUV = fragTexCoord;\n}\n"
 
-proc generateMsl(st: GlslStage): string =
+proc generateMsl(st: GlslStage, staticVariant: bool = false,
+               instancedVariant: bool = false): string =
   if st.storage.len > 0:
     shaderError("storage buffers (SSBO) in graphics shaders are " &
                 "not supported on the Metal backend yet")
@@ -1773,7 +1865,9 @@ proc generateMsl(st: GlslStage): string =
         result.add "    float depth [[depth(any)]];\n"
       result.add "};\n"
   else:
-    result.add "struct VSIn {\n    float4 pos [[attribute(0)]];\n" &
+    result.add "struct VSIn {\n" &
+               (if staticVariant: ""
+                else: "    float4 pos [[attribute(0)]];\n") &
                "    float4 color [[attribute(1)]];\n" &
                "    float2 uv [[attribute(2)]];\n"
     const extraInputs = [
@@ -1782,7 +1876,13 @@ proc generateMsl(st: GlslStage): string =
       (7, "float4", "boneIds"), (8, "float4", "boneWeights"),
       (9, "float4", "inst0"), (10, "float4", "inst1"),
       (11, "float4", "inst2"), (12, "float4", "inst3")]
-    let mask = attribMaskOf(st)
+    var mask = attribMaskOf(st)
+    if staticVariant:
+      mask = mask or (1'u32 shl 4)
+      if instancedVariant:
+        mask = mask or (0b1111'u32 shl 9)
+      else:
+        mask = mask and not (0b1111'u32 shl 9)
     for (loc, typ, name) in extraInputs:
       if (mask and (1'u32 shl loc)) != 0:
         result.add "    " & typ & " " & name & " [[attribute(" &
@@ -1855,7 +1955,16 @@ proc generateMsl(st: GlslStage): string =
     if usesWord(st, "gl_VertexID"):
       result.add ",\n    uint rayndlVertexId [[vertex_id]]"
     result.add ") {\n    VSOut out;\n"
-    result.add "    out.pos = in.pos;\n    out.color = in.color;\n" &
+    result.add "    out.pos = " &
+               (if staticVariant and instancedVariant:
+                  staticMvpExpr(st, tlMsl) &
+                    " * float4x4(in.inst0, in.inst1, in.inst2, " &
+                    "in.inst3) * float4(in.modelPos.xyz, 1.0)"
+                elif staticVariant:
+                  staticMvpExpr(st, tlMsl) &
+                    " * float4(in.modelPos.xyz, 1.0)"
+                else: "in.pos") &
+               ";\n    out.color = in.color;\n" &
                "    out.uv = in.uv;\n    out.pointSize = 1.0;\n"
     result.add "    float rayndlPointSize = 1.0;\n"
     var srcNames = initTable[string, string]()
@@ -1865,10 +1974,14 @@ proc generateMsl(st: GlslStage): string =
     srcNames["vertexNormal"] = "in.normal"
     srcNames["vertexTangent"] = "in.tangent"
     srcNames["vertexTexCoord2"] = "in.uv2"
-    srcNames["vertexBoneIds"] = "in.boneIds"
+    srcNames["vertexBoneIds"] =
+      if staticVariant: "floor(in.boneIds * 255.0 + 0.5)"
+      else: "in.boneIds"
     srcNames["vertexBoneWeights"] = "in.boneWeights"
     srcNames["instanceTransform"] =
-      "float4x4(in.inst0, in.inst1, in.inst2, in.inst3)"
+      if staticVariant and not instancedVariant:
+        staticModelExpr(st, tlMsl)
+      else: "float4x4(in.inst0, in.inst1, in.inst2, in.inst3)"
     result.add attribLocalDecls(st, tlMsl, srcNames)
     result.add "    float4 fragColor = in.color;\n"
     result.add "    float2 fragTexCoord = in.uv;\n"
@@ -1883,7 +1996,8 @@ proc generateMsl(st: GlslStage): string =
       result.add "    out." & v.name & " = " & v.name & ";\n"
     result.add "    return out;\n}\n"
 
-proc generateHlsl(st: GlslStage): string =
+proc generateHlsl(st: GlslStage, staticVariant: bool = false,
+               instancedVariant: bool = false): string =
   if st.storage.len > 0:
     shaderError("storage buffers (SSBO) in graphics shaders are " &
                 "not supported on the D3D12 backend yet")
@@ -1930,7 +2044,9 @@ proc generateHlsl(st: GlslStage): string =
         result.add "    float depth : SV_Depth;\n"
       result.add "};\n"
   else:
-    result.add "struct VSInput {\n    float4 pos : TEXCOORD0;\n" &
+    result.add "struct VSInput {\n" &
+               (if staticVariant: ""
+                else: "    float4 pos : TEXCOORD0;\n") &
                "    float4 color : TEXCOORD1;\n" &
                "    float2 uv : TEXCOORD2;\n"
     const extraInputs = [
@@ -1939,7 +2055,13 @@ proc generateHlsl(st: GlslStage): string =
       (7, "float4", "boneIds"), (8, "float4", "boneWeights"),
       (9, "float4", "inst0"), (10, "float4", "inst1"),
       (11, "float4", "inst2"), (12, "float4", "inst3")]
-    let mask = attribMaskOf(st)
+    var mask = attribMaskOf(st)
+    if staticVariant:
+      mask = mask or (1'u32 shl 4)
+      if instancedVariant:
+        mask = mask or (0b1111'u32 shl 9)
+      else:
+        mask = mask and not (0b1111'u32 shl 9)
     for (loc, typ, name) in extraInputs:
       if (mask and (1'u32 shl loc)) != 0:
         result.add "    " & typ & " " & name & " : TEXCOORD" &
@@ -2000,8 +2122,17 @@ proc generateHlsl(st: GlslStage): string =
       result.add "\n    return " & outs[0].name & ";\n}\n"
   else:
     result.add "VSOutput main(VSInput input) {\n    VSOutput output;\n"
-    result.add "    output.pos = input.pos;\n" &
-               "    output.color = input.color;\n" &
+    result.add "    output.pos = " &
+               (if staticVariant and instancedVariant:
+                  "mul(" & staticMvpExpr(st, tlHlsl) &
+                    ", mul(float4x4(input.inst0, input.inst1, " &
+                    "input.inst2, input.inst3), " &
+                    "float4(input.modelPos.xyz, 1.0)))"
+                elif staticVariant:
+                  "mul(" & staticMvpExpr(st, tlHlsl) &
+                    ", float4(input.modelPos.xyz, 1.0))"
+                else: "input.pos") &
+               ";\n    output.color = input.color;\n" &
                "    output.uv = input.uv;\n"
     result.add "    float rayndlPointSize = 1.0;\n"
     var srcNames = initTable[string, string]()
@@ -2011,10 +2142,14 @@ proc generateHlsl(st: GlslStage): string =
     srcNames["vertexNormal"] = "input.normal"
     srcNames["vertexTangent"] = "input.tangent"
     srcNames["vertexTexCoord2"] = "input.uv2"
-    srcNames["vertexBoneIds"] = "input.boneIds"
+    srcNames["vertexBoneIds"] =
+      if staticVariant: "floor(input.boneIds * 255.0 + 0.5)"
+      else: "input.boneIds"
     srcNames["vertexBoneWeights"] = "input.boneWeights"
     srcNames["instanceTransform"] =
-      "float4x4(input.inst0, input.inst1, input.inst2, input.inst3)"
+      if staticVariant and not instancedVariant:
+        staticModelExpr(st, tlHlsl)
+      else: "float4x4(input.inst0, input.inst1, input.inst2, input.inst3)"
     result.add attribLocalDecls(st, tlHlsl, srcNames)
     result.add "    float4 fragColor = input.color;\n"
     result.add "    float2 fragTexCoord = input.uv;\n"
@@ -2416,6 +2551,9 @@ type BuiltStage = object
   storage: seq[StorageInfo]
   attribs: seq[VaryingInfo]
   attribMask: uint32
+  actualAttribMask: uint32 ## reflected input locations only
+                           ## (SPIR-V/MSL; 0 for GLSL/DXIL)
+  kind: StageKind
   uniformSize: int
   ok: bool
 
@@ -2424,6 +2562,7 @@ proc buildStage(input: StageInput, fragment: bool,
   result.ok = true
   result.attribMask = 0b111'u32
   let kind = classify(input)
+  result.kind = kind
   if kind == skDefault: return
   let formats = supportedShaderFormats()
   let stageName = if fragment: "fragment" else: "vertex"
@@ -2450,6 +2589,8 @@ proc buildStage(input: StageInput, fragment: bool,
       result.attribs.add VaryingInfo(name: aname, glslType: "vec4")
       if loc >= 0 and loc < 13:
         result.attribMask = result.attribMask or (1'u32 shl loc)
+        result.actualAttribMask =
+          result.actualAttribMask or (1'u32 shl loc)
     result.uniformSize = layoutUniforms(result.uniforms,
                                         mslLayout = false)
   of skDxil:
@@ -2475,6 +2616,8 @@ proc buildStage(input: StageInput, fragment: bool,
       result.attribs.add VaryingInfo(name: aname, glslType: "vec4")
       if loc >= 0 and loc < 13:
         result.attribMask = result.attribMask or (1'u32 shl loc)
+        result.actualAttribMask =
+          result.actualAttribMask or (1'u32 shl loc)
     result.uniformSize = layoutUniforms(result.uniforms,
                                         mslLayout = true)
   of skHlsl:
@@ -2552,6 +2695,7 @@ proc buildStage(input: StageInput, fragment: bool,
 
 proc applyUniformDefaults(entry: ShaderEntry) =
   ## Declared initializers, colDiffuse = white, matrices = identity.
+  inc entry.gpu.uniformVersion # snapshot cache invalidation
   for u in entry.uniforms:
     let data = if u.stage == 0: addr entry.gpu.vertUniformData
                else: addr entry.gpu.fragUniformData
@@ -2597,6 +2741,180 @@ const MapSamplerNames: array[12, seq[string]] = [
   @["texture10", "brdfMap"],
   @["texture11"]]
 
+proc buildStaticVariant(entry: ShaderEntry, idx: int): bool =
+  ## Lazily build one static-mesh variant (SV_* index) of a GLSL
+  ## vertex shader (see module doc). Runs on the first DrawMesh /
+  ## DrawModel / DrawMeshInstanced of an uploaded mesh under this
+  ## shader that needs the variant; failure is remembered and the
+  ## CPU batch path keeps being used for that combination.
+  ## Skinned variants of a GLSL shader only exist when the shader
+  ## declares boneMatrices itself (user GPU skinning): the variant
+  ## then aliases the corresponding non-skinned variant, whose
+  ## generated code already inputs the bone attributes the shader
+  ## declared. Internal skinning (boneCount > 0) is only available
+  ## through attachStaticVertexShaderVariant (rlights) and the
+  ## embedded default family.
+  let gpu = entry.gpu
+  if gpu.variants[idx].state != 0:
+    return gpu.variants[idx].state == 1
+  if not ready:
+    return false # retry once the device is up
+  gpu.variants[idx].state = 2 # until proven ready
+  if not entry.hasVsStage:
+    return false
+  let st = entry.vsStage
+  if idx >= SV_SKINNED:
+    var declaresBones = false
+    for u in st.uniforms:
+      if u.name == "boneMatrices": declaresBones = true
+    if not declaresBones:
+      return false
+    if not buildStaticVariant(entry, idx - SV_SKINNED):
+      return false
+    gpu.variants[idx] = gpu.variants[idx - SV_SKINNED]
+    gpu.variants[idx].owns = false # alias, released via base
+    return true
+  let instanced = idx == SV_INSTANCED
+  let formats = supportedShaderFormats()
+  var code: string
+  var format: uint32
+  var entrypoint = "main"
+  if (formats and FMT_SPIRV) != 0:
+    let glsl450 = generateGlsl450(st, staticVariant = true,
+                                  instancedVariant = instanced)
+    let compiled = compileWithGlslc(glsl450, false)
+    if compiled.code.len == 0:
+      reportCompileFailure(entry.vsOrigin & " (static variant)",
+                           "vertex", compiled, glsl450, "SPIR-V")
+      return false
+    code = compiled.code; format = FMT_SPIRV
+  elif (formats and FMT_MSL) != 0:
+    code = generateMsl(st, staticVariant = true,
+                       instancedVariant = instanced)
+    if code.len == 0: return false
+    format = FMT_MSL; entrypoint = "main0"
+  elif (formats and FMT_DXIL) != 0:
+    let hlsl = generateHlsl(st, staticVariant = true,
+                            instancedVariant = instanced)
+    if hlsl.len == 0: return false
+    let compiled = compileWithDxc(hlsl, false)
+    if compiled.code.len == 0:
+      reportCompileFailure(entry.vsOrigin & " (static variant)",
+                           "vertex", compiled, hlsl, "DXIL")
+      return false
+    code = compiled.code; format = FMT_DXIL
+  else:
+    return false
+  let handle = createGpuShader(
+    code.toOpenArrayByte(0, code.len - 1), format, false,
+    gpu.vertSamplers, if gpu.vertUniformSize > 0: 1 else: 0,
+    entrypoint, st.storage.len)
+  if handle == nil:
+    shaderError(entry.vsOrigin &
+      " (static variant): SDL_CreateGPUShader failed; " &
+      "static meshes keep the CPU path under this shader")
+    return false
+  gpu.variants[idx].shader = handle
+  gpu.variants[idx].owns = true
+  gpu.variants[idx].attribMask =
+    (attribMaskOf(st) or (1'u32 shl 4) or
+     (if instanced: 0b1111'u32 shl 9 else: 0'u32)) and
+    not ((1'u32 shl 0) or
+         (if instanced: 0'u32 else: 0b1111'u32 shl 9))
+  gpu.variants[idx].state = 1
+  true
+
+proc attachStaticVertexShaderVariant*(shader: Shader, vsCode: string,
+                                      instanced: bool = false,
+                                      skinned: bool = false): bool =
+  ## rayndl extension (not raylib): register a dedicated
+  ## static-mesh vertex shader variant for a shader whose main
+  ## vertex stage cannot draw from the persistent static buffers
+  ## (e.g. it inputs the clip position at location 0, like
+  ## rlights' model shader). vsCode is a precompiled SPIR-V/MSL
+  ## vertex stage with the same sampler count as the shader's
+  ## vertex stage, computing gl_Position itself (typically
+  ## mvp * model position). Variants:
+  ## - static (default): inputs only locations 1..8 (color, uv,
+  ##   uv2, model position, normal, tangent, bone ids/weights;
+  ##   normals/tangents arrive normalized in snorm8 steps, bone
+  ##   ids/weights as unorm8) and the same uniform block layout
+  ##   as the main vertex stage.
+  ## - instanced: additionally inputs the instance matrix columns
+  ##   at locations 9..12 (at least one of them; the draw is one
+  ##   indexed instanced draw, mvp = proj*view, matModel =
+  ##   identity, as in raylib's DrawMeshInstanced).
+  ## - skinned: inputs bone ids/weights (7/8) and declares a
+  ##   `boneMatrices[N]` mat4 array appended at the end of the
+  ##   vertex uniform block; the backend pushes the mesh bone
+  ##   matrices there per draw (zero-padded to N), so the shader
+  ##   skins internally and animated meshes qualify for the
+  ##   static path without declaring boneMatrices in the main
+  ##   stage. Meshes with more than N bones keep CPU skinning.
+  ## Returns false (CPU path kept for that combination) when the
+  ## stage does not qualify.
+  if shader.id notin registry or vsCode.len == 0 or not ready:
+    return false
+  let entry = registry[shader.id]
+  let built = buildStage(StageInput(code: vsCode,
+                                    origin: "<static variant>"),
+                         false, GlslStage(), false)
+  if not built.ok or built.gpuShader == nil:
+    return false
+  let gpu = entry.gpu
+  var samplers = 0
+  for smp in built.samplers:
+    if smp.stage == 0: samplers = max(samplers, smp.slot + 1)
+  let mask = built.actualAttribMask
+  var boneCount = 0
+  for u in built.uniforms:
+    if u.name == "boneMatrices":
+      boneCount = max(u.arrayLen, 1)
+  let boneOffset = (gpu.vertUniformSize + 15) div 16 * 16
+  let uniformOk = if skinned:
+                    boneCount > 0 and
+                    built.uniformSize ==
+                      boneOffset + boneCount * 64
+                  else:
+                    built.uniformSize == gpu.vertUniformSize
+  let inputsOk = (mask and not 0b1111111111110'u32) == 0 and
+    (instanced or (mask and (0b1111'u32 shl 9)) == 0) and
+    (not instanced or (mask and (0b1111'u32 shl 9)) != 0) and
+    (not skinned or (mask and 0b110000000'u32) == 0b110000000'u32)
+  if built.kind notin {skSpirv, skMsl} or not inputsOk or
+     not uniformOk or samplers != gpu.vertSamplers or
+     built.storage.len != gpu.vertStorageGlBindings.len:
+    shaderError("attachStaticVertexShaderVariant: stage does not " &
+      "match the shader's vertex uniforms/samplers or inputs " &
+      "locations outside the variant layout; static meshes keep " &
+      "the CPU path for this combination")
+    releaseGpuShader(built.gpuShader)
+    return false
+  let idx = (if instanced: SV_INSTANCED else: 0) +
+            (if skinned: SV_SKINNED else: 0)
+  # Pipelines cached for this shader may reference the old
+  # variant handle; drop them before releasing it.
+  releaseShaderPipelines(shader.id)
+  if gpu.variants[idx].owns and gpu.variants[idx].shader != nil:
+    # A skinned alias variant may point at the handle being
+    # replaced; invalidate it instead of leaving it dangling.
+    let aliasIdx = idx + SV_SKINNED
+    if idx < SV_SKINNED and not gpu.variants[aliasIdx].owns and
+       gpu.variants[aliasIdx].shader == gpu.variants[idx].shader:
+      gpu.variants[aliasIdx] = StaticVariant(state: 2)
+    releaseGpuShader(gpu.variants[idx].shader)
+  gpu.variants[idx] = StaticVariant(
+    shader: built.gpuShader, owns: true, state: 1,
+    attribMask: if mask != 0: mask else: 0b110'u32,
+    boneOffset: if skinned: boneOffset else: 0,
+    boneCount: if skinned: boneCount else: 0)
+  true
+
+proc attachStaticVertexShader*(shader: Shader, vsCode: string): bool =
+  ## Static (non-instanced, non-skinned) variant; see
+  ## attachStaticVertexShaderVariant.
+  attachStaticVertexShaderVariant(shader, vsCode)
+
 proc loadShaderInternal(vs, fs: StageInput): Shader =
   if not ready:
     shaderError("LoadShader before InitWindow")
@@ -2635,6 +2953,22 @@ proc loadShaderInternal(vs, fs: StageInput): Shader =
     fsGlsl.ioVaryings = customVaryings(fsGlsl)
   elif hasVsGlsl:
     vsGlsl.ioVaryings = customVaryings(vsGlsl)
+  if hasVsGlsl:
+    # Internal uniforms for the static-mesh variant (see module
+    # doc): appended last so existing offsets do not move. The
+    # main vertex shader declares but does not use them.
+    var hasMvp, hasMatModel, usesInstance = false
+    for u in vsGlsl.uniforms:
+      if u.name == "mvp": hasMvp = true
+      if u.name == "matModel": hasMatModel = true
+    for a in vsGlsl.attribs:
+      if a.name == "instanceTransform": usesInstance = true
+    if not hasMvp:
+      vsGlsl.uniforms.add UniformInfo(name: "rayndlStaticMvp",
+        blockName: "rayndlStaticMvp", glslType: "mat4", stage: 0)
+    if usesInstance and not hasMatModel:
+      vsGlsl.uniforms.add UniformInfo(name: "rayndlStaticModel",
+        blockName: "rayndlStaticModel", glslType: "mat4", stage: 0)
   let builtVs = buildStage(vs, false, vsGlsl, hasVsGlsl)
   if not builtVs.ok: return failedShader()
   let builtFs = buildStage(fs, true, fsGlsl, hasFsGlsl)
@@ -2678,15 +3012,16 @@ proc loadShaderInternal(vs, fs: StageInput): Shader =
     uniforms: builtVs.uniforms & builtFs.uniforms,
     samplers: builtVs.samplers & builtFs.samplers,
     attribs: {"vertexPosition": 0, "vertexColor": 1,
-              "vertexTexCoord": 2}.toTable)
+              "vertexTexCoord": 2}.toTable,
+    vsStage: vsGlsl, hasVsStage: hasVsGlsl, vsOrigin: vs.origin)
   for a in builtVs.attribs:
     let loc = attribLocation(a.name)
     if loc >= 0:
       entry.attribs[a.name] = loc
   for u in entry.uniforms:
     let kind = case u.name
-      of "mvp": 0
-      of "matModel": 1
+      of "mvp", "rayndlStaticMvp": 0
+      of "matModel", "rayndlStaticModel": 1
       of "matNormal": 2
       of "matView": 3
       of "matProjection": 4
@@ -2695,8 +3030,32 @@ proc loadShaderInternal(vs, fs: StageInput): Shader =
       else: -1
     if kind >= 0:
       gpu.autoUniforms.add AutoUniform(kind: kind, stage: u.stage,
-        offset: u.offset, count: max(u.arrayLen, 1))
+        offset: u.offset, count: max(u.arrayLen, 1),
+        # Internal static-variant uniforms: mesh draws feed them,
+        # generic draws must not overwrite them (unused there).
+        manual: u.name in ["rayndlStaticMvp", "rayndlStaticModel"])
   applyUniformDefaults(entry)
+  # Static-mesh variant readiness (see module doc): a GLSL vertex
+  # stage builds its variant lazily on first static mesh draw; a
+  # precompiled SPIR-V/MSL stage whose inputs fit the static
+  # layouts (no clip position, bone ids or instance columns) is
+  # itself static-capable; anything else stays on the CPU path.
+  if hasVsGlsl:
+    gpu.ensureVariant = proc(sh: CustomShader, idx: int): bool =
+      buildStaticVariant(entry, idx)
+  elif builtVs.gpuShader != nil and
+       builtVs.kind in {skSpirv, skMsl} and
+       (builtVs.actualAttribMask and
+        not 0b111111110'u32) == 0:
+    # The main stage itself is the static variant; other
+    # combinations stay unavailable unless attached explicitly.
+    gpu.variants[SV_STATIC] = StaticVariant(
+      shader: builtVs.gpuShader, owns: false, state: 1,
+      attribMask: if builtVs.actualAttribMask != 0:
+                    builtVs.actualAttribMask
+                  else: 0b110'u32)
+    for idx in [SV_INSTANCED, SV_SKINNED, SV_INSTANCED_SKINNED]:
+      gpu.variants[idx].state = 2
   registry[gpu.id] = entry
   shaderById[gpu.id] = gpu
   result = Shader(id: gpu.id, locs: newSeq[int](RL_MAX_SHADER_LOCATIONS))
@@ -2782,8 +3141,13 @@ proc unloadShaderImpl(shader: Shader) =
   releaseShaderPipelines(shader.id)
   releaseGpuShader(entry.gpu.vertShader)
   releaseGpuShader(entry.gpu.fragShader)
+  for idx in 0 .. 3:
+    if entry.gpu.variants[idx].owns:
+      releaseGpuShader(entry.gpu.variants[idx].shader)
+    entry.gpu.variants[idx] = StaticVariant(state: 2)
   entry.gpu.vertShader = nil
   entry.gpu.fragShader = nil
+  entry.gpu.ensureVariant = nil
 
 proc UnloadShader*(shader: Shader) =
   ## Unload shader from GPU memory.
@@ -2866,6 +3230,7 @@ proc writeUniform(entry: ShaderEntry, u: UniformInfo, element: int,
   let data = if u.stage == 0: addr entry.gpu.vertUniformData
              else: addr entry.gpu.fragUniformData
   if data[].len == 0 or value == nil: return
+  inc entry.gpu.uniformVersion # snapshot cache invalidation
   markAutoManual(entry, u)
   let stride = if u.arrayLen > 1 or u.blockArrayLen > 1 or count > 1:
                  max(u.arrayStride, 16)
@@ -2959,6 +3324,7 @@ proc SetShaderValueMatrix*(shader: Shader, locIndex: int, mat: Matrix) =
   let data = if u.stage == 0: addr entry.gpu.vertUniformData
              else: addr entry.gpu.fragUniformData
   if data[].len == 0: return
+  inc entry.gpu.uniformVersion # snapshot cache invalidation
   markAutoManual(entry, u)
   var m = mat
   # Matrix fields are stored column-major (m0,m4,m8,m12,m1,...), so
