@@ -4,7 +4,8 @@
 ## per technique, 15 seconds each, looping. Every scene is built to
 ## be far heavier than the old CPU paths could afford (thousands of
 ## instances, transparent smoke, a culled city, GPU-skinned
-## creatures, a heavy 2D HUD, mipmapped spheres).
+## creatures, a heavy 2D HUD, mipmapped spheres, and light and
+## shadows from the simplified lights module).
 ##
 ## This is a benchmark by QUANTITY with a fixed ceiling per
 ## scene: every scene starts at 8% of its ceiling and ramps the
@@ -46,21 +47,23 @@ proc rndRange(a, b: float32): float32 = a + rnd() * (b - a)
 proc fract(x: float32): float32 = x - floor(x)
 
 # ------------------------------------------------------------------
-const SceneCount = 6
+const SceneCount = 7
 const SceneNames = [
   "Instanced Forest",
   "Smoke",
   "Frustum-Culled City",
   "GPU-Skinned Creatures",
   "Heavy 2D HUD",
-  "Mipmapped Spheres"]
+  "Mipmapped Spheres",
+  "Lights and Shadows"]
 const SceneTech = [
   "DrawMeshInstanced: thousands of trees, 2 draw calls",
   "thousands of transparent billboards (lean 2D batch)",
   "rlEnableFrustumCulling: off-screen buildings skipped",
   "GPU skinning: bone matrices only, no CPU vertex deformation",
   "lean indexed 2D batch: thousands of shapes and texts",
-  "GenTextureMipmaps: checker spheres near and far, scale 1.0"]
+  "GenTextureMipmaps: checker spheres near and far, scale 1.0",
+  "lights module (simplified): shadowed sun + point lights"]
 
 # Fixed quantity ceiling per scene. The ramp starts at 8% of
 # the ceiling and climbs in steps while the FPS allows, so
@@ -70,8 +73,8 @@ const SceneTech = [
 # elements, MSAA 4x, all on frame one) reset the Android GUI
 # on a Galaxy A17, likely GPU memory/watchdog. Ceilings are
 # sized for that class of device (Mali-G68, shared memory).
-const MaxCounts = [15000, 5000, 5000, 250, 4000, 150]
-  # trees, smoke, buildings, creatures, 2D elements, spheres
+const MaxCounts = [15000, 5000, 5000, 250, 4000, 150, 2000]
+  # trees, smoke, buildings, creatures, 2D, spheres, lit objects
 const RampStartFraction = 0.08'f32 # start at 8% of the ceiling
 const RampStepSecs  = 0.75'f32
 const RampUpFactor  = 1.25'f32 # per step while FPS >= 58
@@ -105,6 +108,12 @@ type Demo = object
   spheres: seq[Vector3]
   trunkMat, leafMat, checkerGroundMat, checkerSphereMat: Material
   creatureTints: seq[Color]
+  litCubeMesh: Mesh
+  litMats: array[4, Material]
+  litGroups: array[4, seq[Matrix]]
+  litTotal: int
+  lightsReady: bool
+  lampA, lampB: int
   shotDir: string
   shotTaken: bool
   smokeOrder: seq[tuple[dist: float32, idx: int]]
@@ -270,6 +279,13 @@ proc buildAssets(d: var Demo) =
     d.checkerTex
   d.checkerSphereMat.maps[MATERIAL_MAP_DIFFUSE.ord].color =
     color(255, 190, 120, 255)
+  d.litCubeMesh = GenMeshCube(1, 1, 1)
+  UploadMesh(d.litCubeMesh, false)
+  const litColors = [color(220, 70, 60, 255), color(240, 180, 60, 255),
+                     color(70, 180, 90, 255), color(80, 130, 230, 255)]
+  for i in 0 ..< 4:
+    d.litMats[i] = LoadMaterialDefault()
+    d.litMats[i].maps[MATERIAL_MAP_DIFFUSE.ord].color = litColors[i]
 
 # ------------------------------------------- incremental growth
 # Scene data grows on demand as the ramp climbs toward the
@@ -317,6 +333,23 @@ proc ensureSpheres(d: var Demo, n: int): int =
     let fi = d.spheres.len.float32
     d.spheres.add vec3(rndRange(-45, 45), rndRange(1, 9),
                        25.0'f32 - fract(fi * 0.618034'f32) * 95.0'f32)
+
+proc ensureLitObjects(d: var Demo, n: int): int =
+  ## Lit/shadowed cubes in a golden-angle spiral inside the
+  ## shadow area, split over 4 color groups (4 instanced draws).
+  result = n
+  while d.litTotal < n:
+    let i = d.litTotal
+    let fi = i.float32
+    let r = 1.1'f32 * sqrt(fi + 1)
+    let a = fi * 2.39996'f32
+    let h = 0.7'f32 + fract(fi * 0.754877'f32) * 2.6'f32
+    let w = 0.55'f32 + fract(fi * 0.318310'f32) * 0.5'f32
+    d.litGroups[i mod 4].add MatrixMultiply(
+      MatrixRotateY(a),
+      MatrixMultiply(MatrixScale(w, h, w),
+                     MatrixTranslate(sin(a) * r, h / 2, cos(a) * r)))
+    inc d.litTotal
 
 # ------------------------------------------------------------- scenes
 proc sceneForest(d: var Demo, t: float32) =
@@ -458,6 +491,48 @@ proc sceneMipmaps(d: var Demo, t: float32) =
   d.counterText = fmt"{n}/{MaxCounts[5]} mipmapped spheres " &
                   fmt"(max {d.maxReached}), render scale 1.00"
 
+proc sceneLights(d: var Demo, t: float32) =
+  ## Simplified lights module: one shadowed sun + 2 point lights,
+  ## quantity = lit/shadowed instanced objects. The lights module
+  ## initializes lazily on first entry (shadow target allocation
+  ## never happens at startup).
+  let n = d.ensureLitObjects(d.rampCount())
+  if not d.lightsReady:
+    InitLights(1024)
+    SetAmbientLight(WHITE, 0.22)
+    SetShadowArea(24)
+    d.lampA = AddPointLight(vec3(6, 3, 0), ORANGE, 1.6, 16)
+    d.lampB = AddPointLight(vec3(-6, 3, 0), SKYBLUE, 1.6, 16)
+    d.lightsReady = true
+  let sunAngle = t * 0.25'f32
+  let sunDir = normalize(vec3(sin(sunAngle) * 0.85'f32, -0.8,
+                              cos(sunAngle) * 0.45'f32))
+  SetSunLight(sunDir, color(255, 244, 214, 255), 1.05)
+  let pa = t * 0.7'f32
+  let posA = vec3(cos(pa) * 9, 3.0, sin(pa) * 9)
+  let posB = vec3(cos(pa + PI) * 9, 3.0, sin(pa + PI) * 9)
+  SetPointLight(d.lampA, posA, ORANGE, 1.6, 16)
+  SetPointLight(d.lampB, posB, SKYBLUE, 1.6, 16)
+  let cam = orbitCamera(34, 17, 0.06, t, 1)
+  DrawWithLights(cam):
+    DrawMesh(d.ground.meshes[0], d.checkerGroundMat,
+             MatrixIdentity())
+    for g in 0 ..< 4:
+      let count = min(d.litGroups[g].len, (n - g + 3) div 4)
+      if count > 0:
+        DrawMeshInstanced(d.litCubeMesh, d.litMats[g],
+                          d.litGroups[g], count)
+  # Unlit orbs + beam: direction must read at a glance.
+  BeginMode3D(cam)
+  DrawSphere(GetSunPosition(30), 1.4, YELLOW)
+  DrawLine3D(GetSunPosition(27), vec3(0, 0, 0), YELLOW)
+  DrawSphere(posA, 0.35, ORANGE)
+  DrawSphere(posB, 0.35, SKYBLUE)
+  EndMode3D()
+  d.counterText = fmt"{n}/{MaxCounts[6]} lit/shadowed objects " &
+                  fmt"(max {d.maxReached}), 1 shadowed sun + " &
+                  "2 point lights (simplified lights module)"
+
 # ---------------------------------------------------------- scene flow
 proc enterScene(d: var Demo, scene: int) =
   d.scene = scene
@@ -554,8 +629,10 @@ proc run() =
       ClearBackground(color(10, 44, 70, 255)); d.sceneCreatures(t)
     of 4:
       d.sceneHud(t) # clears itself
-    else:
+    of 5:
       ClearBackground(color(120, 180, 235, 255)); d.sceneMipmaps(t)
+    else:
+      ClearBackground(color(96, 140, 190, 255)); d.sceneLights(t)
     d.drawHud()
     if d.shotDir.len > 0 and not d.shotTaken and
        d.sceneTime > min(1.0'f32, d.sceneSeconds * 0.5'f32):

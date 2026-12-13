@@ -941,6 +941,7 @@ MODULE_SECTIONS = [
     ("raygui", "raygui (immediate-mode GUI)"),
     ("reasings", "reasings (easing functions)"),
     ("mobile", "mobile (rayndl extension)"),
+    ("lights", "lights (rayndl extension)"),
 ]
 # Exported names that are rayndl additions, not raylib API and not
 # part of an extra module. Everything else exported but unknown to
@@ -1329,6 +1330,11 @@ def main():
                     "Jesus Santamaria (reasings). All take "
                     "`(t, b, c, d)`: time, beginning value, change "
                     "in value, duration.",
+        "lights": "rayndl extension (not raylib API): a "
+                  "simplified light and shadow implementation - "
+                  "ambient, one shadowed "
+                  "directional sun, up to four point lights. "
+                  "See the lights section of the README.",
         "mobile": "rayndl extension (not raylib API): on-screen "
                   "keyboard, accelerometer/gyroscope, orientation, "
                   "battery, safe area, keep-screen-awake and "

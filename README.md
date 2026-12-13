@@ -361,6 +361,7 @@ also importable individually as `rayndl/<module>`.
 | `raygui` | complete raygui 4.5-dev GUI (`Gui*` controls, styles, icons), ported from raylib's bundled header |
 | `reasings` | complete reasings easing functions (`Ease*`, Robert Penner equations) |
 | `mobile` | rayndl extension (not raylib API): virtual keyboard on demand, accelerometer/gyroscope, orientation, battery, safe area, keep-screen-awake, vibration — see the mobile section below |
+| `lights` | rayndl extension: **simplified** light and shadow implementation — ambient, one shadowed directional sun, up to four point lights; see the lights section below |
 | `backend` | internal SDL_GPU layer: device, batching, pipelines, frame |
 | `shaders` | embedded shader blobs (generated) |
 
@@ -511,11 +512,13 @@ of the performance work above — one scene per technique, 15 seconds
 each, looping: an instanced forest, transparent smoke
 billboards, a frustum-culled city with drawn/culled counters,
 GPU-skinned procedural
-creatures, a heavy 2D HUD, and mipmapped checker
-spheres. It is a benchmark **by quantity with a fixed ceiling per
+creatures, a heavy 2D HUD, mipmapped checker
+spheres, and light and shadows from the simplified `lights`
+module (one shadowed sun + two point lights over instanced
+objects). It is a benchmark **by quantity with a fixed ceiling per
 scene** (15,000 trees = 30,000 instances, 5,000 smoke
 billboards, 5,000 buildings, 250 creatures, 4,000 2D
-elements, 150 spheres): each scene starts at 8% of its ceiling
+elements, 150 spheres, 2,000 lit/shadowed objects): each scene starts at 8% of its ceiling
 and ramps the quantity up every 0.75 s while the FPS stays at or
 above 58, stepping back (x0.8) whenever the FPS drops below 55.
 The HUD shows current count, ceiling, maximum reached (the
@@ -534,6 +537,53 @@ examples/others/tech_demo.nim`), or as an Android APK with
 `EXAMPLE_MAIN=examples/others/tech_demo.nim
 OUTPUT_APK=rayndl-tech-demo.apk VERSION_CODE=2 VERSION_NAME=1.1
 android/build.sh`.
+
+## Lights extension
+
+`lights` is rayndl's own **simplified light and shadow
+implementation**, deliberately small: ambient light, one
+directional "sun" with a shadow map, and up to four point lights
+without shadows. Lambert diffuse plus a little Blinn specular,
+material diffuse texture respected. No PBR, no normal maps, no
+omni shadows, no deferred pass. It does not try to be a full
+lighting system; it is the simple version that works correctly
+on a phone.
+
+```nim
+InitLights()                       # once, after InitWindow
+SetAmbientLight(WHITE, 0.25)
+SetSunLight(vec3(-0.45, -1, -0.3), WHITE, 1.0)  # direction it shines
+let lamp = AddPointLight(vec3(3, 2, 0), ORANGE, 1.5, 12)
+# per frame:
+DrawWithLights(camera):            # shadow pass + lit pass
+  DrawModel(ground, vec3(0, 0, 0), 1, WHITE)
+  DrawModel(cube, vec3(0, 1, 0), 1, RED)
+```
+
+`DrawWithLights` draws its body twice (once from the sun into the
+shadow map, once lit from your camera) and replaces
+`BeginMode3D`/`EndMode3D` for that block; keep the body to
+`DrawModel`/`DrawMesh`/`DrawMeshInstanced` calls. Tuning only if
+needed: `SetShadowsEnabled(false)`, `SetShadowArea(halfExtent,
+center)` (smaller area = sharper shadows), `InitLights(size)` for
+the shadow map resolution, `GetSunPosition(distance)` for drawing
+a visible sun orb. Example: `examples/lights/lights_example.nim`,
+also buildable as an APK with
+`EXAMPLE_MAIN=examples/lights/lights_example.nim
+OUTPUT_APK=rayndl-lights.apk android/build.sh`.
+
+Built Android-first (Galaxy A17 / Mali-G68): precompiled SPIR-V
+embedded as escaped strings (nothing compiles on the device),
+explicit `highp` precision everywhere (Mali really runs
+mediump/RelaxedPrecision in fp16, which breaks world positions
+and shadow depth; desktop SwiftShader always computes fp32 and
+would hide that), `textureLod(..., 0)` shadow taps, one RGBA8
+shadow target cleared and cycled every frame, and models drawn
+from the persistent static GPU buffers. Vulkan
+(Linux/Android/Windows) runs the embedded SPIR-V; Metal (macOS)
+runs the same shaders as embedded MSL source, picked by driver
+in `InitLights` (not yet verified on a Mac). If the shaders fail
+to load, it falls back to plain unlit drawing with a log.
 
 ## Mobile extension
 
