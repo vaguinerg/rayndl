@@ -1,6 +1,9 @@
 #!/bin/bash
 # Regenerates src/rayndl/lightsshaders.nim (embedded SPIR-V + MSL)
 # from shaders/lights_*.{vert,frag} and shaders/lights_*.metal.
+# The lit fragment shader is NOT embedded here: the InitLights
+# macro generates it per point-light count at game compile time
+# from shaders/lights_lit.frag / lights_lit_frag.metal.
 # Run this on a development machine after editing a lights
 # shader; the device never compiles GLSL (SDL compiles the
 # embedded MSL at runtime on macOS).
@@ -26,8 +29,6 @@ echo "glslc: $GLSLC"
     -o build/shaders/lights_lit_vert.spv
 "$GLSLC" -fshader-stage=vert -DINSTANCED shaders/lights_lit.vert \
     -o build/shaders/lights_lit_instanced_vert.spv
-"$GLSLC" -fshader-stage=frag shaders/lights_lit.frag \
-    -o build/shaders/lights_lit_frag.spv
 "$GLSLC" -fshader-stage=vert shaders/lights_depth.vert \
     -o build/shaders/lights_depth_vert.spv
 "$GLSLC" -fshader-stage=vert -DINSTANCED shaders/lights_depth.vert \
@@ -83,7 +84,6 @@ with open("src/rayndl/lightsshaders.nim", "w") as out:
     for name, f in [("lightsLitVertSpirv", "lights_lit_vert.spv"),
                     ("lightsLitInstancedVertSpirv",
                      "lights_lit_instanced_vert.spv"),
-                    ("lightsLitFragSpirv", "lights_lit_frag.spv"),
                     ("lightsDepthVertSpirv", "lights_depth_vert.spv"),
                     ("lightsDepthInstancedVertSpirv",
                      "lights_depth_instanced_vert.spv"),
@@ -94,8 +94,6 @@ with open("src/rayndl/lightsshaders.nim", "w") as out:
              set()),
             ("lightsLitInstancedVertMsl",
              "shaders/lights_lit_vert.metal", {"INSTANCED"}),
-            ("lightsLitFragMsl", "shaders/lights_lit_frag.metal",
-             set()),
             ("lightsDepthVertMsl", "shaders/lights_depth_vert.metal",
              set()),
             ("lightsDepthInstancedVertMsl",

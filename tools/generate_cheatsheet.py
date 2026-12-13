@@ -959,7 +959,7 @@ EXTENSIONS = {
 INLINE_EXTENSIONS = set()
 
 DECL = re.compile(
-    r"^(proc|func|template|iterator|converter)\s+`?([A-Za-z_]\w*)`?\s*\*")
+    r"^(proc|func|template|macro|iterator|converter)\s+`?([A-Za-z_]\w*)`?\s*\*")
 
 
 def exported_modules():
@@ -1028,7 +1028,7 @@ def clean_signature(raw):
     sig = re.sub(r"\s+,", ",", sig)
     # `proc Name*(...)` -> `Name(...)`: the export marker and the
     # declaration keyword are noise in a cheatsheet.
-    sig = re.sub(r"^(?:proc|func|template|iterator|converter)\s+"
+    sig = re.sub(r"^(?:proc|func|template|macro|iterator|converter)\s+"
                  r"`?([A-Za-z_]\w*)`?\s*\*", r"\1", sig)
     return sig
 
@@ -1332,8 +1332,9 @@ def main():
                     "in value, duration.",
         "lights": "rayndl extension (not raylib API): a "
                   "simplified light and shadow implementation - "
-                  "ambient, one shadowed "
-                  "directional sun, up to four point lights. "
+                  "ambient, one shadowed directional sun, "
+                  "point lights with compile-time capacity "
+                  "declared in InitLights(n). "
                   "See the lights section of the README.",
         "mobile": "rayndl extension (not raylib API): on-screen "
                   "keyboard, accelerometer/gyroscope, orientation, "

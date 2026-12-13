@@ -4,7 +4,7 @@ using namespace metal;
 // shaders/lights_lit.frag (same uniforms, samplers and math;
 // see src/rayndl/lights.nim). Deliberately simple: ambient +
 // Lambert diffuse + a small Blinn specular, one shadowed
-// directional "sun" and up to four point lights without shadows.
+// directional "sun" and point lights (compile-time capacity) without shadows.
 struct FSIn {
     float4 pos [[position]];
     float4 color;
@@ -18,8 +18,8 @@ struct RayndlUniforms {
     float4 sunDir;       // xyz: direction TO the sun, w: shadows on
     float4 sunColor;     // rgb: sun color * intensity
     float4 viewPos;      // xyz: camera position
-    float4 pointPos[4];  // xyz: position, w: range (0 = off)
-    float4 pointColor[4];// rgb: color * intensity
+    float4 pointPos[RAYNDL_MAX_POINT_LIGHTS];  // xyz: position, w: range (0 = off)
+    float4 pointColor[RAYNDL_MAX_POINT_LIGHTS];// rgb: color * intensity
     float4 colDiffuse;   // material diffuse color * draw tint
     float4 shadowParams; // x: shadow texel size, y: depth bias
 };
@@ -69,7 +69,7 @@ fragment float4 main0(FSIn in [[stage_in]],
              pow(max(dot(n, halfDir), 0.0), 32.0) * 0.25 * diff;
 
     // Point lights (no shadows, quadratic falloff to range).
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < RAYNDL_MAX_POINT_LIGHTS; i++) {
         float range = u.pointPos[i].w;
         if (range <= 0.0) continue;
         float3 toLight = u.pointPos[i].xyz - in.worldPos;

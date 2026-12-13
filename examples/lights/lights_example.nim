@@ -1,11 +1,15 @@
 ## rayndl example - lights module: simplified light and shadows
 ##
 ## The lights module is a deliberately simplified implementation:
-## ambient + one shadowed directional sun + up to four point
-## lights, nothing more. One shadowed sun slowly orbiting
-## (watch the yellow orb and the
-## shadows falling away from it), two colored point lights, a
-## checkered ground and a few models. Everything procedural.
+## ambient + one shadowed directional sun + point lights,
+## nothing more. The point light capacity is declared at
+## compile time: InitLights(12) generates the lit shader with
+## room for twelve point lights (glslc runs on the build
+## machine, never on device).
+## One shadowed sun slowly orbiting (watch the yellow orb and
+## the shadows falling away from it), twelve colored point
+## lights in a ring, a checkered ground and a few models.
+## Everything procedural.
 ##
 ## Controls: SPACE / tap / click toggles shadows on/off.
 ##
@@ -21,11 +25,26 @@ proc run() =
   InitWindow(1280, 720, "rayndl [lights] example - light and shadows")
   SetTargetFPS(60)
 
-  InitLights() # shadow map 1024, shadows on
-  SetAmbientLight(WHITE, 0.22)
+  # Twelve point lights: the capacity is declared here, at
+  # compile time, and the lit shader is generated for twelve.
+  const lampColors = [RED, ORANGE, GOLD, YELLOW, GREEN, LIME,
+                      SKYBLUE, BLUE, VIOLET, PURPLE, PINK, MAGENTA]
+  InitLights(12)
+  var lamps: array[12, int]
+  lamps[0] = AddPointLight(vec3(6, 2.2, 0), lampColors[0], 0.85, 11)
+  lamps[1] = AddPointLight(vec3(5.2, 2.2, 3), lampColors[1], 0.85, 11)
+  lamps[2] = AddPointLight(vec3(3, 2.2, 5.2), lampColors[2], 0.85, 11)
+  lamps[3] = AddPointLight(vec3(0, 2.2, 6), lampColors[3], 0.85, 11)
+  lamps[4] = AddPointLight(vec3(-3, 2.2, 5.2), lampColors[4], 0.85, 11)
+  lamps[5] = AddPointLight(vec3(-5.2, 2.2, 3), lampColors[5], 0.85, 11)
+  lamps[6] = AddPointLight(vec3(-6, 2.2, 0), lampColors[6], 0.85, 11)
+  lamps[7] = AddPointLight(vec3(-5.2, 2.2, -3), lampColors[7], 0.85, 11)
+  lamps[8] = AddPointLight(vec3(-3, 2.2, -5.2), lampColors[8], 0.85, 11)
+  lamps[9] = AddPointLight(vec3(0, 2.2, -6), lampColors[9], 0.85, 11)
+  lamps[10] = AddPointLight(vec3(3, 2.2, -5.2), lampColors[10], 0.85, 11)
+  lamps[11] = AddPointLight(vec3(5.2, 2.2, -3), lampColors[11], 0.85, 11)
+  SetAmbientLight(WHITE, 0.18)
   SetShadowArea(14) # shadow box: 14 m to each side of the origin
-  let lampA = AddPointLight(vec3(5, 2.5, 3), ORANGE, 1.6, 14)
-  let lampB = AddPointLight(vec3(-5, 2.5, -3), SKYBLUE, 1.6, 14)
 
   # Models (static GPU buffers, no external assets).
   var ground = LoadModelFromMesh(GenMeshPlane(28, 28, 1, 1))
@@ -57,12 +76,12 @@ proc run() =
                                 cos(sunAngle) * 0.45'f32))
     SetSunLight(sunDir, Color(r: 255, g: 244, b: 214, a: 255), 1.05)
 
-    # Point lights orbiting the other way, low over the ground.
-    let pa = t * 0.7'f32
-    let posA = vec3(cos(pa) * 6, 2.2, sin(pa) * 6)
-    let posB = vec3(cos(pa + PI) * 6, 2.2, sin(pa + PI) * 6)
-    SetPointLight(lampA, posA, ORANGE, 1.6, 14)
-    SetPointLight(lampB, posB, SKYBLUE, 1.6, 14)
+    # Twelve point lights orbiting in a ring, low over the ground.
+    var lampPos: array[12, Vector3]
+    for i in 0 ..< 12:
+      let pa = t * 0.7'f32 + i.float32 * PI / 6
+      lampPos[i] = vec3(cos(pa) * 6, 2.2, sin(pa) * 6)
+      SetPointLight(lamps[i], lampPos[i], lampColors[i], 0.85, 11)
 
     if IsKeyPressed(KEY_SPACE) or
        IsMouseButtonPressed(MOUSE_BUTTON_LEFT):
@@ -88,11 +107,11 @@ proc run() =
     BeginMode3D(camera)
     DrawSphere(GetSunPosition(23), 1.1, YELLOW)
     DrawLine3D(GetSunPosition(20), vec3(0, 0, 0), YELLOW)
-    DrawSphere(posA, 0.28, ORANGE)
-    DrawSphere(posB, 0.28, SKYBLUE)
+    for i in 0 ..< 12:
+      DrawSphere(lampPos[i], 0.28, lampColors[i])
     EndMode3D()
 
-    DrawText("rayndl lights: sun + shadows, 2 point lights",
+    DrawText("rayndl lights: sun + shadows, 12 point lights (macro)",
              16, 14, 24, WHITE)
     DrawText(if shadows: "shadows ON (SPACE/tap to toggle)"
              else: "shadows OFF (SPACE/tap to toggle)",
