@@ -30,12 +30,15 @@
 ##   Shader type belongs to another module; 0 = default shader) and
 ##   `maps: seq[MaterialMap]` of MAX_MATERIAL_MAPS entries.
 ## - BoneInfo.name / ModelAnimation.name are Nim strings.
-## - UploadMesh does not create GPU buffers: rayndl batches vertices
-##   on the CPU every frame. It validates the mesh, assigns vaoId /
-##   vboId identifiers and marks it uploaded (IsModelValid checks
-##   them, as in raylib). Drawing works with or without UploadMesh.
-## - UpdateMeshBuffer updates the CPU arrays (the batch reads them at
-##   draw time), so it has the same visible effect as raylib's.
+## - UploadMesh(dynamic=false) creates a persistent GPU vertex
+##   buffer (expanded once, same 208-byte Vert layout as the CPU
+##   batch): DrawMesh/DrawModel with the default material then draw
+##   straight from it with an MVP uniform, no per-frame CPU
+##   expansion or upload. GenMesh*/LoadModel/LoadModelFromMesh
+##   upload automatically, as in raylib. Custom/material shaders,
+##   instancing, skinning, wires/points, VR and dynamic=true keep
+##   the CPU batch path. Drawing also works without UploadMesh
+##   (CPU path), and UpdateMeshBuffer re-uploads the static buffer.
 ##
 ## File formats (own parsers, no external libraries): OBJ (+MTL),
 ## glTF 2.0 / GLB (JSON + binary buffers, skins and animations),
@@ -327,9 +330,68 @@ proc buildPoseFromParents(bones: seq[BoneInfo],
 # ------------------------------------------------------------- mesh core
 var nextMeshId: uint32 = 1
 
+proc expandMeshVerts(mesh: Mesh): seq[Vert] =
+  ## Triangle-expanded Vert array for the static GPU buffer: model
+  ## position/normal/uv/raw vertex color; the static vertex shader
+  ## applies MVP + the same fixed-light shading as the CPU path.
+  result = newSeqOfCap[Vert](mesh.triangleCount * 3)
+  for t in 0 ..< mesh.triangleCount:
+    for k in 0 ..< 3:
+      let i = if mesh.indices.len > 0: mesh.indices[t * 3 + k].int
+              else: t * 3 + k
+      if i < 0 or i >= mesh.vertexCount: continue
+      var v: Vert
+      if mesh.vertices.len >= mesh.vertexCount * 3:
+        v.mx = mesh.vertices[i * 3]; v.my = mesh.vertices[i * 3 + 1]
+        v.mz = mesh.vertices[i * 3 + 2]
+      v.x = v.mx; v.y = v.my; v.z = v.mz; v.w = 1; v.mw = 1
+      if mesh.colors.len >= mesh.vertexCount * 4:
+        v.r = mesh.colors[i * 4].float32 / 255
+        v.g = mesh.colors[i * 4 + 1].float32 / 255
+        v.b = mesh.colors[i * 4 + 2].float32 / 255
+        v.a = mesh.colors[i * 4 + 3].float32 / 255
+      else:
+        v.r = 1; v.g = 1; v.b = 1; v.a = 1
+      if mesh.texcoords.len >= mesh.vertexCount * 2:
+        v.u = mesh.texcoords[i * 2]; v.v = mesh.texcoords[i * 2 + 1]
+      if mesh.texcoords2.len >= mesh.vertexCount * 2:
+        v.u2 = mesh.texcoords2[i * 2]; v.v2 = mesh.texcoords2[i * 2 + 1]
+      if mesh.normals.len >= mesh.vertexCount * 3:
+        v.nx = mesh.normals[i * 3]; v.ny = mesh.normals[i * 3 + 1]
+        v.nz = mesh.normals[i * 3 + 2]
+      else:
+        v.ny = 1
+      if mesh.tangents.len >= mesh.vertexCount * 4:
+        v.tx = mesh.tangents[i * 4]; v.ty = mesh.tangents[i * 4 + 1]
+        v.tz = mesh.tangents[i * 4 + 2]; v.tw = mesh.tangents[i * 4 + 3]
+      else:
+        v.tx = 1; v.tw = 1
+      if mesh.boneIds.len >= mesh.vertexCount * 4:
+        v.bix = mesh.boneIds[i * 4].float32
+        v.biy = mesh.boneIds[i * 4 + 1].float32
+        v.biz = mesh.boneIds[i * 4 + 2].float32
+        v.biw = mesh.boneIds[i * 4 + 3].float32
+      if mesh.boneWeights.len >= mesh.vertexCount * 4:
+        v.bwx = mesh.boneWeights[i * 4]
+        v.bwy = mesh.boneWeights[i * 4 + 1]
+        v.bwz = mesh.boneWeights[i * 4 + 2]
+        v.bww = mesh.boneWeights[i * 4 + 3]
+      else:
+        v.bwx = 1
+      v.i0x = 1; v.i1y = 1; v.i2z = 1; v.i3w = 1
+      result.add v
+
+proc uploadStaticIfNeeded(mesh: Mesh) =
+  ## Create the GPU buffer on first use when UploadMesh ran before
+  ## InitWindow (device not up yet).
+  if mesh.vaoId > 0 and not mesh.internalDynamic and
+     staticMeshBuffer(mesh.vaoId).buf == nil and ready:
+    discard uploadStaticMesh(mesh.vaoId, expandMeshVerts(mesh))
+
 proc UploadMesh*(mesh: var Mesh, dynamic: bool) =
-  ## Mark the mesh as uploaded (see module doc: rayndl batches on the
-  ## CPU, so this assigns vaoId/vboId identifiers and validates data).
+  ## Upload the mesh to the GPU (see module doc). dynamic=false
+  ## creates the persistent static vertex buffer; dynamic=true
+  ## keeps the CPU batch path. Assigns vaoId/vboId as in raylib.
   if mesh.vaoId > 0:
     logMsg(fmt"VAO: [ID {mesh.vaoId}] Trying to re-load an already loaded mesh")
     return
@@ -353,6 +415,8 @@ proc UploadMesh*(mesh: var Mesh, dynamic: bool) =
     if present[i]:
       mesh.vboId[i] = nextMeshId
       inc nextMeshId
+  if not dynamic:
+    discard uploadStaticMesh(mesh.vaoId, expandMeshVerts(mesh))
 
 proc UnloadMesh*(mesh: var Mesh) =
   ## Release mesh data. (var parameter: Nim seqs copy on assignment,
@@ -366,6 +430,7 @@ proc UnloadMesh*(mesh: var Mesh) =
   mesh.vboId.setLen(0)
   mesh.vertexCount = 0
   mesh.triangleCount = 0
+  releaseStaticMesh(mesh.vaoId)
   unregisterVaoId(mesh.vaoId)
   mesh.vaoId = 0
 
@@ -933,6 +998,33 @@ proc drawMeshInternal(mesh: Mesh, material: Material, transform: Matrix,
   if effectiveShader != nil and mesh.boneMatrices.len > 0:
     for au in effectiveShader.autoUniforms:
       if au.kind == 6: gpuSkinning = true
+  # Static GPU path: default material, solid, not instanced or
+  # animated, no VR. One draw from the persistent buffer with an
+  # MVP uniform; order inside the segment is preserved because the
+  # command joins the same ordered cmd list as CPU batch draws.
+  if mode == dmSolid and not instanced and effectiveShader == nil and
+     not animated and not vrActive:
+    uploadStaticIfNeeded(mesh)
+    let sb = staticMeshBuffer(mesh.vaoId)
+    if sb.buf != nil:
+      runBeforeBatchHook()
+      let mvp = mulMat(viewProj, matToArray(transform))
+      let model = matToArray(transform)
+      var uniforms = newSeq[uint8](144)
+      copyMem(addr uniforms[0], unsafeAddr mvp[0], 64)
+      copyMem(addr uniforms[64], unsafeAddr model[0], 64)
+      let cd = [baseColor.r.float32 / 255, baseColor.g.float32 / 255,
+                baseColor.b.float32 / 255, baseColor.a.float32 / 255]
+      copyMem(addr uniforms[128], unsafeAddr cd[0], 16)
+      batchBeginEx(BatchState(prim: pkTri,
+        texKind: if tex.internalTex != nil: tkColor else: tkNone,
+        tex: tex.internalTex, sampler: tex.internalSampler,
+        depthTest: true, depthWrite: true,
+        scissor: if scissorStack.len > 0: scissorStack[^1]
+                 else: [-1, -1, -1, -1],
+        staticBuf: sb.buf, staticCount: sb.count,
+        staticUniforms: uniforms))
+      return
   # Pre-transform positions/normals once per draw.
   var pos = newSeq[Vector3](mesh.vertexCount)
   var nor = newSeq[Vector3](mesh.vertexCount)
@@ -1167,6 +1259,10 @@ proc UpdateMeshBuffer*(mesh: var Mesh, index: int, data: pointer,
     if mesh.boneWeights.len > 0:
       copyInto(unsafeAddr mesh.boneWeights[0], mesh.boneWeights.len * 4)
   else: discard
+  # Keep the static GPU buffer in sync (no-op on the CPU path).
+  if mesh.vaoId > 0 and not mesh.internalDynamic and
+     staticMeshBuffer(mesh.vaoId).buf != nil:
+    discard uploadStaticMesh(mesh.vaoId, expandMeshVerts(mesh))
 
 proc ExportMesh*(mesh: Mesh, fileName: string): bool =
   ## Export mesh data to file (.obj), returns true on success.
@@ -1254,9 +1350,13 @@ proc syncModelCounts(model: var Model) =
     model.meshMaterial.setLen(model.meshes.len)
 
 proc LoadModelFromMesh*(mesh: Mesh): Model =
-  ## Load model from generated mesh (default material).
+  ## Load model from generated mesh (default material). Uploads
+  ## the mesh statically if it was not uploaded yet, as in raylib.
   result.transform = matIdentity()
-  result.meshes = @[mesh]
+  var m = mesh
+  if m.vaoId == 0 and m.vertexCount > 0:
+    UploadMesh(m, false)
+  result.meshes = @[m]
   result.materials = @[LoadMaterialDefault()]
   result.meshMaterial = @[0]
   syncModelCounts(result)

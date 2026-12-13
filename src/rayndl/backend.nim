@@ -111,6 +111,9 @@ type
     viewport*: array[4, int]     ## SDL coords (origin top-left)
     shader*: CustomShader        ## nil = default shaders
     vertUniforms*, fragUniforms*: seq[uint8] ## snapshot at draw time
+    staticBuf*: pointer ## persistent GPU vertex buffer (static mesh);
+                        ## nil = CPU batch buffer, first/count index it
+    staticUniforms*: seq[uint8] ## mvp/matModel/colDiffuse for static VS
     extraTex*: seq[ShaderTexBinding]
     vertStorage*, fragStorage*: seq[pointer] ## SSBOs bound at draw time
   GpuAction* = proc(cmdBuf: GPUCommandBuffer) {.closure.}
@@ -240,6 +243,14 @@ var
   pipelines: Table[string, GPUGraphicsPipeline]
   samplers: Table[string, pointer]
   shaderVert, shaderColor, shaderTex, shaderAlpha: GPUShader
+  shaderStaticVert: GPUShader ## static-mesh VS (MVP on GPU)
+  staticBuffers: Table[uint32, tuple[buf: pointer, count: int]]
+  pendingStaticRelease: seq[pointer] ## freed after frame submit
+    ## (draws are deferred; UnloadMesh may run before EndDrawing)
+    ## UploadMesh GPU buffers by mesh vaoId (copies of a Mesh share
+    ## the id, so the buffer lives here, not in the Mesh object)
+  frameVertexUploadBytes*: int ## CPU-batch bytes uploaded last frame
+  staticUploadBytesTotal*: int ## cumulative static-mesh upload bytes
   dummyTex: GPUTexture ## 1x1 white, fills unbound custom-shader samplers
   dummyCubeTex: GPUTexture ## 1x1 white cube, for unbound samplerCube
   dummyStorageBuf: GPUBuffer ## zeroed SSBO for unbound storage blocks
@@ -373,24 +384,27 @@ proc openLog() =
 
 # ----------------------------------------------------------------- shaders
 proc loadShader(kind: int, stage: GPUShaderStage,
-                samplers: uint32): GPUShader =
-  ## kind: 0=vert 1=color 2=tex 3=alpha. Format chosen by device support.
+                samplers: uint32, uniforms: uint32 = 0): GPUShader =
+  ## kind: 0=vert 1=color 2=tex 3=alpha 4=static vert.
+  ## Format chosen by device support.
   let formats = getGPUShaderFormats(device)
   var info: GPUShaderCreateInfo
   info.stage = stage
   info.numSamplers = samplers
+  info.numUniformBuffers = uniforms
   if (formats and GPU_SHADERFORMAT_SPIRV.uint32) != 0:
     let (data, len) = case kind
       of 0: (unsafeAddr vertSpirv[0], vertSpirv.len)
       of 1: (unsafeAddr colorSpirv[0], colorSpirv.len)
       of 2: (unsafeAddr texSpirv[0], texSpirv.len)
+      of 4: (unsafeAddr staticVertSpirv[0], staticVertSpirv.len)
       else: (unsafeAddr alphaSpirv[0], alphaSpirv.len)
     info.codeSize = len.csize_t
     info.code = cast[ptr UncheckedArray[uint8]](data)
     info.entrypoint = "main"
     info.format = GPU_SHADERFORMAT_SPIRV.uint32
   elif (formats and GPU_SHADERFORMAT_MSL.uint32) != 0:
-    let src = [vertMsl, colorMsl, texMsl, alphaMsl][kind]
+    let src = [vertMsl, colorMsl, texMsl, alphaMsl, staticVertMsl][kind]
     info.codeSize = src.len.csize_t
     info.code = cast[ptr UncheckedArray[uint8]](unsafeAddr src[0])
     info.entrypoint = "main0"
@@ -400,6 +414,7 @@ proc loadShader(kind: int, stage: GPUShaderStage,
       of 0: (unsafeAddr vertDxil[0], vertDxil.len)
       of 1: (unsafeAddr colorDxil[0], colorDxil.len)
       of 2: (unsafeAddr texDxil[0], texDxil.len)
+      of 4: (unsafeAddr staticVertDxil[0], staticVertDxil.len)
       else: (unsafeAddr alphaDxil[0], alphaDxil.len)
     info.codeSize = len.csize_t
     info.code = cast[ptr UncheckedArray[uint8]](data)
@@ -535,7 +550,8 @@ proc pipelineFor(cmd: DrawCmd, seg: Segment): GPUGraphicsPipeline =
   let key = $cmd.prim & "|" & $cmd.texKind & "|" & $cmd.depthTest & "|" &
             $cmd.depthWrite & "|" & $cmd.blendFactors & "|" &
             $cmd.cullMode & "|" & $cmd.colorMask & "|" &
-            $seg.targetFormat & "|" & $seg.targetSamples & "|sh" & $shaderId
+            $seg.targetFormat & "|" & $seg.targetSamples & "|sh" & $shaderId &
+            (if cmd.staticBuf != nil: "|static" else: "")
   if key in pipelines: return pipelines[key]
   var bufDesc = GPUVertexBufferDescription(slot: 0,
     pitch: sizeof(Vert).uint32, inputRate: GPU_VERTEXINPUTRATE_VERTEX)
@@ -543,7 +559,9 @@ proc pipelineFor(cmd: DrawCmd, seg: Segment): GPUGraphicsPipeline =
   # inputs (the default VS inputs 0, 1, 2). Declaring locations a
   # shader does not consume is legal on Vulkan but not everywhere
   # SDL_GPU runs, and the mask keeps pipelines honest per shader.
-  let attribMask = if cmd.shader != nil and
+  let attribMask = if cmd.staticBuf != nil:
+                     0b110110'u32 # color, uv, modelPos, normal
+                   elif cmd.shader != nil and
                       cmd.shader.vertShader != nil and
                       cmd.shader.attribMask != 0:
                      cmd.shader.attribMask
@@ -570,7 +588,9 @@ proc pipelineFor(cmd: DrawCmd, seg: Segment): GPUGraphicsPipeline =
     enableColorWriteMask: cmd.colorMask != 0xF)
   var info: GPUGraphicsPipelineCreateInfo
   info.vertexShader = cast[ptr GPUShader](
-    if cmd.shader != nil and cmd.shader.vertShader != nil:
+    if cmd.staticBuf != nil:
+      cast[pointer](shaderStaticVert)
+    elif cmd.shader != nil and cmd.shader.vertShader != nil:
       cmd.shader.vertShader
     else:
       cast[pointer](shaderVert))
@@ -689,6 +709,80 @@ proc uploadPixels*(tex: GPUTexture, pixels: pointer, w, h, bpp: int) =
   endGPUCopyPass(copy)
   discard submitGPUCommandBuffer(c)
   releaseGPUTransferBuffer(device, tb)
+
+# ------------------------------------------------------- static meshes
+proc queueGpuAction*(action: GpuAction) # forward (below)
+
+proc uploadStaticMesh*(vaoId: uint32, verts: seq[Vert]): bool =
+  ## Create (or replace) the persistent GPU vertex buffer for a
+  ## static mesh (UploadMesh). Uploaded once; DrawMesh then draws
+  ## straight from it with an MVP uniform, no per-frame CPU
+  ## expansion or upload. Returns false when the device is not up
+  ## yet (caller retries lazily at first draw).
+  if not ready or device == nil or vaoId == 0 or verts.len == 0:
+    return false
+  let size = (verts.len * sizeof(Vert)).uint32
+  var bInfo = GPUBufferCreateInfo(
+    usage: GPU_BUFFERUSAGE_VERTEX.uint32, size: size)
+  let buf = createGPUBuffer(device, addr bInfo)
+  if buf == nil:
+    logMsg("static mesh buffer failed: " & $getError())
+    return false
+  var tInfo = GPUTransferBufferCreateInfo(
+    usage: GPU_TRANSFERBUFFERUSAGE_UPLOAD, size: size)
+  let tb = createGPUTransferBuffer(device, addr tInfo)
+  let mapped = mapGPUTransferBuffer(device, tb, false)
+  copyMem(mapped, unsafeAddr verts[0], size.int)
+  unmapGPUTransferBuffer(device, tb)
+  if inFrame:
+    # Upload inside the frame command buffer, in drawing order,
+    # before the segment that draws from the buffer.
+    let tbPtr = cast[pointer](tb)
+    let bufPtr = cast[pointer](buf)
+    queueGpuAction(proc(cmdBuf: GPUCommandBuffer) =
+      let copy = beginGPUCopyPass(cmdBuf)
+      var src = GPUTransferBufferLocation(
+        transferBuffer: cast[ptr GPUTransferBuffer](tbPtr))
+      var dst = GPUBufferRegion(
+        buffer: cast[ptr GPUBuffer](bufPtr), size: size)
+      uploadToGPUBuffer(copy, addr src, addr dst, false)
+      endGPUCopyPass(copy)
+      releaseGPUTransferBuffer(device,
+        cast[GPUTransferBuffer](tbPtr)))
+  else:
+    let c = acquireGPUCommandBuffer(device)
+    let copy = beginGPUCopyPass(c)
+    var src = GPUTransferBufferLocation(
+      transferBuffer: cast[ptr GPUTransferBuffer](tb))
+    var dst = GPUBufferRegion(buffer: cast[ptr GPUBuffer](buf),
+                              size: size)
+    uploadToGPUBuffer(copy, addr src, addr dst, false)
+    endGPUCopyPass(copy)
+    discard submitGPUCommandBuffer(c)
+    releaseGPUTransferBuffer(device, tb)
+  if vaoId in staticBuffers and staticBuffers[vaoId].buf != nil:
+    # Replacing (UpdateMeshBuffer): deferred draws may still
+    # reference the old buffer; free it after the frame submits.
+    pendingStaticRelease.add staticBuffers[vaoId].buf
+  staticBuffers[vaoId] = (buf: cast[pointer](buf), count: verts.len)
+  staticUploadBytesTotal += size.int
+  true
+
+proc staticMeshBuffer*(vaoId: uint32): tuple[buf: pointer, count: int] =
+  ## Persistent buffer for a mesh vaoId, or (nil, 0).
+  if vaoId in staticBuffers: staticBuffers[vaoId] else: (nil, 0)
+
+proc releaseStaticMesh*(vaoId: uint32) =
+  if vaoId in staticBuffers:
+    if staticBuffers[vaoId].buf != nil:
+      pendingStaticRelease.add staticBuffers[vaoId].buf
+    staticBuffers.del(vaoId)
+
+proc flushPendingStaticRelease() =
+  if device != nil:
+    for buf in pendingStaticRelease:
+      releaseGPUBuffer(device, cast[GPUBuffer](buf))
+  pendingStaticRelease.setLen(0)
 
 proc downloadPixels*(tex: GPUTexture, w, h: int): seq[uint8] =
   ## Synchronous download (outside the frame, or after submit+fence).
@@ -812,11 +906,12 @@ proc initBackend*(width, height: int, title: string): bool =
   logMsg("MSAA: " & (if sampleCount == GPU_SAMPLECOUNT_4: "4x" else: "off") &
          ", swapchain format: " & $swapFormat)
   shaderVert = loadShader(0, GPU_SHADERSTAGE_VERTEX, 0)
+  shaderStaticVert = loadShader(4, GPU_SHADERSTAGE_VERTEX, 0, 1)
   shaderColor = loadShader(1, GPU_SHADERSTAGE_FRAGMENT, 0)
   shaderTex = loadShader(2, GPU_SHADERSTAGE_FRAGMENT, 1)
   shaderAlpha = loadShader(3, GPU_SHADERSTAGE_FRAGMENT, 1)
-  if shaderVert == nil or shaderColor == nil or shaderTex == nil or
-     shaderAlpha == nil:
+  if shaderVert == nil or shaderStaticVert == nil or
+     shaderColor == nil or shaderTex == nil or shaderAlpha == nil:
     return fatal("SDL_CreateGPUShader")
   dummyTex = createGpuTexture(1, 1, GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
                               GPU_TEXTUREUSAGE_SAMPLER.uint32)
@@ -878,7 +973,12 @@ proc shutdownBackend*() =
   shaderById.clear()
   externalTexSlots.setLen(0)
   boundStorageBuffers.clear()
+  for _, sb in staticBuffers:
+    if sb.buf != nil: releaseGPUBuffer(device, cast[GPUBuffer](sb.buf))
+  staticBuffers.clear()
+  flushPendingStaticRelease()
   releaseGPUShader(device, shaderVert)
+  releaseGPUShader(device, shaderStaticVert)
   releaseGPUShader(device, shaderColor)
   releaseGPUShader(device, shaderTex)
   releaseGPUShader(device, shaderAlpha)
@@ -1055,6 +1155,9 @@ type BatchState* = object
   hasColDiffuse*: bool
   boneMatrices*: seq[Mat4] ## mesh bone matrices (GPU skinning);
                            ## patched into the boneMatrices uniform
+  staticBuf*: pointer ## persistent GPU vertex buffer (static mesh)
+  staticCount*: int ## vertex count in staticBuf
+  staticUniforms*: seq[uint8] ## mvp/matModel/colDiffuse snapshot
 
 proc patchAutoUniforms(sh: CustomShader, st: BatchState,
                        vertU, fragU: var seq[uint8]) =
@@ -1128,7 +1231,7 @@ proc batchBeginEx*(st: BatchState) =
       vertStorage.add boundStorageBuffers.getOrDefault(glBinding)
     for glBinding in sh.fragStorageGlBindings:
       fragStorage.add boundStorageBuffers.getOrDefault(glBinding)
-  if seg.cmds.len > 0:
+  if seg.cmds.len > 0 and st.staticBuf == nil:
     let last = seg.cmds[^1]
     if last.prim == st.prim and last.texKind == st.texKind and
        last.tex == st.tex and last.sampler == st.sampler and
@@ -1144,7 +1247,10 @@ proc batchBeginEx*(st: BatchState) =
        last.fragStorage == fragStorage and
        last.first + last.count == verts.len:
       return
-  seg.cmds.add DrawCmd(first: verts.len, count: 0, prim: st.prim,
+  seg.cmds.add DrawCmd(first: verts.len,
+    count: if st.staticBuf != nil: st.staticCount else: 0,
+    staticBuf: st.staticBuf, staticUniforms: st.staticUniforms,
+    prim: st.prim,
     texKind: st.texKind, tex: st.tex, sampler: st.sampler,
     depthTest: st.depthTest, depthWrite: st.depthWrite,
     blend: blendMode, blendFactors: bf,
@@ -1496,6 +1602,7 @@ proc endFrame*() =
     cmdBuf = nil
     return
   # Upload all of the frame's vertices at once.
+  frameVertexUploadBytes = verts.len * sizeof(Vert)
   if verts.len > 0:
     if verts.len > vertCapacity:
       discard waitForGPUIdle(device)
@@ -1672,7 +1779,16 @@ proc endFrame*() =
           texture: cast[ptr GPUTexture](cmd.tex),
           sampler: cast[ptr GPUSampler](cmd.sampler))
         bindGPUFragmentSamplers(pass, 0, addr sb, 1)
-      binding.offset = (cmd.first * sizeof(Vert)).uint32
+      if cmd.staticBuf != nil:
+        if cmd.staticUniforms.len > 0:
+          pushGPUVertexUniformData(cmdBuf, 0,
+            unsafeAddr cmd.staticUniforms[0],
+            cmd.staticUniforms.len.uint32)
+        binding.buffer = cast[ptr GPUBuffer](cmd.staticBuf)
+        binding.offset = 0
+      else:
+        binding.buffer = cast[ptr GPUBuffer](vertBuffer)
+        binding.offset = (cmd.first * sizeof(Vert)).uint32
       bindGPUVertexBuffers(pass, 0, addr binding, 1)
       drawGPUPrimitives(pass, cmd.count.uint32, 1, 0, 0)
     endGPURenderPass(pass)
@@ -1731,6 +1847,7 @@ proc endFrame*() =
     discard submitGPUCommandBuffer(cmdBuf)
   cmdBuf = nil
   swapTex = nil
+  flushPendingStaticRelease()
   verts.setLen(0)
   segments.setLen(0)
   depthClearedTargets.setLen(0)

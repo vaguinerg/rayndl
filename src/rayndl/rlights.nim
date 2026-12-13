@@ -415,22 +415,27 @@ proc EXT_LoadShaderEx*(vsCodes, fsCodes: openArray[string],
 
 # ------------------------------------------------------ view / ambient
 proc RLG_SetViewPosition*(x, y, z: float32) =
+  ## Set the view (camera) position used for specular lighting
   let c = ctx()
   if c != nil: c.viewPos = vec3(x, y, z)
 proc RLG_SetViewPositionV*(position: Vector3) =
+  ## Set the view (camera) position used for specular lighting, as a Vector3
   let c = ctx()
   if c != nil: c.viewPos = position
 proc RLG_GetViewPosition*(): Vector3 =
+  ## Get the view (camera) position used for specular lighting
   let c = ctx()
   if c != nil: c.viewPos else: vec3(0, 0, 0)
 
 proc RLG_SetAmbientColor*(color: Color) =
+  ## Set the ambient light color of the active context
   let c = ctx()
   if c != nil:
     c.colAmbient = vec3(color.r.float32 / 255,
                         color.g.float32 / 255,
                         color.b.float32 / 255)
 proc RLG_GetAmbientColor*(): Color =
+  ## Get the ambient light color of the active context
   let c = ctx()
   if c == nil:
     return BLACK
@@ -446,6 +451,7 @@ proc RLG_SetParallaxLayers*(min, max: int) =
     c.parallaxMin = min
     c.parallaxMax = max
 proc RLG_GetParallaxLayers*(min, max: var int) =
+  ## Get the minimum and maximum parallax layer counts
   let c = ctx()
   if c != nil:
     min = c.parallaxMin
@@ -464,18 +470,21 @@ proc RLG_UseMap*(mapIndex: int, active: bool) =
 proc RLG_UseMap*(mapIndex: MaterialMapIndex, active: bool) =
   RLG_UseMap(mapIndex.ord, active)
 proc RLG_IsMapUsed*(mapIndex: int): bool =
+  ## Check whether a material map is sampled by the lighting shader
   let c = ctx()
   c != nil and validMap(mapIndex) and c.useMaps[mapIndex]
 proc RLG_IsMapUsed*(mapIndex: MaterialMapIndex): bool =
   RLG_IsMapUsed(mapIndex.ord)
 
 proc RLG_UseDefaultMap*(mapIndex: int, active: bool) =
+  ## Enable or disable the default map for a map index
   let c = ctx()
   if c != nil and validMap(mapIndex):
     c.usedDefaultMaps[mapIndex] = active
 proc RLG_UseDefaultMap*(mapIndex: MaterialMapIndex, active: bool) =
   RLG_UseDefaultMap(mapIndex.ord, active)
 proc RLG_SetDefaultMap*(mapIndex: int, map: MaterialMap) =
+  ## Set the default material map for a map index
   let c = ctx()
   if c != nil and validMap(mapIndex):
     c.defaultMaps[mapIndex] = map
@@ -483,6 +492,7 @@ proc RLG_SetDefaultMap*(mapIndex: MaterialMapIndex,
                         map: MaterialMap) =
   RLG_SetDefaultMap(mapIndex.ord, map)
 proc RLG_GetDefaultMap*(mapIndex: int): MaterialMap =
+  ## Get the default material map for a map index
   let c = ctx()
   if c != nil and validMap(mapIndex):
     c.defaultMaps[mapIndex]
@@ -491,6 +501,7 @@ proc RLG_GetDefaultMap*(mapIndex: int): MaterialMap =
 proc RLG_GetDefaultMap*(mapIndex: MaterialMapIndex): MaterialMap =
   RLG_GetDefaultMap(mapIndex.ord)
 proc RLG_IsDefaultMapUsed*(mapIndex: int): bool =
+  ## Check whether the default map is used for a map index
   let c = ctx()
   c != nil and validMap(mapIndex) and c.usedDefaultMaps[mapIndex]
 proc RLG_IsDefaultMapUsed*(mapIndex: MaterialMapIndex): bool =
@@ -503,9 +514,11 @@ proc RLG_UseLight*(light: int, active: bool) =
   if c != nil and validLight(light):
     c.lights[light].enabled = active
 proc RLG_IsLightUsed*(light: int): bool =
+  ## Check whether a light slot is enabled
   let c = ctx()
   c != nil and validLight(light) and c.lights[light].enabled
 proc RLG_ToggleLight*(light: int) =
+  ## Toggle a light on or off
   let c = ctx()
   if c != nil and validLight(light):
     c.lights[light].enabled = not c.lights[light].enabled
@@ -529,6 +542,7 @@ proc RLG_SetLightType*(light: int, typ: RLG_LightType) =
     if hadShadow:
       RLG_EnableShadow(light, res)
 proc RLG_GetLightType*(light: int): RLG_LightType =
+  ## Get the type of a light
   let c = ctx()
   if c != nil and validLight(light):
     c.lights[light].typ
@@ -570,9 +584,11 @@ proc RLG_SetLightXYZ*(light: int, property: RLG_LightProperty,
 
 proc RLG_SetLightVec3*(light: int, property: RLG_LightProperty,
                        value: Vector3) =
+  ## Set a Vector3 property of a light
   RLG_SetLightXYZ(light, property, value.x, value.y, value.z)
 
 proc RLG_SetLightColor*(light: int, color: Color) =
+  ## Set the color of a light
   let c = ctx()
   if c != nil and validLight(light):
     c.lights[light].color = vec3(color.r.float32 / 255,
@@ -581,6 +597,7 @@ proc RLG_SetLightColor*(light: int, color: Color) =
 
 proc RLG_GetLightValue*(light: int,
                         property: RLG_LightProperty): float32 =
+  ## Get a scalar property of a light
   let c = ctx()
   if c == nil or not validLight(light):
     return 0
@@ -596,6 +613,7 @@ proc RLG_GetLightValue*(light: int,
 
 proc RLG_GetLightVec3*(light: int,
                        property: RLG_LightProperty): Vector3 =
+  ## Get a Vector3 property of a light
   let c = ctx()
   if c == nil or not validLight(light):
     return vec3(0, 0, 0)
@@ -606,6 +624,7 @@ proc RLG_GetLightVec3*(light: int,
   else: vec3(0, 0, 0)
 
 proc RLG_GetLightColor*(light: int): Color =
+  ## Get the color of a light
   let c = ctx()
   if c == nil or not validLight(light):
     return BLACK
@@ -621,6 +640,7 @@ proc RLG_LightTranslate*(light: int, x, y, z: float32) =
     c.lights[light].position =
       c.lights[light].position + vec3(x, y, z)
 proc RLG_LightTranslateV*(light: int, v: Vector3) =
+  ## Translate a light by a Vector3 offset
   RLG_LightTranslate(light, v.x, v.y, v.z)
 
 # Rotation sign conventions match the original (negative angle).
@@ -634,6 +654,7 @@ proc RLG_LightRotateX*(light: int, degrees: float32) =
   c.lights[light].direction =
     vec3(d.x, d.y * co + d.z * si, -d.y * si + d.z * co)
 proc RLG_LightRotateY*(light: int, degrees: float32) =
+  ## Rotate a light around the Y axis by the given degrees
   let c = ctx()
   if c == nil or not validLight(light): return
   let r = degrees * DEG2RAD
@@ -642,6 +663,7 @@ proc RLG_LightRotateY*(light: int, degrees: float32) =
   c.lights[light].direction =
     vec3(d.x * co - d.z * si, d.y, d.x * si + d.z * co)
 proc RLG_LightRotateZ*(light: int, degrees: float32) =
+  ## Rotate a light around the Z axis by the given degrees
   let c = ctx()
   if c == nil or not validLight(light): return
   let r = degrees * DEG2RAD
@@ -668,6 +690,7 @@ proc RLG_SetLightTargetV*(light: int, targetPosition: Vector3) =
     c.lights[light].direction =
       normalize(targetPosition - c.lights[light].position)
 proc RLG_SetLightTarget*(light: int, x, y, z: float32) =
+  ## Set the target point a light is aimed at
   RLG_SetLightTargetV(light, vec3(x, y, z))
 proc RLG_GetLightTarget*(light: int): Vector3 =
   ## Position + direction, as in the original.
@@ -736,6 +759,7 @@ proc RLG_EnableShadow*(light: int, shadowMapResolution: int) =
     discard c.ensureShadowRT()
 
 proc RLG_DisableShadow*(light: int) =
+  ## Disable shadow casting for a light
   let c = ctx()
   if c != nil and validLight(light) and c.lights[light].shadow:
     c.lights[light].shadow = false
@@ -743,14 +767,17 @@ proc RLG_DisableShadow*(light: int) =
     c.lights[light].hasVp = false
 
 proc RLG_IsShadowEnabled*(light: int): bool =
+  ## Check whether shadow casting is enabled for a light
   let c = ctx()
   c != nil and validLight(light) and c.lights[light].shadow
 
 proc RLG_SetShadowBias*(light: int, value: float32) =
+  ## Set the shadow depth bias of a light
   let c = ctx()
   if c != nil and validLight(light):
     c.lights[light].depthBias = value
 proc RLG_GetShadowBias*(light: int): float32 =
+  ## Get the shadow depth bias of a light
   let c = ctx()
   if c != nil and validLight(light):
     c.lights[light].depthBias
@@ -901,6 +928,7 @@ proc modelTransform(model: Model, position, rotationAxis: Vector3,
 proc RLG_CastModelEx*(shader: Shader, model: Model,
                       position, rotationAxis: Vector3,
                       rotationAngle: float32, scale: Vector3) =
+  ## Draw a model into the shadow map with rotation and scale, using the depth shader passed to the RLG_UpdateShadowMap callback
   let transform = modelTransform(model, position, rotationAxis,
                                  rotationAngle, scale)
   for mesh in model.meshes:
@@ -908,6 +936,7 @@ proc RLG_CastModelEx*(shader: Shader, model: Model,
 
 proc RLG_CastModel*(shader: Shader, model: Model, position: Vector3,
                     scale: float32) =
+  ## Draw a model into the shadow map with the depth shader passed to the RLG_UpdateShadowMap callback
   RLG_CastModelEx(shader, model, position, vec3(0, 1, 0), 0,
                   vec3(scale, scale, scale))
 
@@ -1065,6 +1094,7 @@ proc RLG_DrawModelEx*(model: Model, position, rotationAxis: Vector3,
 
 proc RLG_DrawModel*(model: Model, position: Vector3, scale: float32,
                     tint: Color) =
+  ## Draw a model with the context's lighting shader
   RLG_DrawModelEx(model, position, vec3(0, 1, 0), 0,
                   vec3(scale, scale, scale), tint)
 
@@ -1120,9 +1150,14 @@ proc RLG_DrawSkybox*(skybox: RLG_Skybox) =
     return
   c.setI(sh, "equirect", if skybox.isHDR: 1'i32 else: 0'i32)
   c.setI(sh, "doGamma", if skybox.isHDR: 1'i32 else: 0'i32)
-  let lTex = c.loc(sh, if skybox.isHDR: "texture0" else: "texture7")
-  if lTex >= 0:
-    SetShaderValueTexture(sh, lTex, skybox.cubemap)
+  # Bind the active slot and clear the other: a stale binding to
+  # an unloaded skybox texture would dangle in the shader state.
+  let lActive = c.loc(sh, if skybox.isHDR: "texture0" else: "texture7")
+  let lOther = c.loc(sh, if skybox.isHDR: "texture7" else: "texture0")
+  if lOther >= 0:
+    SetShaderValueTexture(sh, lOther, Texture2D())
+  if lActive >= 0:
+    SetShaderValueTexture(sh, lActive, skybox.cubemap)
   var cube = LoadModelFromMesh(GenMeshCube(1, 1, 1))
   cube.materials[0].shaderId = sh.id.int
   let saved = activeShader

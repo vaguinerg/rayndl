@@ -59,6 +59,17 @@ optimizations came out of profiling on a Galaxy A17 (Mali-G68,
   (~10 MB/frame at 2340x1080) was pure waste. Always on, no flag, no
   trade-off; render textures keep their own depth behavior.
 
+- **Static meshes live on the GPU**: `UploadMesh(mesh, false)` (also
+  done automatically by `GenMesh*`, `LoadModel` and
+  `LoadModelFromMesh`, as in raylib) creates a persistent GPU vertex
+  buffer. `DrawMesh`/`DrawModel` with the default material then draw
+  straight from it with an MVP uniform — no per-frame CPU vertex
+  expansion or upload (a 63x63-cell maze scene dropped from
+  ~16.5 MB/frame of vertex upload to ~30 KB, just the HUD).
+  Custom/material shaders, instancing, skinning, wires/points and
+  `dynamic=true` meshes keep the CPU batch path; `UpdateMeshBuffer`
+  re-uploads the static buffer.
+
 ## API coverage: 100% of the raylib cheat sheet
 
 The complete API reference is **[CHEATSHEET.md](CHEATSHEET.md)**:
