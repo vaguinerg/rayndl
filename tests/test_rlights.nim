@@ -8,6 +8,7 @@
 
 import std/[math, os, strformat]
 import rayndl
+import rayndl/backend as backend
 
 var failures = 0
 var checks = 0
@@ -348,6 +349,153 @@ for (typ, name, sx) in [(RLG_OMNILIGHT, "omni", 200),
         name & " shadow darkens plane: lit " & $lit &
         " shaded " & $shaded)
   RLG_DisableShadow(0)
+
+# Static buffers: model draw + shadow cast upload no vertices
+# per frame (full layout for the model shader, basic for depth);
+# instanced draws upload only the instance matrices.
+RLG_SetLightType(0, RLG_DIRLIGHT)
+RLG_SetLightXYZ(0, RLG_LIGHT_POSITION, 4, 5, 0)
+RLG_SetLightTarget(0, 0, 0, 0)
+RLG_EnableShadow(0, 512)
+let staticShadowImg = shadowScene(true)
+check(backend.frameVertexUploadBytes == 0,
+      "rlights draw+shadow cast upload no vertices/frame")
+check(backend.staticMeshBuffer(cube.meshes[0].vaoId).fullBuf != nil,
+      "rlights model shader uses the full static layout")
+check(pixelAt(staticShadowImg, 300, 260).r.int >= 0,
+      "rlights static shadow scene renders")
+RLG_DisableShadow(0)
+for frame in 0 ..< 2:
+  BeginDrawing()
+  ClearBackground(BLACK)
+  BeginMode3D(cam)
+  RLG_DrawMeshInstanced(cube.meshes[0], cube.materials[0],
+    [Matrix(m0: 1, m5: 1, m10: 1, m15: 1)])
+  EndMode3D()
+  EndDrawing()
+check(backend.frameVertexUploadBytes == 64 and
+      backend.frameDrawCalls == 1,
+      "RLG_DrawMeshInstanced GPU: 64 bytes, one draw call")
+
+# Phase 4: rlights GPU instancing at scale + GPU skinning.
+echo "== rlights instancing + skinning =="
+var gridMats: seq[Matrix]
+for gy in 0 ..< 25:
+  for gx in 0 ..< 40:
+    gridMats.add Matrix(m0: 0.09, m5: 0.09, m10: 0.09,
+                        m12: -5 + gx.float32 * 0.256,
+                        m13: -3 + gy.float32 * 0.25, m15: 1)
+let frontCam = Camera3D(position: vec3(0, 0, 8),
+                        target: vec3(0, 0, 0), up: vec3(0, 1, 0),
+                        fovy: 45,
+                        projection: CAMERA_PERSPECTIVE.ord)
+RLG_SetViewPositionV(frontCam.position)
+RLG_UseLight(0, true)
+RLG_SetLightType(0, RLG_OMNILIGHT)
+RLG_SetLightXYZ(0, RLG_LIGHT_POSITION, 2, 2, 6)
+RLG_SetLightValue(0, RLG_LIGHT_ENERGY, 3)
+for frame in 0 ..< 2:
+  BeginDrawing()
+  ClearBackground(BLACK)
+  BeginMode3D(frontCam)
+  RLG_DrawMeshInstanced(cube.meshes[0], cube.materials[0], gridMats)
+  EndMode3D()
+  EndDrawing()
+check(backend.frameVertexUploadBytes == 1000 * 64 and
+      backend.frameDrawCalls == 1,
+      "RLG 1000 instances: upload " &
+      $backend.frameVertexUploadBytes & " bytes, one draw call")
+check(pixelAt(LoadImageFromScreen(), 408, 225).r.int > 30,
+      "RLG instanced grid lit pixel: " &
+      $pixelAt(LoadImageFromScreen(), 408, 225))
+
+proc rlgSkinnedCube(bone: Matrix): Mesh =
+  result = GenMeshCube(2, 2, 2)
+  result.boneIds = newSeq[uint8](result.vertexCount * 4)
+  result.boneWeights = newSeq[float32](result.vertexCount * 4)
+  for i in 0 ..< result.vertexCount:
+    result.boneWeights[i * 4] = 1
+  result.animVertices = result.vertices
+  result.animNormals = result.normals
+  result.boneMatrices = @[bone]
+  result.boneCount = 1
+  result.internalAnimDirty = true
+let identM = Matrix(m0: 1, m5: 1, m10: 1, m15: 1)
+let shift2 = Matrix(m0: 1, m5: 1, m10: 1, m12: 2, m15: 1)
+var skinCube = rlgSkinnedCube(shift2)
+for frame in 0 ..< 2:
+  BeginDrawing()
+  ClearBackground(BLACK)
+  BeginMode3D(frontCam)
+  RLG_DrawMesh(skinCube, cube.materials[0], identM)
+  EndMode3D()
+  EndDrawing()
+let rlgSkinPx = pixelAt(LoadImageFromScreen(), 535, 225)
+check(rlgSkinPx.r.int > 30 and
+      pixelAt(LoadImageFromScreen(), 400, 225).r.int < 20 and
+      backend.frameVertexUploadBytes == 0 and
+      backend.frameBoneUploadBytes == 128 * 64,
+      "RLG GPU skinning pose +2X: " & $rlgSkinPx)
+check(skinCube.animVertices == skinCube.vertices,
+      "RLG GPU skinning leaves animVertices at bind pose")
+# CPU fallback (dynamic) same pose, vertices uploaded.
+var cpuSkinCube = rlgSkinnedCube(shift2)
+cpuSkinCube.internalDynamic = true
+for frame in 0 ..< 2:
+  BeginDrawing()
+  ClearBackground(BLACK)
+  BeginMode3D(frontCam)
+  RLG_DrawMesh(cpuSkinCube, cube.materials[0], identM)
+  EndMode3D()
+  EndDrawing()
+let rlgCpuPx = pixelAt(LoadImageFromScreen(), 535, 225)
+check(abs(rlgCpuPx.r.int - rlgSkinPx.r.int) < 25 and
+      backend.frameVertexUploadBytes > 0,
+      "RLG CPU skinning fallback matches GPU pose: " &
+      $rlgCpuPx & " vs " & $rlgSkinPx)
+UnloadMesh(cpuSkinCube)
+# Instanced + skinned: bone +1X, instances -2.5/+0.5 -> -1.5/+1.5.
+var skinInstCube = rlgSkinnedCube(
+  Matrix(m0: 1, m5: 1, m10: 1, m12: 1, m15: 1))
+for frame in 0 ..< 2:
+  BeginDrawing()
+  ClearBackground(BLACK)
+  BeginMode3D(frontCam)
+  RLG_DrawMeshInstanced(skinInstCube, cube.materials[0],
+    [Matrix(m0: 1, m5: 1, m10: 1, m12: -2.5, m15: 1),
+     Matrix(m0: 1, m5: 1, m10: 1, m12: 0.5, m15: 1)])
+  EndMode3D()
+  EndDrawing()
+check(pixelAt(LoadImageFromScreen(), 300, 225).r.int > 30 and
+      pixelAt(LoadImageFromScreen(), 500, 225).r.int > 30 and
+      pixelAt(LoadImageFromScreen(), 400, 225).r.int < 20 and
+      backend.frameVertexUploadBytes == 2 * 64 and
+      backend.frameDrawCalls == 1,
+      "RLG instanced+skinned: " &
+      $pixelAt(LoadImageFromScreen(), 300, 225) & " " &
+      $pixelAt(LoadImageFromScreen(), 500, 225))
+UnloadMesh(skinInstCube)
+# Skinned shadow caster: cube posed +2X casts onto the plane;
+# the shadow scene uploads no vertices (depth skinned variant).
+RLG_SetLightType(0, RLG_DIRLIGHT)
+RLG_SetLightXYZ(0, RLG_LIGHT_POSITION, 4, 5, 0)
+RLG_SetLightTarget(0, 0, 0, 0)
+RLG_EnableShadow(0, 512)
+RLG_SetViewPositionV(shadowCam.position)
+for frame in 0 ..< 3:
+  BeginDrawing()
+  ClearBackground(BLACK)
+  RLG_UpdateShadowMap(0, proc(sh: Shader) =
+    RLG_CastMesh(sh, skinCube, identM))
+  BeginMode3D(shadowCam)
+  RLG_DrawModel(plane, vec3(0, 0, 0), 1, WHITE)
+  EndMode3D()
+  EndDrawing()
+check(backend.frameVertexUploadBytes == 0,
+      "RLG skinned shadow cast uploads no vertices")
+RLG_DisableShadow(0)
+UnloadMesh(skinCube)
+RLG_SetViewPositionV(cam.position)
 
 # Emission, PBR values, albedo/normal maps.
 RLG_SetViewPositionV(cam.position)

@@ -191,12 +191,16 @@ proc ensureDistortionShader(): bool =
   let formats = supportedShaderFormats()
   var frag: pointer
   if (formats and (1'u32 shl 1)) != 0:
-    frag = createGpuShader(vrSpirv, 1'u32 shl 1, true, 1, 1)
+    frag = createGpuShader(
+      vrSpirv.toOpenArrayByte(0, vrSpirv.len - 1),
+      1'u32 shl 1, true, 1, 1)
   elif (formats and (1'u32 shl 4)) != 0:
     frag = createGpuShader(vrMsl.toOpenArrayByte(0, vrMsl.len - 1),
                            1'u32 shl 4, true, 1, 1, "main0")
-  elif (formats and (1'u32 shl 3)) != 0 and vrDxil.len > 1:
-    frag = createGpuShader(vrDxil, 1'u32 shl 3, true, 1, 1)
+  elif (formats and (1'u32 shl 3)) != 0 and vrDxil.len > 0:
+    frag = createGpuShader(
+      vrDxil.toOpenArrayByte(0, vrDxil.len - 1),
+      1'u32 shl 3, true, 1, 1)
   if frag == nil:
     logMsg("VR distortion shader could not be created")
     return false
@@ -228,6 +232,7 @@ proc fillDistortionUniforms(config: VrStereoConfig) =
   putVec4(64, chroma)
   putVec4(80, [1'f32, 1, 1, 1]) # colDiffuse
   distortionShader.fragUniformData = data
+  inc distortionShader.uniformVersion # snapshot cache invalidation
 
 proc BeginVrStereoMode*(config: VrStereoConfig) =
   ## Begin stereo rendering: subsequent drawing goes to the internal

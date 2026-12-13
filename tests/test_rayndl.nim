@@ -4,6 +4,7 @@
 
 import std/[math, os, strformat]
 import rayndl
+import rayndl/backend as backend
 
 var failures = 0
 var checks = 0
@@ -155,6 +156,138 @@ if img.width > 0:
   let c = pixelAt(img, 400, 225)
   check(c.r.int > 120 and c.b.int < 120,
         "red 3D cube in the center (depth ok): " & $c)
+
+
+# Slim indexed 2D batch: default-shader shapes/sprites/text/
+# raygui draw as 20-byte indexed vertices (quads 4 verts + 6
+# uint32 indices = 104 bytes, vs 6 x 192 = 1152 before), in the
+# exact same order; custom shaders keep the full batch.
+echo "== slim 2D batch =="
+check(sizeof(backend.SlimVert) == 20, "SlimVert is 20 bytes")
+check(MeasureText("A\u00e7\u00e3\u00f6", 20) ==
+      MeasureText("A???", 20),
+      "UTF-8 outside the font measures as '?' fallback")
+check(MeasureText("\xff\xfe", 20) == MeasureText("??", 20),
+      "invalid UTF-8 measures as '?' fallback")
+proc brightPixels(img: Image, x0, y0, x1, y1: int): int =
+  for y in y0 ..< y1:
+    for x in x0 ..< x1:
+      let c = pixelAt(img, x, y)
+      if c.r.int + c.g.int + c.b.int > 300: inc result
+for frame in 0 ..< 3:
+  BeginDrawing()
+  ClearBackground(BLACK)
+  DrawRectangle(50, 50, 200, 200, RED)
+  DrawRectangle(100, 100, 200, 200, Color(r: 0, g: 0, b: 255, a: 200))
+  DrawCircle(600, 120, 60, GREEN)
+  DrawLineEx(vec2(350, 60), vec2(500, 60), 6, ORANGE)
+  DrawTexture(texture, 600, 250, WHITE)
+  DrawText("Hello", 50, 320, 40, WHITE)
+  DrawText("A\u00e7\u00e3\u00f6", 300, 320, 40, WHITE)
+  discard GuiButton(rect(560, 360, 160, 40), "OK")
+  BeginScissorMode(0, 420, 100, 30)
+  DrawRectangle(0, 420, 800, 30, YELLOW)
+  EndScissorMode()
+  EndDrawing()
+img = LoadImageFromScreen()
+if img.width > 0:
+  check(nearColor(pixelAt(img, 75, 75), RED, 12),
+        "slim rectangle")
+  let overlap = pixelAt(img, 150, 150)
+  check(overlap.b.int > 170 and overlap.r.int < 90,
+        "slim transparency order (blue over red): " & $overlap)
+  check(nearColor(pixelAt(img, 600, 120), GREEN, 12),
+        "slim circle")
+  check(nearColor(pixelAt(img, 425, 60), ORANGE, 16),
+        "slim thick line")
+  let sprite = pixelAt(img, 632, 282)
+  check(sprite.g.int > sprite.r.int + 50,
+        "slim sprite quad: " & $sprite)
+  check(brightPixels(img, 50, 320, 220, 365) > 100,
+        "slim ASCII text glyphs")
+  check(brightPixels(img, 300, 320, 430, 365) > 100,
+        "slim UTF-8 text glyphs (fallback)")
+  check(brightPixels(img, 560, 360, 720, 400) > 1000,
+        "slim raygui button")
+  check(nearColor(pixelAt(img, 50, 435), YELLOW, 16),
+        "slim scissor inside")
+  check(nearColor(pixelAt(img, 400, 435), BLACK, 12),
+        "slim scissor outside")
+
+# One slim quad uploads exactly 4*20 + 6*4 = 104 bytes.
+BeginDrawing()
+ClearBackground(BLACK)
+DrawRectangle(10, 10, 50, 50, RED)
+EndDrawing()
+check(backend.frameVertexUploadBytes == 104,
+      "one slim quad uploads 104 bytes (was 1152): " &
+      $backend.frameVertexUploadBytes)
+
+# HUD scenario: 100-char text + 10 rectangles.
+var hudText = ""
+for i in 0 ..< 100: hudText.add 'A'
+BeginDrawing()
+ClearBackground(BLACK)
+DrawText(hudText, 10, 10, 20, WHITE)
+for i in 0 ..< 10:
+  DrawRectangle(10 + i * 30, 60, 20, 20, BLUE)
+EndDrawing()
+let hudBytes = backend.frameVertexUploadBytes
+echo "  HUD upload: ", hudBytes, " bytes (full batch would be ",
+     (100 + 10) * 6 * 192, ")"
+check(hudBytes == 110 * 104,
+      "HUD slim upload is 110 quads x 104 bytes")
+
+# Custom shader in the middle: slim -> full -> slim, order kept.
+let greenFs = """
+#version 330
+in vec2 fragTexCoord;
+in vec4 fragColor;
+uniform sampler2D texture0;
+out vec4 finalColor;
+void main() {
+    finalColor = fragColor * vec4(0.0, 1.0, 0.0, 1.0);
+}
+"""
+var greenShader = LoadShaderFromMemory("", greenFs)
+if IsShaderValid(greenShader):
+  for frame in 0 ..< 3:
+    BeginDrawing()
+    ClearBackground(BLACK)
+    DrawRectangle(50, 100, 200, 200, RED)
+    BeginShaderMode(greenShader)
+    DrawRectangle(200, 100, 200, 200, WHITE)
+    EndShaderMode()
+    DrawRectangle(350, 100, 200, 200, BLUE)
+    EndDrawing()
+  img = LoadImageFromScreen()
+  if img.width > 0:
+    check(nearColor(pixelAt(img, 100, 200), RED, 12),
+          "slim rect before custom shader")
+    check(nearColor(pixelAt(img, 300, 200),
+                    Color(r: 0, g: 255, b: 0, a: 255), 16),
+          "full-batch rect under custom shader")
+    check(nearColor(pixelAt(img, 500, 200), BLUE, 12),
+          "slim rect after custom shader (order kept)")
+  UnloadShader(greenShader)
+else:
+  echo "  SKIP: custom-shader switch (no glslc on this machine)"
+
+# Overflow: 30000 quads = 120k slim vertices (past any uint16
+# boundary) and 180k indices; buffers grow, nothing flushes.
+BeginDrawing()
+ClearBackground(BLACK)
+for i in 0 ..< 30000:
+  DrawRectangle((i mod 200) * 4, (i div 200) * 3, 3, 2,
+                if i == 29999: MAGENTA else: DARKGRAY)
+EndDrawing()
+check(backend.frameVertexUploadBytes == 30000 * 104,
+      "30000 slim quads upload " & $backend.frameVertexUploadBytes &
+      " bytes")
+img = LoadImageFromScreen()
+if img.width > 0:
+  check(nearColor(pixelAt(img, 797, 448), MAGENTA, 24),
+        "last of 30000 slim quads drawn")
 
 UnloadRenderTexture(target)
 UnloadTexture(texture)

@@ -8,6 +8,7 @@ import std/[json, math, os, strformat, strutils]
 import rayndl
 import rayndl/models
 import rayndl/images
+import rayndl/backend as backend # static buffer introspection
 
 var failures = 0
 var checks = 0
@@ -290,13 +291,27 @@ check(anims.len == 1 and anims[0].frameCount > 10,
 check(IsModelAnimationValid(glbModel, anims[0]),
       "IsModelAnimationValid GLB")
 UpdateModelAnimation(glbModel, anims[0], anims[0].frameCount - 1)
+# Lazy CPU skinning: UpdateModelAnimation only computes bone
+# matrices; animVertices stay at the previous pose (bind here)
+# until a library reader deforms them on demand.
 let animVerts = glbModel.meshes[0].animVertices
-check(animVerts.len == 12 and approx(animVerts[0], -1, 0.01) and
-      approx(animVerts[6], 2, 0.05),
-      "GLB CPU skinning moves top verts +X: " & $animVerts)
+check(animVerts.len == 12 and approx(animVerts[6], 1, 0.01) and
+      glbModel.meshes[0].internalAnimDirty,
+      "GLB UpdateModelAnimation leaves animVertices dirty: " &
+      $animVerts)
+# Posed quad top verts move +X: a ray at x=1.5 only hits the
+# posed quad, proving GetRayCollisionMesh deforms on demand.
+let posedHit = GetRayCollisionMesh(
+  Ray(position: vec3(1.5, 0.5, 5), direction: vec3(0, 0, -1)),
+  glbModel.meshes[0], Matrix(m0: 1, m5: 1, m10: 1, m15: 1))
+check(posedHit.hit and approx(posedHit.distance, 5, 0.01),
+      "GLB on-demand deform: ray hits posed quad")
 UpdateModelAnimation(glbModel, anims[0], 0)
-check(approx(glbModel.meshes[0].animVertices[6], 1, 0.05),
-      "GLB CPU skinning frame 0 is bind pose")
+let bindHit = GetRayCollisionMesh(
+  Ray(position: vec3(1.5, 0.5, 5), direction: vec3(0, 0, -1)),
+  glbModel.meshes[0], Matrix(m0: 1, m5: 1, m10: 1, m15: 1))
+check(not bindHit.hit,
+      "GLB on-demand deform frame 0 is bind pose (ray misses)")
 UnloadModelAnimations(anims)
 
 echo "== IQM =="
@@ -398,8 +413,12 @@ let iqmAnims = LoadModelAnimations(tmpDir / "tri.iqm")
 check(iqmAnims.len == 1 and iqmAnims[0].frameCount == 2 and
       iqmAnims[0].name == "wave", "IQM animation")
 UpdateModelAnimation(iqmModel, iqmAnims[0], 1)
-check(approx(iqmModel.meshes[0].animVertices[0], 0, 0.01),
-      "IQM skinning translates +X by 1")
+check(iqmModel.meshes[0].internalAnimDirty and
+      GetRayCollisionMesh(
+        Ray(position: vec3(1.2, 0, 5), direction: vec3(0, 0, -1)),
+        iqmModel.meshes[0],
+        Matrix(m0: 1, m5: 1, m10: 1, m15: 1)).hit,
+      "IQM skinning translates +X by 1 (on-demand deform)")
 
 echo "== VOX =="
 proc buildVox(): seq[uint8] =
@@ -650,6 +669,296 @@ let leftCube = pixelAt(img, 400 - 150, 225)
 let rightCube = pixelAt(img, 400 + 150, 225)
 check(leftCube.b.int > 80 and rightCube.b.int > 80,
       "DrawMeshInstanced two blue cubes: " & $leftCube & " " & $rightCube)
+
+# Slim indexed static path (32-byte StaticVert + index buffer):
+# indexed/unindexed, missing attributes, UpdateMeshBuffer,
+# unload/reupload, uint16 vs uint32 indices, buffer byte counts.
+echo "== static slim indexed meshes =="
+proc quadMesh(indexed, withColor, withUv, withNormal: bool,
+              zeroNormal: bool = false): Mesh =
+  # 4x4 quad facing +Z at the origin, CCW seen from the camera.
+  let corners = [(-2'f32, -2'f32), (2'f32, -2'f32), (2'f32, 2'f32),
+                 (-2'f32, 2'f32)]
+  let order = if indexed: @[0, 1, 2, 3] else: @[0, 1, 2, 0, 2, 3]
+  result.vertexCount = order.len
+  result.triangleCount = 2
+  for ci in order:
+    result.vertices.add [corners[ci][0], corners[ci][1], 0'f32]
+    if withNormal:
+      if zeroNormal: result.normals.add [0'f32, 0, 0]
+      else: result.normals.add [0'f32, 0, 1]
+    if withUv:
+      result.texcoords.add [(corners[ci][0] + 2) / 4,
+                            (2 - corners[ci][1]) / 4]
+    if withColor:
+      result.colors.add [200'u8, 100, 50, 255]
+  if indexed:
+    result.indices = @[0'u32, 1, 2, 0, 2, 3]
+proc drawMeshCenter(mesh: Mesh, material: Material): Color =
+  for frame in 0 ..< 3:
+    BeginDrawing()
+    ClearBackground(RAYWHITE)
+    BeginMode3D(camera)
+    DrawMesh(mesh, material,
+             Matrix(m0: 1, m5: 1, m10: 1, m15: 1))
+    EndMode3D()
+    EndDrawing()
+  pixelAt(LoadImageFromScreen(), 400, 225)
+let whiteMat = LoadMaterialDefault()
+# Normal +Z: lit = 0.45 + 0.55 * 0.399 = 0.669.
+var idxQuad = quadMesh(true, true, true, true)
+UploadMesh(idxQuad, false)
+let idxSb = backend.staticMeshBuffer(idxQuad.vaoId)
+check(idxSb.buf != nil and idxSb.indexBuf != nil and
+      idxSb.indexCount == 6 and not idxSb.index32 and
+      idxSb.vertexCount == 4 and idxSb.bytes == 4 * 32 + 6 * 2,
+      "static indexed quad buffers: " & $idxSb.bytes & " bytes")
+center = drawMeshCenter(idxQuad, whiteMat)
+check(abs(center.r.int - 134) < 12 and abs(center.g.int - 67) < 10 and
+      abs(center.b.int - 33) < 10,
+      "static indexed colored quad center: " & $center)
+# Unindexed soup with duplicated corners deduplicates to 4 verts.
+var soupQuad = quadMesh(false, true, true, true)
+UploadMesh(soupQuad, false)
+let soupSb = backend.staticMeshBuffer(soupQuad.vaoId)
+check(soupSb.vertexCount == 4 and soupSb.bytes == idxSb.bytes,
+      "static unindexed quad deduplicated: " & $soupSb.vertexCount &
+      " verts")
+center = drawMeshCenter(soupQuad, whiteMat)
+check(abs(center.r.int - 134) < 12 and abs(center.g.int - 67) < 10,
+      "static unindexed quad center: " & $center)
+# No colors/uvs/normals: white * material blue, default +Y normal
+# (lit = 0.45 + 0.55 * 0.848 = 0.916).
+var bareQuad = quadMesh(true, false, false, false)
+UploadMesh(bareQuad, false)
+center = drawMeshCenter(bareQuad, blueMat)
+check(center.r.int < 20 and center.g.int > 90 and
+      center.g.int < 135 and center.b.int > 190,
+      "static bare quad (defaults) center: " & $center)
+# Zero normals shade ambient-only (0.45 * 255 = 115), like the CPU.
+var zeroQuad = quadMesh(true, false, false, true, zeroNormal = true)
+UploadMesh(zeroQuad, false)
+center = drawMeshCenter(zeroQuad, whiteMat)
+check(abs(center.r.int - 115) < 15 and
+      abs(center.g.int - 115) < 15 and abs(center.b.int - 115) < 15,
+      "static zero-normal quad center: " & $center)
+# UVs + texture: left half red, right half green.
+var uvImg = GenImageColor(2, 1, RED)
+uvImg.data[4] = 0; uvImg.data[5] = 255; uvImg.data[6] = 0
+var uvTex = LoadTextureFromImage(uvImg)
+UnloadImage(uvImg)
+var uvMat = LoadMaterialDefault()
+uvMat.maps[MATERIAL_MAP_DIFFUSE.ord].texture = uvTex
+var uvQuad = quadMesh(true, false, true, true)
+UploadMesh(uvQuad, false)
+for frame in 0 ..< 3:
+  BeginDrawing()
+  ClearBackground(RAYWHITE)
+  BeginMode3D(camera)
+  DrawMesh(uvQuad, uvMat, Matrix(m0: 1, m5: 1, m10: 1, m15: 1))
+  EndMode3D()
+  EndDrawing()
+img = LoadImageFromScreen()
+let uvLeft = pixelAt(img, 340, 225)
+let uvRight = pixelAt(img, 460, 225)
+check(uvLeft.r.int > 120 and uvLeft.g.int < 60 and
+      uvRight.g.int > 120 and uvRight.r.int < 60,
+      "static uv+texture quad: " & $uvLeft & " " & $uvRight)
+UnloadTexture(uvTex)
+# UpdateMeshBuffer re-uploads the slim buffers (colors -> green).
+var greenColors: seq[uint8]
+for i in 0 ..< 4: greenColors.add [0'u8, 220, 0, 255]
+UpdateMeshBuffer(idxQuad, 3, addr greenColors[0], greenColors.len, 0)
+center = drawMeshCenter(idxQuad, whiteMat)
+check(center.g.int > 110 and center.r.int < 40,
+      "static UpdateMeshBuffer colors center: " & $center)
+# Unload frees both buffers; a fresh upload draws again.
+let oldVao = idxQuad.vaoId
+UnloadMesh(idxQuad)
+check(idxQuad.vaoId == 0 and
+      backend.staticMeshBuffer(oldVao).buf == nil,
+      "static UnloadMesh frees buffers")
+idxQuad = quadMesh(true, true, true, true)
+UploadMesh(idxQuad, false)
+center = drawMeshCenter(idxQuad, whiteMat)
+check(abs(center.r.int - 134) < 12,
+      "static re-uploaded quad center: " & $center)
+# Byte counts on a big mesh: 80k triangles, 40401 verts.
+# Slim: 40401*32 + 240000*2 = 1,772,832 bytes; the old expanded
+# 192-byte format needed 240000*192 = 46,080,000 bytes (26x more).
+var bigPlane = GenMeshPlane(10, 10, 200, 200)
+let bigSb = backend.staticMeshBuffer(bigPlane.vaoId)
+check(bigPlane.triangleCount == 80000 and not bigSb.index32 and
+      bigSb.bytes == 40401 * 32 + 240000 * 2,
+      "static 80k-tri plane bytes: " & $bigSb.bytes &
+      " (was " & $(240000 * 192) & ")")
+UnloadMesh(bigPlane)
+# Above 65536 vertices the index buffer switches to uint32.
+var hugePlane = GenMeshPlane(10, 10, 300, 300)
+let hugeSb = backend.staticMeshBuffer(hugePlane.vaoId)
+check(hugeSb.vertexCount == 90601 and hugeSb.index32 and
+      hugeSb.bytes == 90601 * 32 + 540000 * 4,
+      "static uint32-index plane bytes: " & $hugeSb.bytes)
+for frame in 0 ..< 3:
+  BeginDrawing()
+  ClearBackground(RAYWHITE)
+  BeginMode3D(camera)
+  # Rotate the XZ plane to face the camera, scaled to fit.
+  DrawMesh(hugePlane, whiteMat,
+           Matrix(m0: 0.3, m6: 0.3, m9: -0.3, m15: 1))
+  EndMode3D()
+  EndDrawing()
+center = pixelAt(LoadImageFromScreen(), 400, 225)
+check(abs(center.r.int - 171) < 25 and
+      abs(center.g.int - 171) < 25 and abs(center.b.int - 171) < 25,
+      "static uint32-index plane center: " & $center)
+UnloadMesh(hugePlane)
+UnloadMesh(soupQuad); UnloadMesh(bareQuad); UnloadMesh(zeroQuad)
+UnloadMesh(uvQuad); UnloadMesh(idxQuad)
+
+
+# --- Phase 4: real GPU instancing + GPU skinning (default) -----
+echo "== GPU instancing + skinning (default material) =="
+proc translatedM(x, y: float32): Matrix =
+  Matrix(m0: 1, m5: 1, m10: 1, m12: x, m13: y, m15: 1)
+proc frameOf(body: proc() {.closure.}): Image =
+  for frame in 0 ..< 3:
+    BeginDrawing()
+    ClearBackground(BLACK)
+    BeginMode3D(camera)
+    body()
+    EndMode3D()
+    EndDrawing()
+  LoadImageFromScreen()
+
+# 1000 instances of a cube: one draw call, only the instance
+# matrices upload (1000 * 64 = 64000 bytes, vs 1000 * 36 verts *
+# 192 bytes = 6,912,000 on the CPU expansion path).
+var instCube = GenMeshCube(0.18, 0.18, 0.18)
+var grid: seq[Matrix]
+for gy in 0 ..< 25:
+  for gx in 0 ..< 40:
+    grid.add translatedM(-5 + gx.float32 * 0.256,
+                         -3 + gy.float32 * 0.25)
+img = frameOf(proc() = DrawMeshInstanced(instCube, blueMat, grid))
+check(backend.frameVertexUploadBytes == 1000 * 64,
+      "1000 instances upload only matrices: " &
+      $backend.frameVertexUploadBytes & " bytes (CPU path: " &
+      $(1000 * 36 * 192) & ")")
+check(backend.frameDrawCalls == 1,
+      "1000 instances are one draw call: " &
+      $backend.frameDrawCalls)
+center = pixelAt(img, 408, 225) # on the gx=20, gy=12 instance
+check(center.b.int > 80, "instanced grid center blue: " & $center)
+# Same draw on a dynamic mesh keeps the CPU expansion fallback.
+var dynInstCube = GenMeshCube(0.18, 0.18, 0.18)
+dynInstCube.internalDynamic = true
+img = frameOf(proc() =
+  DrawMeshInstanced(dynInstCube, blueMat, grid))
+check(backend.frameVertexUploadBytes == 1000 * 36 * 192,
+      "dynamic instancing CPU fallback uploads expanded verts: " &
+      $backend.frameVertexUploadBytes)
+center = pixelAt(img, 408, 225)
+check(center.b.int > 80,
+      "dynamic instancing fallback renders same: " & $center)
+UnloadMesh(instCube); UnloadMesh(dynInstCube)
+
+proc skinnedMesh(bone: Matrix, bones: int = 1): Mesh =
+  ## Cube with every vertex bound to bone 0 (weight 1); bone 0 is
+  ## `bone`, extra bones are identity. animVertices = bind pose,
+  ## marked dirty like UpdateModelAnimation leaves them.
+  result = GenMeshCube(2, 2, 2)
+  result.boneIds = newSeq[uint8](result.vertexCount * 4)
+  result.boneWeights = newSeq[float32](result.vertexCount * 4)
+  for i in 0 ..< result.vertexCount:
+    result.boneWeights[i * 4] = 1
+  result.animVertices = result.vertices
+  result.animNormals = result.normals
+  result.boneMatrices = @[bone]
+  for i in 1 ..< bones:
+    result.boneMatrices.add Matrix(m0: 1, m5: 1, m10: 1, m15: 1)
+  result.boneCount = bones
+  result.internalAnimDirty = true
+
+var redMat = LoadMaterialDefault()
+redMat.maps[MATERIAL_MAP_DIFFUSE.ord].color = RED
+let identM = Matrix(m0: 1, m5: 1, m10: 1, m15: 1)
+# Known pose: bone translates the cube +2 in X. GPU skinning
+# draws it there without deforming animVertices or uploading
+# vertices; the bone block push is 128 * 64 bytes.
+var skinCube = skinnedMesh(translatedM(2, 0))
+img = frameOf(proc() = DrawMesh(skinCube, redMat, identM))
+let gpuSkinPx = pixelAt(img, 535, 225)
+check(gpuSkinPx.r.int > 100 and pixelAt(img, 400, 225).r.int < 40,
+      "GPU skinning pose +2X: " & $gpuSkinPx)
+check(backend.frameVertexUploadBytes == 0 and
+      backend.frameBoneUploadBytes == 128 * 64,
+      "GPU skinning uploads no vertices, bone block " &
+      $backend.frameBoneUploadBytes & " bytes")
+check(skinCube.animVertices == skinCube.vertices,
+      "GPU skinning leaves animVertices at bind pose")
+# CPU fallback (dynamic) deforms on demand, same pixel.
+var cpuSkinCube = skinnedMesh(translatedM(2, 0))
+cpuSkinCube.internalDynamic = true
+img = frameOf(proc() = DrawMesh(cpuSkinCube, redMat, identM))
+let cpuSkinPx = pixelAt(img, 535, 225)
+check(abs(cpuSkinPx.r.int - gpuSkinPx.r.int) < 12 and
+      backend.frameVertexUploadBytes > 0,
+      "CPU skinning fallback matches GPU pose: " & $cpuSkinPx &
+      " vs " & $gpuSkinPx)
+UnloadMesh(cpuSkinCube)
+# Skinned normal: bone rotates -60 degrees about X, tilting the
+# +Z quad normal toward the light; GPU and CPU shading agree and
+# both are brighter than the bind pose.
+var skinQuad = quadMesh(true, false, true, true)
+skinQuad.boneIds = newSeq[uint8](skinQuad.vertexCount * 4)
+skinQuad.boneWeights = newSeq[float32](skinQuad.vertexCount * 4)
+for i in 0 ..< skinQuad.vertexCount:
+  skinQuad.boneWeights[i * 4] = 1
+skinQuad.animVertices = skinQuad.vertices
+skinQuad.animNormals = skinQuad.normals
+let ca = cos(-60.0'f32 * DEG2RAD)
+let sa = sin(-60.0'f32 * DEG2RAD)
+skinQuad.boneMatrices = @[Matrix(m0: 1, m5: ca, m6: sa, m9: -sa,
+                                 m10: ca, m15: 1)]
+skinQuad.boneCount = 1
+skinQuad.internalAnimDirty = true
+UploadMesh(skinQuad, false)
+img = frameOf(proc() = DrawMesh(skinQuad, whiteMat, identM))
+let gpuNorPx = pixelAt(img, 400, 225)
+var cpuSkinQuad = skinQuad
+cpuSkinQuad.internalDynamic = true
+img = frameOf(proc() = DrawMesh(cpuSkinQuad, whiteMat, identM))
+let cpuNorPx = pixelAt(img, 400, 225)
+check(gpuNorPx.r.int > 200 and
+      abs(gpuNorPx.r.int - cpuNorPx.r.int) < 15,
+      "skinned normal shading GPU vs CPU: " & $gpuNorPx &
+      " vs " & $cpuNorPx)
+UnloadMesh(skinQuad)
+# Instanced + skinned: bone +1X, instances at -2.5/+0.5 land at
+# -1.5/+1.5, one draw call, 2 * 64 bytes uploaded.
+var skinInstCube = skinnedMesh(translatedM(1, 0))
+img = frameOf(proc() =
+  DrawMeshInstanced(skinInstCube, redMat,
+                    [translatedM(-2.5, 0), translatedM(0.5, 0)]))
+check(pixelAt(img, 400 - 100, 225).r.int > 100 and
+      pixelAt(img, 400 + 100, 225).r.int > 100 and
+      pixelAt(img, 400, 225).r.int < 40 and
+      backend.frameVertexUploadBytes == 2 * 64 and
+      backend.frameDrawCalls == 1,
+      "instanced+skinned default: " & $pixelAt(img, 300, 225) &
+      " " & $pixelAt(img, 500, 225))
+UnloadMesh(skinInstCube)
+# More than 128 bones: CPU skinning fallback, same pose.
+var manyBones = skinnedMesh(translatedM(2, 0), bones = 129)
+img = frameOf(proc() = DrawMesh(manyBones, redMat, identM))
+check(pixelAt(img, 535, 225).r.int > 100 and
+      backend.frameVertexUploadBytes > 0 and
+      backend.frameBoneUploadBytes == 0,
+      "129 bones keep CPU skinning fallback: " &
+      $pixelAt(img, 535, 225))
+UnloadMesh(manyBones)
+UnloadMesh(skinCube)
 
 UnloadTexture(greenTex)
 UnloadModel(cubeModel)

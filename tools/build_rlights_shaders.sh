@@ -16,6 +16,15 @@ for name in model depth skybox; do
   "$GLSLC" -fshader-stage=vert "$SRC/$name.vert" -o "$TMP/$name.vert.spv"
   "$GLSLC" -fshader-stage=frag "$SRC/$name.frag" -o "$TMP/$name.frag.spv"
 done
+# Static-mesh vertex variants (no clip input; instanced variants
+# input the instance columns, skinned variants the bone data and
+# a boneMatrices uniform array; see the sources). Vertex stage
+# only, paired with the same fragment.
+for name in model_static depth_static model_static_instanced \
+            model_static_skinned model_static_instanced_skinned \
+            depth_static_skinned; do
+  "$GLSLC" -fshader-stage=vert "$SRC/$name.vert" -o "$TMP/$name.vert.spv"
+done
 python3 - "$TMP" "$OUT" <<'PYEOF'
 import sys, os
 tmp, out = sys.argv[1], sys.argv[2]
@@ -32,8 +41,12 @@ lines = [
  "## Embedded as escaped string literals: large const byte arrays",
  "## corrupt on Android, escaped strings do not.",
  ""]
-for name in ("model", "depth", "skybox"):
-    for stage in ("vert", "frag"):
+for name in ("model", "depth", "skybox", "model_static",
+             "depth_static", "model_static_instanced",
+             "model_static_skinned",
+             "model_static_instanced_skinned",
+             "depth_static_skinned"):
+    for stage in ("vert", "frag") if name in ("model", "depth", "skybox") else ("vert",):
         data = open(os.path.join(tmp, f"{name}.{stage}.spv"), "rb").read()
         const = f"rlgSpirv_{name}_{stage}"
         lines.append(f"const {const}*: string =")

@@ -12,6 +12,7 @@ import std/[math, strformat, times]
 import ./types
 import sdl3 except Color, GamepadButton, GamepadAxis, Texture, BlendMode, PixelFormat
 import ./backend
+import ./culling
 import ./input
 import ./coreutils
 import ./images
@@ -431,11 +432,84 @@ proc BeginMode2D*(camera: Camera2D) = cam2dStack.add camera
 proc EndMode2D*() =
   if cam2dStack.len > 0: cam2dStack.setLen(cam2dStack.len - 1)
 
+# Nested BeginMode3D (e.g. the rlights shadow cast inside a scene
+# block) saves and restores the outer camera, frustum and scaled
+# scene state, so culling always tests against the frustum of the
+# block the draw belongs to.
+var mode3dStack: seq[tuple[cam: Camera3D, frustum: Frustum,
+                           scaled: bool]]
+
 proc BeginMode3D*(camera: Camera3D) =
+  ## Begin 3D mode with a camera. Also stores the frustum used by
+  ## opt-in frustum culling (rlEnableFrustumCulling) and, when a
+  ## render scale < 1 is set and the target is the screen,
+  ## redirects the scene into the reduced scene target (see
+  ## SetRenderScale). Nested blocks save/restore the outer state.
+  if inMode3d:
+    mode3dStack.add (cam: cam3d, frustum: currentFrustum(),
+                     scaled: sceneActive)
   cam3d = camera
   inMode3d = true
+  discard beginScaledScene()
   updateViewProj()
-proc EndMode3D*() = inMode3d = false
+  updateCurrentFrustum(viewProj)
+proc EndMode3D*() =
+  ## End 3D mode: composite the reduced scene when render scale
+  ## is active, then restore any outer BeginMode3D block.
+  if not inMode3d:
+    return
+  # Only the block that started the scaled scene composites it;
+  # a nested block (shadow cast into a render texture) leaves it.
+  let outerScaled = mode3dStack.len > 0 and mode3dStack[^1].scaled
+  if sceneActive and not outerScaled:
+    endScaledScene()
+  if mode3dStack.len > 0:
+    let saved = mode3dStack.pop()
+    cam3d = saved.cam
+    setCurrentFrustum(saved.frustum)
+    updateViewProj()
+  else:
+    inMode3d = false
+
+# ------------------------------------------------- render scale (extra)
+proc SetRenderScale*(scale: float32) =
+  ## rayndl extension: render the 3D scene (BeginMode3D blocks on
+  ## the screen target) at `scale` (clamped 0.5..1.0) of the
+  ## screen resolution and composite it back upscaled with linear
+  ## filtering; 2D/HUD drawn outside BeginMode3D stays at full
+  ## resolution. Shading cost drops with scale^2 (0.5 = quarter
+  ## pixels) at the cost of scene sharpness and one fullscreen
+  ## composite pass — including with FLAG_DIRECT_SWAPCHAIN_HINT,
+  ## where the composite quad replaces the direct-to-swapchain
+  ## path for the scene. With MSAA the scene renders MSAA at the
+  ## reduced size, resolves, and composites into the MSAA screen
+  ## target. Render textures (shadow maps) and VR are not scaled.
+  ## Screenshots (TakeScreenshot/LoadImageFromScreen inside the
+  ## frame, or outside it without the direct-swapchain flag) are
+  ## the full-resolution composited image, HUD included.
+  ## Translucent 3D content composites premultiplied, which is
+  ## exact for a single layer over the backdrop and approximate
+  ## for stacked translucency; depth resets between separate
+  ## BeginMode3D blocks of the same frame. Setting a fixed scale
+  ## disables the dynamic governor.
+  setRenderScale(scale)
+proc GetRenderScale*(): float32 =
+  ## rayndl extension: current effective render scale (0.5..1.0).
+  renderScaleCur
+proc SetDynamicRenderScale*(targetFps: int,
+                            minScale: float32 = 0.5'f32) =
+  ## rayndl extension: dynamic render scale governor. Adjusts the
+  ## scale between minScale (clamped 0.5..1.0) and 1.0 to hold
+  ## targetFps, evaluating the frame-time EMA every 30 frames with
+  ## a hysteresis dead band (step down 15% when >10% over budget,
+  ## up 10% when <75% of budget). targetFps <= 0 disables the
+  ## governor and restores scale 1.0. Frame time includes vsync /
+  ## SetTargetFPS waiting, so the scale only rises again when
+  ## frames finish early (uncapped or target below refresh).
+  setDynamicRenderScale(targetFps, minScale)
+proc GetDynamicRenderScaleTargetFPS*(): int =
+  ## rayndl extension: governor target FPS, 0 when disabled.
+  dynamicTargetFps
 
 proc BeginTextureMode*(target: RenderTexture2D) =
   ## Works both for LoadRenderTexture targets and for the raylib
