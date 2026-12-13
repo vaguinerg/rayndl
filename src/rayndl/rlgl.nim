@@ -1853,6 +1853,15 @@ proc samplerForTexFull(t: TexEntry): pointer =
     addressModeU: addrMode(t.wrapS), addressModeV: addrMode(t.wrapT),
     addressModeW: addrMode(t.wrapS),
     mipLodBias: t.mipBias,
+    # maxLod 32 for mipmapped min filters / anisotropy, 0 for
+    # plain nearest/linear: SDL_GPU's default maxLod 0 clamps
+    # sampling to the base level (mipmaps would be dead weight).
+    minLod: 0,
+    maxLod: if t.minFilter in [RL_TEXTURE_FILTER_MIP_NEAREST,
+        RL_TEXTURE_FILTER_NEAREST_MIP_LINEAR,
+        RL_TEXTURE_FILTER_LINEAR_MIP_NEAREST,
+        RL_TEXTURE_FILTER_MIP_LINEAR] or t.aniso > 1: 32.0'f32
+      else: 0.0'f32,
     maxAnisotropy: if anisoSupported: t.aniso.float32 else: 1.0'f32,
     enableAnisotropy: anisoSupported and t.aniso > 1)
   result = createSamplerPtr(device, addr info)

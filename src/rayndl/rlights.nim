@@ -11,6 +11,22 @@
 ## irradiance/prefilter/BRDF maps) is gone; what remains is the
 ## approach that runs well on tile-based mobile GPUs:
 ##
+## - RLG_DrawMesh/RLG_DrawModel and the shadow casters
+##   (RLG_CastMesh/RLG_CastModel) draw uploaded meshes indexed
+##   from rayndl's persistent static GPU buffers (full 48-byte
+##   layout for the model shader, basic 32-byte for depth) via
+##   precompiled static vertex variants of the model/depth
+##   shaders — no per-frame CPU vertex expansion or upload.
+##   RLG_DrawMeshInstanced is one indexed instanced draw call
+##   uploading only the instance matrices (64 bytes each), and
+##   animated meshes skin on the GPU (model and depth variants
+##   with a 128-bone boneMatrices uniform array pushed per draw;
+##   more bones keep CPU skinning), including instanced+skinned.
+##   Custom GLSL shader code (RLG_SetCustomShaderCode) gets
+##   generated static/instanced variants like any GLSL shader
+##   (skinning only if it declares boneMatrices itself);
+##   precompiled custom code without attached variants keeps the
+##   CPU path.
 ## - Three small shaders (model, depth, skybox), written in
 ##   GLSL 450 with the backend's layout sets (sources in
 ##   rlights_shaders/) and embedded as precompiled SPIR-V
@@ -267,6 +283,32 @@ proc loadContextShader(c: RLG_Context, kind: RLG_Shader) =
     c.shaders[kind.ord] = Shader()
     return
   c.shaders[kind.ord] = LoadShaderFromMemory(vs, fs)
+  if c.shaders[kind.ord].id != 0 and
+     not pendingCustom[kind.ord].set:
+    # Static-mesh vertex variant (embedded SPIR-V, no glslc on
+    # device): model/depth draws then come from the persistent
+    # static buffers. Custom code keeps the CPU path.
+    case kind
+    of RLG_SHADER_MODEL:
+      discard attachStaticVertexShader(c.shaders[kind.ord],
+                                       rlgSpirv_model_static_vert)
+      discard attachStaticVertexShaderVariant(
+        c.shaders[kind.ord], rlgSpirv_model_static_instanced_vert,
+        instanced = true)
+      discard attachStaticVertexShaderVariant(
+        c.shaders[kind.ord], rlgSpirv_model_static_skinned_vert,
+        skinned = true)
+      discard attachStaticVertexShaderVariant(
+        c.shaders[kind.ord],
+        rlgSpirv_model_static_instanced_skinned_vert,
+        instanced = true, skinned = true)
+    of RLG_SHADER_DEPTH, RLG_SHADER_DEPTH_CUBEMAP:
+      discard attachStaticVertexShader(c.shaders[kind.ord],
+                                       rlgSpirv_depth_static_vert)
+      discard attachStaticVertexShaderVariant(
+        c.shaders[kind.ord], rlgSpirv_depth_static_skinned_vert,
+        skinned = true)
+    else: discard
   if kind == RLG_SHADER_MODEL and c.shaders[kind.ord].id != 0:
     # Fill the RLG_ShaderLocationIndex slots users may read.
     var sh = c.shaders[kind.ord]

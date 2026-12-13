@@ -30,15 +30,51 @@
 ##   Shader type belongs to another module; 0 = default shader) and
 ##   `maps: seq[MaterialMap]` of MAX_MATERIAL_MAPS entries.
 ## - BoneInfo.name / ModelAnimation.name are Nim strings.
-## - UploadMesh(dynamic=false) creates a persistent GPU vertex
-##   buffer (expanded once, same 208-byte Vert layout as the CPU
-##   batch): DrawMesh/DrawModel with the default material then draw
-##   straight from it with an MVP uniform, no per-frame CPU
-##   expansion or upload. GenMesh*/LoadModel/LoadModelFromMesh
-##   upload automatically, as in raylib. Custom/material shaders,
-##   instancing, skinning, wires/points, VR and dynamic=true keep
-##   the CPU batch path. Drawing also works without UploadMesh
-##   (CPU path), and UpdateMeshBuffer re-uploads the static buffer.
+## - UploadMesh(dynamic=false) creates persistent GPU buffers in a
+##   slim indexed format (32-byte StaticVert: float3 position,
+##   snorm8x4 packed normal, float2 uv, unorm8x4 color, padding;
+##   plus a uint16 index buffer, uint32 above 65536 vertices):
+##   DrawMesh/DrawModel with the default material then draw
+##   indexed straight from them with an MVP uniform, no per-frame
+##   CPU expansion or upload. Indexed meshes keep their vertices
+##   as-is; unindexed meshes are deduplicated by exact packed
+##   vertex at upload time (one-time CPU cost) instead of getting
+##   sequential indices, which shrinks soup-style meshes a lot.
+##   Missing colors default to white, missing uvs to (0,0),
+##   missing/zero normals to the CPU path's shading (ambient only
+##   for a zero normal). Triangles with out-of-range indices are
+##   dropped whole on this path. GenMesh*/LoadModel/
+##   LoadModelFromMesh upload automatically, as in raylib.
+##   Custom/material shaders (BeginShaderMode or material
+##   shaderId, incl. rlights) draw from the same buffers: the
+##   basic layout when the shader only inputs position/normal/
+##   uv/color, otherwise a full 48-byte layout (StaticVertFull:
+##   plus snorm8x4 tangent, float2 uv2, unorm8x4 bone ids/
+##   weights) uploaded lazily on the first draw that needs it.
+##   See customshaders.nim for the static shader variants and
+##   which shaders qualify. DrawMeshInstanced is one indexed
+##   instanced draw call from the same buffers, uploading only
+##   the instance matrices (64 bytes each) as instanceTransform
+##   attributes. Animated meshes skin on the GPU from the full
+##   layout: the default material, fragment-only shaders and
+##   rlights use internal skinning (boneMatrices uniform array,
+##   128 bones max, pushed per draw), custom shaders declaring
+##   boneMatrices skin themselves with the auto-fed matrices;
+##   UpdateModelAnimation therefore only computes bone matrices
+##   and animVertices/animNormals are CPU-deformed on demand by
+##   library readers (CPU fallback draws, wires/points,
+##   GetRayCollisionMesh) — reading them directly after
+##   UpdateModelAnimation may return the previous pose.
+##   Wires/points, VR, dynamic=true, non-qualifying shaders and
+##   animated meshes beyond the bone capacity keep the CPU batch
+##   path (full 192-byte Vert with every raylib attribute, CPU
+##   skinning). Bone weights pack in 1/255 steps on the GPU path.
+##   Drawing also works without UploadMesh (CPU path). Editing
+##   the CPU arrays after UploadMesh does not change what is
+##   drawn until UpdateMeshBuffer, which repacks and re-uploads
+##   both layouts (the full one only if it was already uploaded);
+##   bone ids/weights assigned after the full layout was uploaded
+##   likewise need UpdateMeshBuffer to take effect on the GPU.
 ##
 ## File formats (own parsers, no external libraries): OBJ (+MTL),
 ## glTF 2.0 / GLB (JSON + binary buffers, skins and animations),
@@ -48,6 +84,7 @@
 import std/[base64, json, math, os, sequtils, strformat, strutils, tables]
 import ./types
 import ./backend
+import ./culling
 import ./images
 import ./textures
 
@@ -91,6 +128,23 @@ type
     vaoId*: uint32
     vboId*: seq[uint32]
     internalDynamic*: bool
+    internalSphere*: BoundingSphere ## cached bind-pose bounding
+                        ## sphere for frustum culling (radius -1 =
+                        ## unknown, never culled); populated by
+                        ## UploadMesh, recomputed by
+                        ## UpdateMeshBuffer index 0, reset by
+                        ## UnloadMesh. Copies share the vaoId-keyed
+                        ## cache below, so updates apply to all.
+    internalSphereCached*: bool ## internalSphere is populated
+                        ## (a zero-initialized Mesh has radius 0,
+                        ## which must not read as a valid sphere)
+    internalColorsOpaque*: bool ## vertex-color alpha proven 1
+                        ## (or no colors); cached at UploadMesh /
+                        ## UpdateMeshBuffer index 3 for
+                        ## FLAG_OPAQUE_NO_BLEND_HINT
+    internalAnimDirty*: bool ## boneMatrices changed since
+                        ## animVertices/animNormals were deformed
+                        ## (see UpdateModelAnimation)
 
   MaterialMap* = object
     texture*: Texture2D
@@ -330,67 +384,225 @@ proc buildPoseFromParents(bones: seq[BoneInfo],
 # ------------------------------------------------------------- mesh core
 var nextMeshId: uint32 = 1
 
-proc expandMeshVerts(mesh: Mesh): seq[Vert] =
-  ## Triangle-expanded Vert array for the static GPU buffer: model
-  ## position/normal/uv/raw vertex color; the static vertex shader
-  ## applies MVP + the same fixed-light shading as the CPU path.
-  result = newSeqOfCap[Vert](mesh.triangleCount * 3)
-  for t in 0 ..< mesh.triangleCount:
-    for k in 0 ..< 3:
-      let i = if mesh.indices.len > 0: mesh.indices[t * 3 + k].int
-              else: t * 3 + k
-      if i < 0 or i >= mesh.vertexCount: continue
-      var v: Vert
-      if mesh.vertices.len >= mesh.vertexCount * 3:
-        v.mx = mesh.vertices[i * 3]; v.my = mesh.vertices[i * 3 + 1]
-        v.mz = mesh.vertices[i * 3 + 2]
-      v.x = v.mx; v.y = v.my; v.z = v.mz; v.w = 1; v.mw = 1
-      if mesh.colors.len >= mesh.vertexCount * 4:
-        v.r = mesh.colors[i * 4].float32 / 255
-        v.g = mesh.colors[i * 4 + 1].float32 / 255
-        v.b = mesh.colors[i * 4 + 2].float32 / 255
-        v.a = mesh.colors[i * 4 + 3].float32 / 255
-      else:
-        v.r = 1; v.g = 1; v.b = 1; v.a = 1
-      if mesh.texcoords.len >= mesh.vertexCount * 2:
-        v.u = mesh.texcoords[i * 2]; v.v = mesh.texcoords[i * 2 + 1]
-      if mesh.texcoords2.len >= mesh.vertexCount * 2:
-        v.u2 = mesh.texcoords2[i * 2]; v.v2 = mesh.texcoords2[i * 2 + 1]
-      if mesh.normals.len >= mesh.vertexCount * 3:
-        v.nx = mesh.normals[i * 3]; v.ny = mesh.normals[i * 3 + 1]
-        v.nz = mesh.normals[i * 3 + 2]
-      else:
-        v.ny = 1
-      if mesh.tangents.len >= mesh.vertexCount * 4:
-        v.tx = mesh.tangents[i * 4]; v.ty = mesh.tangents[i * 4 + 1]
-        v.tz = mesh.tangents[i * 4 + 2]; v.tw = mesh.tangents[i * 4 + 3]
-      else:
-        v.tx = 1; v.tw = 1
-      if mesh.boneIds.len >= mesh.vertexCount * 4:
-        v.bix = mesh.boneIds[i * 4].float32
-        v.biy = mesh.boneIds[i * 4 + 1].float32
-        v.biz = mesh.boneIds[i * 4 + 2].float32
-        v.biw = mesh.boneIds[i * 4 + 3].float32
-      if mesh.boneWeights.len >= mesh.vertexCount * 4:
-        v.bwx = mesh.boneWeights[i * 4]
-        v.bwy = mesh.boneWeights[i * 4 + 1]
-        v.bwz = mesh.boneWeights[i * 4 + 2]
-        v.bww = mesh.boneWeights[i * 4 + 3]
-      else:
-        v.bwx = 1
-      v.i0x = 1; v.i1y = 1; v.i2z = 1; v.i3w = 1
-      result.add v
+proc packStaticVert(mesh: Mesh, i: int): StaticVert =
+  ## One slim static vertex (see StaticVert in backend.nim).
+  ## Defaults match the old expanded path: white without colors,
+  ## (0,0) without uvs, +Y without normals. A present but
+  ## zero-length normal packs as (0,0,0) and the static shader
+  ## shades it ambient-only, like the CPU path. Normals are
+  ## normalized before packing (the shader re-normalizes after
+  ## the model transform, so only direction is stored, in snorm8
+  ## steps of 1/127).
+  if mesh.vertices.len >= mesh.vertexCount * 3:
+    result.x = mesh.vertices[i * 3]
+    result.y = mesh.vertices[i * 3 + 1]
+    result.z = mesh.vertices[i * 3 + 2]
+  var n = vec3(0, 1, 0)
+  if mesh.normals.len >= mesh.vertexCount * 3:
+    n = normalize(vec3(mesh.normals[i * 3], mesh.normals[i * 3 + 1],
+                       mesh.normals[i * 3 + 2]))
+  result.nx = int8(round(clamp(n.x, -1, 1) * 127))
+  result.ny = int8(round(clamp(n.y, -1, 1) * 127))
+  result.nz = int8(round(clamp(n.z, -1, 1) * 127))
+  if mesh.texcoords.len >= mesh.vertexCount * 2:
+    result.u = mesh.texcoords[i * 2]
+    result.v = mesh.texcoords[i * 2 + 1]
+  if mesh.colors.len >= mesh.vertexCount * 4:
+    result.r = mesh.colors[i * 4]
+    result.g = mesh.colors[i * 4 + 1]
+    result.b = mesh.colors[i * 4 + 2]
+    result.a = mesh.colors[i * 4 + 3]
+  else:
+    result.r = 255; result.g = 255; result.b = 255; result.a = 255
+
+proc packStaticVertFull(mesh: Mesh, i: int): StaticVertFull =
+  ## One full static vertex (see StaticVertFull in backend.nim):
+  ## the basic fields plus tangent/uv2/bone ids/weights, with the
+  ## CPU path's defaults (tangent +X w=1, uv2 (0,0), bone ids 0,
+  ## bone weights (1,0,0,0)). Tangent xyz is normalized before
+  ## packing (snorm8); w keeps only its sign. Bone weights pack
+  ## in 1/255 steps; bone ids are exact (unorm8, unscaled by the
+  ## static shader variant).
+  let basic = packStaticVert(mesh, i)
+  result.x = basic.x; result.y = basic.y; result.z = basic.z
+  result.nx = basic.nx; result.ny = basic.ny
+  result.nz = basic.nz; result.nw = basic.nw
+  result.u = basic.u; result.v = basic.v
+  result.r = basic.r; result.g = basic.g
+  result.b = basic.b; result.a = basic.a
+  var tan = vec4(1, 0, 0, 1)
+  if mesh.tangents.len >= mesh.vertexCount * 4:
+    let t = vec4(mesh.tangents[i * 4], mesh.tangents[i * 4 + 1],
+                 mesh.tangents[i * 4 + 2], mesh.tangents[i * 4 + 3])
+    let xyz = normalize(vec3(t.x, t.y, t.z))
+    tan = vec4(xyz.x, xyz.y, xyz.z, if t.w < 0: -1.0'f32 else: 1.0'f32)
+  result.tx = int8(round(clamp(tan.x, -1, 1) * 127))
+  result.ty = int8(round(clamp(tan.y, -1, 1) * 127))
+  result.tz = int8(round(clamp(tan.z, -1, 1) * 127))
+  result.tw = int8(round(clamp(tan.w, -1, 1) * 127))
+  if mesh.texcoords2.len >= mesh.vertexCount * 2:
+    result.u2 = mesh.texcoords2[i * 2]
+    result.v2 = mesh.texcoords2[i * 2 + 1]
+  if mesh.boneIds.len >= mesh.vertexCount * 4:
+    result.bix = mesh.boneIds[i * 4]
+    result.biy = mesh.boneIds[i * 4 + 1]
+    result.biz = mesh.boneIds[i * 4 + 2]
+    result.biw = mesh.boneIds[i * 4 + 3]
+  if mesh.boneWeights.len >= mesh.vertexCount * 4:
+    result.bwx = uint8(round(clamp(mesh.boneWeights[i * 4], 0, 1) * 255))
+    result.bwy = uint8(round(clamp(mesh.boneWeights[i * 4 + 1], 0, 1) * 255))
+    result.bwz = uint8(round(clamp(mesh.boneWeights[i * 4 + 2], 0, 1) * 255))
+    result.bww = uint8(round(clamp(mesh.boneWeights[i * 4 + 3], 0, 1) * 255))
+  else:
+    result.bwx = 255
+
+type PackedStaticMesh[T] = object
+  verts: seq[T]
+  indices16: seq[uint16] ## exactly one of indices16/indices32
+  indices32: seq[uint32] ## is filled (by final vertex count)
+
+proc packStaticMesh[T](mesh: Mesh,
+                       pack: proc(mesh: Mesh, i: int): T):
+    PackedStaticMesh[T] =
+  ## Slim indexed form of a mesh for the static GPU buffers.
+  ## Indexed meshes keep vertex order; unindexed meshes are
+  ## deduplicated by exact packed vertex bits, so triangle soup
+  ## sharing corners collapses (the full layout dedups on all
+  ## attributes, so it can keep more vertices than the basic).
+  ## Triangles with any out-of-range index are dropped whole.
+  var indices = newSeqOfCap[uint32](mesh.triangleCount * 3)
+  if mesh.indices.len >= mesh.triangleCount * 3 and
+     mesh.triangleCount > 0:
+    result.verts = newSeq[T](mesh.vertexCount)
+    for i in 0 ..< mesh.vertexCount:
+      result.verts[i] = pack(mesh, i)
+    for t in 0 ..< mesh.triangleCount:
+      let a = mesh.indices[t * 3]
+      let b = mesh.indices[t * 3 + 1]
+      let c = mesh.indices[t * 3 + 2]
+      if a.int < mesh.vertexCount and b.int < mesh.vertexCount and
+         c.int < mesh.vertexCount:
+        indices.add a; indices.add b; indices.add c
+  else:
+    var seen = initTable[string, uint32]()
+    result.verts = newSeqOfCap[T](mesh.triangleCount * 3)
+    for t in 0 ..< mesh.triangleCount:
+      var tri: array[3, uint32]
+      var ok = true
+      for k in 0 ..< 3:
+        let i = t * 3 + k
+        if i >= mesh.vertexCount:
+          ok = false; break
+        let v = pack(mesh, i)
+        # Exact-bits key over the whole packed vertex (the basic
+        # layout's 4 pad bytes are zero).
+        var key = newString(sizeof(T))
+        copyMem(addr key[0], unsafeAddr v, sizeof(T))
+        if key in seen:
+          tri[k] = seen[key]
+        else:
+          tri[k] = result.verts.len.uint32
+          seen[key] = tri[k]
+          result.verts.add v
+      if ok:
+        indices.add tri[0]; indices.add tri[1]; indices.add tri[2]
+  if result.verts.len <= 65536:
+    result.indices16 = newSeq[uint16](indices.len)
+    for i, idx in indices:
+      result.indices16[i] = idx.uint16
+  else:
+    result.indices32 = indices
+
+proc uploadPackedStatic(mesh: Mesh): bool =
+  if not ready: return false # packed lazily at first draw instead
+  let packed = packStaticMesh(mesh, packStaticVert)
+  if packed.indices16.len > 0:
+    uploadStaticMesh(mesh.vaoId, packed.verts,
+                     unsafeAddr packed.indices16[0],
+                     packed.indices16.len, false)
+  elif packed.indices32.len > 0:
+    uploadStaticMesh(mesh.vaoId, packed.verts,
+                     unsafeAddr packed.indices32[0],
+                     packed.indices32.len, true)
+  else:
+    false
 
 proc uploadStaticIfNeeded(mesh: Mesh) =
-  ## Create the GPU buffer on first use when UploadMesh ran before
-  ## InitWindow (device not up yet).
+  ## Create the GPU buffers on first use when UploadMesh ran
+  ## before InitWindow (device not up yet).
   if mesh.vaoId > 0 and not mesh.internalDynamic and
      staticMeshBuffer(mesh.vaoId).buf == nil and ready:
-    discard uploadStaticMesh(mesh.vaoId, expandMeshVerts(mesh))
+    discard uploadPackedStatic(mesh)
+
+proc uploadPackedStaticFull(mesh: Mesh): bool =
+  if not ready: return false
+  let packed = packStaticMesh(mesh, packStaticVertFull)
+  if packed.indices16.len > 0:
+    uploadStaticMeshFull(mesh.vaoId, packed.verts,
+                         unsafeAddr packed.indices16[0],
+                         packed.indices16.len, false)
+  elif packed.indices32.len > 0:
+    uploadStaticMeshFull(mesh.vaoId, packed.verts,
+                         unsafeAddr packed.indices32[0],
+                         packed.indices32.len, true)
+  else:
+    false
+
+proc uploadStaticFullIfNeeded(mesh: Mesh) =
+  ## Create the full-layout buffers on first use (custom shader
+  ## inputting tangent/uv2/bone data).
+  if mesh.vaoId > 0 and not mesh.internalDynamic and
+     staticMeshBuffer(mesh.vaoId).fullBuf == nil and ready:
+    discard uploadPackedStaticFull(mesh)
+
+# Per-vaoId cache of the culling sphere + vertex-color opacity.
+# Mesh copies share the vaoId (and the static GPU buffers), so the
+# cache lives here keyed by vaoId, like backend's staticBuffers:
+# UpdateMeshBuffer through one copy then applies to every copy.
+type MeshCacheEntry = object
+  sphere: BoundingSphere
+  colorsOpaque: bool
+var meshCache: Table[uint32, MeshCacheEntry]
+
+proc computeMeshCache(mesh: Mesh): MeshCacheEntry =
+  result.sphere = if mesh.vertices.len >= 3:
+      boundingSphereFromVertices(
+        mesh.vertices[0 ..< min(mesh.vertices.len,
+                                max(mesh.vertexCount, 0) * 3)])
+    else:
+      unknownSphere()
+  result.colorsOpaque = mesh.colors.len == 0 or
+    (mesh.vertexCount > 0 and
+     mesh.colors.len >= mesh.vertexCount * 4 and
+     (block:
+        var ok = true
+        for i in 0 ..< mesh.vertexCount:
+          if mesh.colors[i * 4 + 3] != 255:
+            ok = false
+            break
+        ok))
+
+proc refreshMeshCache(mesh: var Mesh) =
+  let entry = computeMeshCache(mesh)
+  mesh.internalSphere = entry.sphere
+  mesh.internalSphereCached = true
+  mesh.internalColorsOpaque = entry.colorsOpaque
+  if mesh.vaoId > 0:
+    meshCache[mesh.vaoId] = entry
+
+proc meshCacheEntry(mesh: Mesh): MeshCacheEntry =
+  ## Cached entry for a draw: vaoId table first (copies), then the
+  ## fields on the Mesh itself, else unknown/not-opaque.
+  if mesh.vaoId > 0 and mesh.vaoId in meshCache:
+    return meshCache[mesh.vaoId]
+  if mesh.internalSphereCached:
+    return MeshCacheEntry(sphere: mesh.internalSphere,
+                          colorsOpaque: mesh.internalColorsOpaque)
+  MeshCacheEntry(sphere: unknownSphere(), colorsOpaque: false)
 
 proc UploadMesh*(mesh: var Mesh, dynamic: bool) =
   ## Upload the mesh to the GPU (see module doc). dynamic=false
-  ## creates the persistent static vertex buffer; dynamic=true
+  ## creates the persistent slim indexed static buffers; dynamic=true
   ## keeps the CPU batch path. Assigns vaoId/vboId as in raylib.
   if mesh.vaoId > 0:
     logMsg(fmt"VAO: [ID {mesh.vaoId}] Trying to re-load an already loaded mesh")
@@ -415,8 +627,9 @@ proc UploadMesh*(mesh: var Mesh, dynamic: bool) =
     if present[i]:
       mesh.vboId[i] = nextMeshId
       inc nextMeshId
+  refreshMeshCache(mesh)
   if not dynamic:
-    discard uploadStaticMesh(mesh.vaoId, expandMeshVerts(mesh))
+    discard uploadPackedStatic(mesh)
 
 proc UnloadMesh*(mesh: var Mesh) =
   ## Release mesh data. (var parameter: Nim seqs copy on assignment,
@@ -427,6 +640,12 @@ proc UnloadMesh*(mesh: var Mesh) =
   mesh.indices.setLen(0); mesh.animVertices.setLen(0)
   mesh.animNormals.setLen(0); mesh.boneIds.setLen(0)
   mesh.boneWeights.setLen(0); mesh.boneMatrices.setLen(0)
+  mesh.internalAnimDirty = false
+  mesh.internalSphere = unknownSphere()
+  mesh.internalSphereCached = false
+  mesh.internalColorsOpaque = false
+  if mesh.vaoId > 0:
+    meshCache.del(mesh.vaoId)
   mesh.vboId.setLen(0)
   mesh.vertexCount = 0
   mesh.triangleCount = 0
@@ -971,10 +1190,53 @@ proc scaleColor(c: Color, f: float32): Color =
 
 type DrawMode = enum dmSolid, dmWires, dmPoints
 
-proc drawMeshInternal(mesh: Mesh, material: Material, transform: Matrix,
-                      tint: Color, mode: DrawMode,
-                      instanced: bool = false) =
+# Reusable scratch for drawMeshInternal's CPU path: capacity is
+# kept across draws, so steady-state mesh drawing allocates
+# nothing here. drawMeshInternal never re-enters itself while
+# these are live (no user callbacks run during vertex emission;
+# the rlgl flush hook runs before, in runBeforeBatchHook), and
+# DrawModel/DrawMeshInstanced call it strictly sequentially.
+var
+  scratchPos, scratchNor, scratchRawNor: seq[Vector3]
+  scratchExtra: seq[ShaderTexBinding]
+  scratchBones: seq[Mat4]
+  scratchInstances: seq[Mat4]
+
+proc ensureAnimVertices(mesh: var Mesh)
+  ## Forward: CPU-deform animVertices/animNormals if dirty
+  ## (defined with the animation procs below).
+
+proc drawMeshInternal(meshIn: Mesh, material: Material,
+                      transform: Matrix, tint: Color,
+                      mode: DrawMode, instanced: bool = false,
+                      instances: seq[Matrix] = @[]) =
+  ## `instanced` = raylib DrawMeshInstanced semantics for a single
+  ## CPU-path draw (mvp = proj*view, instanceTransform = transform);
+  ## `instances` non-empty = real GPU instancing attempt with one
+  ## transform per instance, falling back to per-instance CPU
+  ## draws when the combination has no static variant.
+  var mesh = meshIn
   if mesh.vertexCount == 0 or mesh.vertices.len == 0: return
+  # Opt-in frustum culling gate (rlEnableFrustumCulling, off by
+  # default; sphereVisibleNow is then one boolean check). Only
+  # plain DrawMesh/DrawModel inside BeginMode3D: instanced draws
+  # (per-instance transforms), VR (two eye frustums), animated
+  # meshes (pose may leave the bind-pose sphere) and draws
+  # outside BeginMode3D are never culled. Billboards, 3D
+  # primitives and rlgl draws do not pass through here at all.
+  # The shadow cast goes through BeginMode3D with the light
+  # camera, so casters test against the light frustum. A custom
+  # vertex shader that displaces vertices beyond the sphere
+  # needs rlSetFrustumCullingMargin (or culling left off).
+  if inMode3d and not vrActive and not instanced and
+     instances.len == 0 and
+     not (mesh.animVertices.len >= mesh.vertexCount * 3 and
+          mesh.boneWeights.len > 0):
+    if not sphereVisibleNow(transformBoundingSphere(
+        meshCacheEntry(mesh).sphere, transform)):
+      return
+  let wantInstanced = instances.len > 0
+  let instancedSemantics = instanced or wantInstanced
   let diffuse = if material.maps.len > MATERIAL_MAP_DIFFUSE.ord:
       material.maps[MATERIAL_MAP_DIFFUSE.ord]
     else:
@@ -994,53 +1256,257 @@ proc drawMeshInternal(mesh: Mesh, material: Material, transform: Matrix,
     (tex.internalTex != nil or effectiveShader != nil)
   let animated = mesh.animVertices.len >= mesh.vertexCount * 3 and
                  mesh.boneWeights.len > 0
-  var gpuSkinning = false
-  if effectiveShader != nil and mesh.boneMatrices.len > 0:
+  # GPU skinning comes in two forms: the shader declares
+  # boneMatrices and skins itself (user skinning, auto-fed through
+  # the uniform snapshot), or the variant skins internally from
+  # bone matrices the backend pushes (default material,
+  # fragment-only shaders, rlights; capacity MaxGpuBones or the
+  # attached variant's boneCount). Anything else animated keeps
+  # CPU skinning (animVertices deformed on demand).
+  var userBoneCapacity = 0
+  if effectiveShader != nil:
     for au in effectiveShader.autoUniforms:
-      if au.kind == 6: gpuSkinning = true
-  # Static GPU path: default material, solid, not instanced or
-  # animated, no VR. One draw from the persistent buffer with an
-  # MVP uniform; order inside the segment is preserved because the
-  # command joins the same ordered cmd list as CPU batch draws.
-  if mode == dmSolid and not instanced and effectiveShader == nil and
-     not animated and not vrActive:
-    uploadStaticIfNeeded(mesh)
-    let sb = staticMeshBuffer(mesh.vaoId)
-    if sb.buf != nil:
-      runBeforeBatchHook()
-      let mvp = mulMat(viewProj, matToArray(transform))
-      let model = matToArray(transform)
-      var uniforms = newSeq[uint8](144)
-      copyMem(addr uniforms[0], unsafeAddr mvp[0], 64)
-      copyMem(addr uniforms[64], unsafeAddr model[0], 64)
-      let cd = [baseColor.r.float32 / 255, baseColor.g.float32 / 255,
-                baseColor.b.float32 / 255, baseColor.a.float32 / 255]
-      copyMem(addr uniforms[128], unsafeAddr cd[0], 16)
-      batchBeginEx(BatchState(prim: pkTri,
-        texKind: if tex.internalTex != nil: tkColor else: tkNone,
-        tex: tex.internalTex, sampler: tex.internalSampler,
-        depthTest: true, depthWrite: true,
-        scissor: if scissorStack.len > 0: scissorStack[^1]
-                 else: [-1, -1, -1, -1],
-        staticBuf: sb.buf, staticCount: sb.count,
-        staticUniforms: uniforms))
-      return
-  # Pre-transform positions/normals once per draw.
-  var pos = newSeq[Vector3](mesh.vertexCount)
-  var nor = newSeq[Vector3](mesh.vertexCount)
-  var rawNor = newSeq[Vector3](mesh.vertexCount)
+      if au.kind == 6 and au.stage == 0:
+        userBoneCapacity = max(userBoneCapacity, au.count)
+  let hasBoneData = mesh.boneIds.len >= mesh.vertexCount * 4 and
+    mesh.boneWeights.len >= mesh.vertexCount * 4 and
+    mesh.boneMatrices.len > 0
+  # shaderSkins: the shader skins itself whenever bone matrices
+  # exist, even on the CPU fallback (bind-pose attributes plus
+  # bone matrices truncated to the declared array, raylib-style);
+  # gpuSkinning additionally requires the mesh to fit the array
+  # for the static GPU path.
+  let shaderSkins = userBoneCapacity > 0 and
+    mesh.boneMatrices.len > 0
+  let gpuSkinning = shaderSkins and
+    mesh.boneMatrices.len <= userBoneCapacity
+  let internalSkin = animated and hasBoneData and not gpuSkinning and
+    userBoneCapacity == 0 and mesh.boneMatrices.len <= MaxGpuBones
+  let variantIdx = (if wantInstanced: SV_INSTANCED else: 0) +
+                   (if internalSkin: SV_SKINNED else: 0)
+  proc fillShaderState(st: var BatchState) =
+    ## Auto uniforms (mvp/matModel/matNormal/view/proj, bone
+    ## matrices) and material-map sampler bindings for a custom
+    ## shader draw; shared by the static GPU path and the CPU
+    ## batch path so both feed the shader identically.
+    if effectiveShader != nil:
+      # Only compute the auto matrices the shader actually declares
+      # (matNormal costs a full 4x4 inverse per mesh; most shaders
+      # never declare it). Undeclared slots stay zero and are never
+      # patched into the snapshot.
+      var need: array[5, bool] # mvp, matModel, matNormal, view, proj
+      for au in effectiveShader.autoUniforms:
+        if au.kind >= 0 and au.kind < 5: need[au.kind] = true
+      if instancedSemantics:
+        # raylib DrawMeshInstanced: mvp = proj*view, the instance
+        # transform arrives as the instanceTransform attribute.
+        if need[0]: st.autoMvp = viewProj
+        if need[1]: st.autoModel = identityMat()
+        if need[2]: st.autoNormal = identityMat()
+      else:
+        if need[0]: st.autoMvp = mulMat(viewProj, matToArray(transform))
+        if need[1]: st.autoModel = matToArray(transform)
+        if need[2]:
+          let inv = matToArray(matInvert(transform))
+          for col in 0 ..< 4:
+            for row in 0 ..< 4:
+              st.autoNormal[col * 4 + row] = inv[row * 4 + col]
+      if need[3] or need[4]:
+        let (view, proj) = viewProjMatrices() # per-frame cache
+        if need[3]: st.autoView = view
+        if need[4]: st.autoProj = proj
+      if shaderSkins:
+        scratchBones.setLen(0)
+        for bm in mesh.boneMatrices:
+          scratchBones.add matToArray(bm)
+        st.boneMatrices = scratchBones
+      # Material maps -> sampler slots (diffuse is slot 0, the drawn
+      # texture; the rest bind by the shader's sampler names).
+      scratchExtra.setLen(0)
+      for b in effectiveShader.extraTextures:
+        scratchExtra.add b
+      proc bindSlot(slot: int, mapTex: Texture2D) =
+        scratchExtra.keepItIf(not (it.slot == slot and not it.vertex))
+        scratchExtra.add ShaderTexBinding(slot: slot, vertex: false,
+          tex: mapTex.internalTex, sampler: mapTex.internalSampler)
+      for mapType in 0 ..< min(material.maps.len, MAX_MATERIAL_MAPS):
+        let mapTex = resolveTexture(material.maps[mapType].texture)
+        if mapTex.internalTex == nil: continue
+        let slot = effectiveShader.mapSlots[mapType]
+        if slot > 0:
+          bindSlot(slot, mapTex)
+        elif slot < 0 and effectiveShader == materialShader:
+          # No sampler named for this map (simple_mask's `mask`):
+          # claim the first unbound fragment slot above 0.
+          for cand in effectiveShader.fragSamplerSlots:
+            if cand <= 0: continue
+            var claimed = false
+            for e in scratchExtra:
+              if e.slot == cand and not e.vertex:
+                claimed = true; break
+            if not claimed:
+              bindSlot(cand, mapTex)
+              break
+      st.extraTex = scratchExtra
+      st.useExtraTex = true
+  # FLAG_OPAQUE_NO_BLEND_HINT (opt-in, off by default): this draw
+  # may use a no-blend pipeline only when its fragment alpha is
+  # proven 1 everywhere — default shader only (a custom shader
+  # could output any alpha), BLEND_ALPHA (other modes use the
+  # destination color/alpha even at alpha 1), material diffuse
+  # color and tint alpha 255 (baseColor), vertex colors proven
+  # opaque at upload, and the diffuse texture proven opaque at
+  # load (or no texture). DrawMesh/DrawModel only in v1: no
+  # instancing, no VR, uploaded static mesh (the CPU/dynamic
+  # paths keep blending, as does everything while the flag is
+  # off). With alpha 1, BLEND_ALPHA is src*1 + dst*0, so
+  # disabling blend is pixel-identical and skips the destination
+  # read on tile GPUs.
+  let opaqueNoBlend =
+    (configFlags and FLAG_OPAQUE_NO_BLEND_HINT.ord.uint32) != 0 and
+    mode == dmSolid and not instancedSemantics and
+    effectiveShader == nil and blendMode == BLEND_ALPHA.ord and
+    baseColor.a == 255 and not vrActive and
+    mesh.vaoId > 0 and not mesh.internalDynamic and
+    meshCacheEntry(mesh).colorsOpaque and
+    (not useTex or tex.internalOpaque)
+  # Static GPU path: solid, no VR, uploaded mesh. Default
+  # material, fragment-only custom shader (embedded passthrough
+  # variant) and custom shaders with a variant for this
+  # combination (see customshaders.nim) all draw indexed from the
+  # persistent buffers — basic layout, or full layout when the
+  # variant inputs tangent/uv2/bone data — in one draw call,
+  # instanced when `instances` is non-empty (only the instance
+  # matrices upload, 64 bytes each). An animated mesh only
+  # qualifies with GPU skinning (user boneMatrices uniform or
+  # internal variant skinning); otherwise the CPU path's
+  # animVertices would be ignored. Order inside the segment is
+  # preserved because the command joins the same ordered cmd list
+  # as CPU batch draws.
+  if mode == dmSolid and (wantInstanced or not instanced) and
+     not vrActive and not mesh.internalDynamic and
+     mesh.vaoId > 0 and
+     (not animated or gpuSkinning or internalSkin):
+    var full = internalSkin
+    var shaderOk = true
+    var variantBoneOffset = 160 # embedded family: after params
+    var variantBoneCapacity = MaxGpuBones
+    if effectiveShader != nil and effectiveShader.vertShader != nil:
+      if effectiveShader.variants[variantIdx].state == 0 and
+         effectiveShader.ensureVariant != nil:
+        discard effectiveShader.ensureVariant(effectiveShader,
+                                              variantIdx)
+      let variant = effectiveShader.variants[variantIdx]
+      shaderOk = variant.state == 1 and variant.shader != nil
+      if internalSkin:
+        # Internal skinning needs an attached skinned variant
+        # whose boneMatrices array fits this mesh.
+        shaderOk = shaderOk and
+          variant.boneCount >= mesh.boneMatrices.len
+        variantBoneOffset = variant.boneOffset
+        variantBoneCapacity = variant.boneCount
+      # Locations 3/6/7/8 (uv2/tangent/bone ids/weights) need
+      # the full layout; 1/2/4/5 are in the basic one.
+      full = full or (shaderOk and
+        (variant.attribMask and 0b111001000'u32) != 0)
+    if shaderOk:
+      if full: uploadStaticFullIfNeeded(mesh)
+      else: uploadStaticIfNeeded(mesh)
+      let sb = staticMeshBuffer(mesh.vaoId)
+      let buf = if full: sb.fullBuf else: sb.buf
+      if buf != nil:
+        runBeforeBatchHook()
+        # Instanced: mvp is proj*view and each instance matrix is
+        # the model transform (raylib semantics).
+        let mvp = if wantInstanced: viewProj
+                  else: mulMat(viewProj, matToArray(transform))
+        let model = if wantInstanced: identityMat()
+                    else: matToArray(transform)
+        var uniforms: array[160, uint8] # stack, no per-draw alloc
+        copyMem(addr uniforms[0], unsafeAddr mvp[0], 64)
+        copyMem(addr uniforms[64], unsafeAddr model[0], 64)
+        let cd = [baseColor.r.float32 / 255,
+                  baseColor.g.float32 / 255,
+                  baseColor.b.float32 / 255,
+                  baseColor.a.float32 / 255]
+        copyMem(addr uniforms[128], unsafeAddr cd[0], 16)
+        # params.x: 1 = CPU-style lighting + colDiffuse (default
+        # material), 0 = passthrough raw vertex color
+        # (fragment-only custom shader).
+        let params = [(if effectiveShader != nil and
+                          effectiveShader.vertShader == nil:
+                         0.0'f32 else: 1.0'f32), 0, 0, 0]
+        copyMem(addr uniforms[144], unsafeAddr params[0], 16)
+        var st = BatchState(prim: pkTri,
+          texKind: if useTex: tkColor else: tkNone,
+          tex: if useTex: tex.internalTex else: nil,
+          sampler: if useTex: tex.internalSampler else: nil,
+          depthTest: true, depthWrite: true,
+          noBlend: opaqueNoBlend,
+          scissor: if scissorStack.len > 0: scissorStack[^1]
+                   else: [-1, -1, -1, -1],
+          shader: materialShader,
+          useShaderOverride: materialShader != nil,
+          hasAuto: effectiveShader != nil,
+          colDiffuse: cd, hasColDiffuse: effectiveShader != nil,
+          staticBuf: buf,
+          staticIndexBuf: if full: sb.fullIndexBuf
+                          else: sb.indexBuf,
+          staticIndex32: if full: sb.fullIndex32 else: sb.index32,
+          staticCount: if full: sb.fullIndexCount
+                       else: sb.indexCount,
+          staticUniforms: uniforms, staticFull: full,
+          variant: variantIdx)
+        if wantInstanced:
+          scratchInstances.setLen(0)
+          for t in instances:
+            scratchInstances.add matToArray(t)
+          st.instances = scratchInstances
+        if internalSkin:
+          scratchBones.setLen(0)
+          for bm in mesh.boneMatrices:
+            scratchBones.add matToArray(bm)
+          st.skinBones = scratchBones
+          st.skinBoneOffset = variantBoneOffset
+          st.skinBoneCapacity = variantBoneCapacity
+        fillShaderState(st)
+        batchBeginEx(st)
+        return
+  if wantInstanced:
+    # No static variant for this combination (dynamic mesh, VR,
+    # exotic/precompiled shader without an instanced variant,
+    # animated mesh without GPU skinning): per-instance CPU draws
+    # with raylib instancing semantics, as before. Deform once
+    # here so the per-instance draws share the pose.
+    if animated:
+      ensureAnimVertices(mesh)
+    for t in instances:
+      drawMeshInternal(mesh, material, t, tint, mode,
+                       instanced = true)
+    return
+  if animated:
+    # CPU path reads animVertices/animNormals: deform on demand
+    # (UpdateModelAnimation only updated the bone matrices).
+    ensureAnimVertices(mesh)
+  # Pre-transform positions/normals once per draw (scratch reuse).
+  scratchPos.setLen(mesh.vertexCount)
+  scratchNor.setLen(mesh.vertexCount)
+  scratchRawNor.setLen(mesh.vertexCount)
+  var pos = addr scratchPos
+  var nor = addr scratchNor
+  var rawNor = addr scratchRawNor
   for i in 0 ..< mesh.vertexCount:
-    pos[i] = xformPoint(transform, meshVertex(mesh, i, animated))
+    pos[][i] = xformPoint(transform, meshVertex(mesh, i, animated))
     if animated and mesh.animNormals.len >= mesh.vertexCount * 3:
-      rawNor[i] = vec3(mesh.animNormals[i * 3],
+      rawNor[][i] = vec3(mesh.animNormals[i * 3],
                        mesh.animNormals[i * 3 + 1],
                        mesh.animNormals[i * 3 + 2])
     elif mesh.normals.len >= mesh.vertexCount * 3:
-      rawNor[i] = vec3(mesh.normals[i * 3], mesh.normals[i * 3 + 1],
+      rawNor[][i] = vec3(mesh.normals[i * 3], mesh.normals[i * 3 + 1],
                        mesh.normals[i * 3 + 2])
     else:
-      rawNor[i] = vec3(0, 1, 0)
-    nor[i] = xformNormal(transform, rawNor[i])
+      rawNor[][i] = vec3(0, 1, 0)
+    nor[][i] = xformNormal(transform, rawNor[][i])
   proc vertColor(i: int): Color =
     if effectiveShader != nil and mode == dmSolid:
       # The shader does its own lighting; vertexColor is the raw
@@ -1057,7 +1523,7 @@ proc drawMeshInternal(mesh: Mesh, material: Material, transform: Matrix,
                             b: mesh.colors[i * 4 + 2],
                             a: mesh.colors[i * 4 + 3]))
     if mode == dmSolid:
-      c = scaleColor(c, litFactor(nor[i]))
+      c = scaleColor(c, litFactor(nor[][i]))
     c
   proc uvOf(i: int): Vector2 =
     if mesh.texcoords.len >= mesh.vertexCount * 2:
@@ -1065,9 +1531,18 @@ proc drawMeshInternal(mesh: Mesh, material: Material, transform: Matrix,
     else:
       vec2(0, 0)
   proc attrsOf(i: int): VertAttrs =
-    result.modelPos = meshVertex(mesh, i, animated and not gpuSkinning)
+    # A boneMatrices shader skins in the vertex shader, so it
+    # sees bind-pose position/normal even on the CPU fallback;
+    # other shaders see the CPU-posed attributes.
+    result.modelPos = meshVertex(mesh, i,
+                                 animated and not shaderSkins)
     result.hasModelPos = true
-    result.normal = rawNor[i]
+    result.normal = if shaderSkins and
+                       mesh.normals.len >= mesh.vertexCount * 3:
+                      vec3(mesh.normals[i * 3],
+                           mesh.normals[i * 3 + 1],
+                           mesh.normals[i * 3 + 2])
+                    else: rawNor[][i]
     if mesh.tangents.len >= mesh.vertexCount * 4:
       result.tangent = vec4(mesh.tangents[i * 4],
                             mesh.tangents[i * 4 + 1],
@@ -1101,54 +1576,7 @@ proc drawMeshInternal(mesh: Mesh, material: Material, transform: Matrix,
     colDiffuse: [baseColor.r.float32 / 255, baseColor.g.float32 / 255,
                  baseColor.b.float32 / 255, baseColor.a.float32 / 255],
     hasColDiffuse: effectiveShader != nil)
-  if effectiveShader != nil:
-    let t = curTarget()
-    let aspect = t.w.float32 / max(t.h, 1).float32
-    if instanced:
-      # raylib DrawMeshInstanced: mvp = proj*view, the instance
-      # transform arrives as the instanceTransform attribute.
-      st.autoMvp = viewProj
-      st.autoModel = identityMat()
-      st.autoNormal = identityMat()
-    else:
-      st.autoMvp = mulMat(viewProj, matToArray(transform))
-      st.autoModel = matToArray(transform)
-      let inv = matToArray(matInvert(transform))
-      for col in 0 ..< 4:
-        for row in 0 ..< 4:
-          st.autoNormal[col * 4 + row] = inv[row * 4 + col]
-    st.autoView = viewMatrix(cam3d)
-    st.autoProj = projMatrix(cam3d, aspect)
-    if gpuSkinning:
-      for bm in mesh.boneMatrices:
-        st.boneMatrices.add matToArray(bm)
-    # Material maps -> sampler slots (diffuse is slot 0, the drawn
-    # texture; the rest bind by the shader's sampler names).
-    var extra = effectiveShader.extraTextures
-    proc bindSlot(slot: int, mapTex: Texture2D) =
-      extra.keepItIf(not (it.slot == slot and not it.vertex))
-      extra.add ShaderTexBinding(slot: slot, vertex: false,
-        tex: mapTex.internalTex, sampler: mapTex.internalSampler)
-    for mapType in 0 ..< min(material.maps.len, MAX_MATERIAL_MAPS):
-      let mapTex = resolveTexture(material.maps[mapType].texture)
-      if mapTex.internalTex == nil: continue
-      let slot = effectiveShader.mapSlots[mapType]
-      if slot > 0:
-        bindSlot(slot, mapTex)
-      elif slot < 0 and effectiveShader == materialShader:
-        # No sampler named for this map (simple_mask's `mask`):
-        # claim the first unbound fragment slot above 0.
-        for cand in effectiveShader.fragSamplerSlots:
-          if cand <= 0: continue
-          var claimed = false
-          for e in extra:
-            if e.slot == cand and not e.vertex:
-              claimed = true; break
-          if not claimed:
-            bindSlot(cand, mapTex)
-            break
-    st.extraTex = extra
-    st.useExtraTex = true
+  fillShaderState(st)
   batchBeginEx(st)
   case mode
   of dmSolid:
@@ -1156,7 +1584,7 @@ proc drawMeshInternal(mesh: Mesh, material: Material, transform: Matrix,
       for k in 0 ..< 3:
         let i = triIndex(t, k)
         if i < mesh.vertexCount:
-          vert3dEx(pos[i], vertColor(i), uvOf(i), attrsOf(i))
+          vert3dEx(pos[][i], vertColor(i), uvOf(i), attrsOf(i))
   of dmWires:
     for t in 0 ..< mesh.triangleCount:
       let idx = [triIndex(t, 0), triIndex(t, 1), triIndex(t, 2)]
@@ -1164,9 +1592,9 @@ proc drawMeshInternal(mesh: Mesh, material: Material, transform: Matrix,
          idx[2] >= mesh.vertexCount:
         continue
       for (a, b) in [(0, 1), (1, 2), (2, 0)]:
-        vert3dEx(pos[idx[a]], vertColor(idx[a]), uvOf(idx[a]),
+        vert3dEx(pos[][idx[a]], vertColor(idx[a]), uvOf(idx[a]),
                  attrsOf(idx[a]))
-        vert3dEx(pos[idx[b]], vertColor(idx[b]), uvOf(idx[b]),
+        vert3dEx(pos[][idx[b]], vertColor(idx[b]), uvOf(idx[b]),
                  attrsOf(idx[b]))
   of dmPoints:
     # Points as small crosses (fixed world size, like DrawPoint3D).
@@ -1174,12 +1602,12 @@ proc drawMeshInternal(mesh: Mesh, material: Material, transform: Matrix,
     for i in 0 ..< mesh.vertexCount:
       let c = vertColor(i)
       let at = attrsOf(i)
-      vert3dEx(pos[i] - vec3(s, 0, 0), c, uvOf(i), at)
-      vert3dEx(pos[i] + vec3(s, 0, 0), c, uvOf(i), at)
-      vert3dEx(pos[i] - vec3(0, s, 0), c, uvOf(i), at)
-      vert3dEx(pos[i] + vec3(0, s, 0), c, uvOf(i), at)
-      vert3dEx(pos[i] - vec3(0, 0, s), c, uvOf(i), at)
-      vert3dEx(pos[i] + vec3(0, 0, s), c, uvOf(i), at)
+      vert3dEx(pos[][i] - vec3(s, 0, 0), c, uvOf(i), at)
+      vert3dEx(pos[][i] + vec3(s, 0, 0), c, uvOf(i), at)
+      vert3dEx(pos[][i] - vec3(0, s, 0), c, uvOf(i), at)
+      vert3dEx(pos[][i] + vec3(0, s, 0), c, uvOf(i), at)
+      vert3dEx(pos[][i] - vec3(0, 0, s), c, uvOf(i), at)
+      vert3dEx(pos[][i] + vec3(0, 0, s), c, uvOf(i), at)
 
 proc DrawMesh*(mesh: Mesh, material: Material, transform: Matrix) =
   ## Draw a 3d mesh with material and transform. The material
@@ -1195,15 +1623,26 @@ proc DrawMeshInstanced*(mesh: Mesh, material: Material,
   ## An overload with an explicit count is provided below.) Each
   ## instance transform is also fed as the instanceTransform
   ## vertex attribute, and mvp is proj*view (raylib semantics).
-  for t in transforms:
-    drawMeshInternal(mesh, material, t, WHITE, dmSolid,
-                     instanced = true)
+  ## Uploaded meshes draw as one indexed instanced draw call from
+  ## the persistent static buffers, uploading only the instance
+  ## matrices (64 bytes each); dynamic meshes, VR and shaders
+  ## without an instanced variant keep the per-instance CPU path.
+  if transforms.len == 0: return
+  var mats = newSeq[Matrix](transforms.len)
+  for i, t in transforms: mats[i] = t
+  drawMeshInternal(mesh, material,
+                   Matrix(m0: 1, m5: 1, m10: 1, m15: 1), WHITE,
+                   dmSolid, instances = mats)
 
 proc DrawMeshInstanced*(mesh: Mesh, material: Material,
                         transforms: openArray[Matrix], instances: int) =
-  for i in 0 ..< min(instances, transforms.len):
-    drawMeshInternal(mesh, material, transforms[i], WHITE, dmSolid,
-                     instanced = true)
+  let n = min(instances, transforms.len)
+  if n <= 0: return
+  var mats = newSeq[Matrix](n)
+  for i in 0 ..< n: mats[i] = transforms[i]
+  drawMeshInternal(mesh, material,
+                   Matrix(m0: 1, m5: 1, m10: 1, m15: 1), WHITE,
+                   dmSolid, instances = mats)
 
 proc UpdateMeshBuffer*(mesh: var Mesh, index: int, data: pointer,
                        dataSize, offset: int) =
@@ -1259,10 +1698,19 @@ proc UpdateMeshBuffer*(mesh: var Mesh, index: int, data: pointer,
     if mesh.boneWeights.len > 0:
       copyInto(unsafeAddr mesh.boneWeights[0], mesh.boneWeights.len * 4)
   else: discard
-  # Keep the static GPU buffer in sync (no-op on the CPU path).
-  if mesh.vaoId > 0 and not mesh.internalDynamic and
-     staticMeshBuffer(mesh.vaoId).buf != nil:
-    discard uploadStaticMesh(mesh.vaoId, expandMeshVerts(mesh))
+  if index == 0 or index == 3:
+    # Positions/colors changed: refresh the culling sphere and
+    # the vertex-color opacity proof (vaoId cache, all copies).
+    refreshMeshCache(mesh)
+  # Keep the static GPU buffers in sync (no-op on the CPU path):
+  # repack from the updated CPU arrays and replace the buffers
+  # (the full layout only if it was already uploaded).
+  if mesh.vaoId > 0 and not mesh.internalDynamic:
+    let sb = staticMeshBuffer(mesh.vaoId)
+    if sb.buf != nil:
+      discard uploadPackedStatic(mesh)
+    if sb.fullBuf != nil:
+      discard uploadPackedStaticFull(mesh)
 
 proc ExportMesh*(mesh: Mesh, fileName: string): bool =
   ## Export mesh data to file (.obj), returns true on success.
@@ -1574,10 +2022,14 @@ proc GetRayCollisionQuad*(ray: Ray, p1, p2, p3, p4: Vector3):
   if second.hit and (not result.hit or second.distance < result.distance):
     result = second
 
-proc GetRayCollisionMesh*(ray: Ray, mesh: Mesh, transform: Matrix):
-    RayCollision =
+proc GetRayCollisionMesh*(ray: Ray, meshIn: Mesh,
+                          transform: Matrix): RayCollision =
   ## Get collision info between ray and mesh (nearest triangle hit;
-  ## animated vertices are used when present).
+  ## animated vertices are used when present, deformed on demand
+  ## if UpdateModelAnimation left them dirty).
+  var mesh = meshIn
+  if mesh.internalAnimDirty:
+    ensureAnimVertices(mesh)
   result = RayCollision(hit: false, distance: high(float32))
   let animated = mesh.animVertices.len >= mesh.vertexCount * 3 and
                  mesh.boneWeights.len > 0
@@ -1607,12 +2059,63 @@ proc IsModelAnimationValid*(model: Model, anim: ModelAnimation): bool =
     if model.bones[i].parent != anim.bones[i].parent: return false
   true
 
+proc ensureAnimVertices(mesh: var Mesh) =
+  ## CPU-deform animVertices/animNormals from the current
+  ## boneMatrices when they are dirty (weighted sum of bone
+  ## matrices, exactly like raylib's UpdateModelAnimation).
+  ## Called on demand by every library reader of the animated
+  ## arrays (CPU draw path, wires/points, GetRayCollisionMesh);
+  ## GPU-skinned draws never call it. Note Mesh is passed by
+  ## value in the draw/collision APIs, so the deformation happens
+  ## on the call's copy and the caller's mesh stays dirty: a CPU
+  ## fallback draw re-deforms per call (the same work
+  ## UpdateModelAnimation used to do up front), while reading
+  ## mesh.animVertices directly after UpdateModelAnimation may
+  ## return the previous pose until a library reader runs.
+  if not mesh.internalAnimDirty: return
+  mesh.internalAnimDirty = false
+  if mesh.boneWeights.len == 0 or mesh.boneIds.len == 0: return
+  if mesh.animVertices.len < mesh.vertexCount * 3:
+    mesh.animVertices = newSeq[float32](mesh.vertexCount * 3)
+  if mesh.animNormals.len < mesh.vertexCount * 3:
+    mesh.animNormals = newSeq[float32](mesh.vertexCount * 3)
+  for i in 0 ..< mesh.vertexCount:
+    let v = meshVertex(mesh, i, false)
+    let n = if mesh.normals.len >= mesh.vertexCount * 3:
+        vec3(mesh.normals[i * 3], mesh.normals[i * 3 + 1],
+             mesh.normals[i * 3 + 2])
+      else: vec3(0, 1, 0)
+    var av = vec3(0, 0, 0)
+    var an = vec3(0, 0, 0)
+    var totalWeight = 0.0'f32
+    for j in 0 ..< 4:
+      let w = mesh.boneWeights[i * 4 + j]
+      if w == 0: continue
+      let boneId = mesh.boneIds[i * 4 + j].int
+      if boneId >= mesh.boneMatrices.len: continue
+      let bm = mesh.boneMatrices[boneId]
+      av = av + xformPoint(bm, v) * w
+      an = an + xformNormal(bm, n) * w
+      totalWeight += w
+    if totalWeight == 0:
+      av = v
+      an = n
+    mesh.animVertices[i * 3] = av.x
+    mesh.animVertices[i * 3 + 1] = av.y
+    mesh.animVertices[i * 3 + 2] = av.z
+    let nn = normalize(an)
+    mesh.animNormals[i * 3] = nn.x
+    mesh.animNormals[i * 3 + 1] = nn.y
+    mesh.animNormals[i * 3 + 2] = nn.z
+
 proc UpdateModelAnimationBones*(model: var Model, anim: ModelAnimation,
                                 frame: int) =
   ## Update model animated bone transform matrices for a given frame.
   ## boneMatrix = framePose * inverse(bindPose), both global TRS
   ## (raylib computes the same with a TRS formula). Stored in
-  ## mesh.boneMatrices; CPU skinning happens in UpdateModelAnimation.
+  ## mesh.boneMatrices; animVertices/animNormals are marked dirty
+  ## and CPU-deformed on demand (see ensureAnimVertices), while
+  ## GPU-skinned draws read the bone matrices directly.
   if anim.frameCount == 0 or anim.framePoses.len == 0: return
   let f = ((frame mod anim.frameCount) + anim.frameCount) mod
           anim.frameCount
@@ -1631,47 +2134,31 @@ proc UpdateModelAnimationBones*(model: var Model, anim: ModelAnimation,
           matInvert(transformToMatrix(model.bindPose[boneId])))
       else:
         mesh.boneMatrices[boneId] = transformToMatrix(pose[boneId])
+    if mesh.boneWeights.len > 0 and mesh.boneIds.len > 0:
+      mesh.internalAnimDirty = true
 
 proc UpdateModelAnimation*(model: var Model, anim: ModelAnimation,
                            frame: int) =
-  ## Update model animation pose (CPU skinning into animVertices /
-  ## animNormals, exactly like raylib: weighted sum of bone matrices).
+  ## Update model animation pose. Only the bone matrices are
+  ## computed here: GPU-skinned draws (default material,
+  ## fragment-only shaders, rlights, and custom shaders declaring
+  ## boneMatrices) pose the mesh on the GPU from the static
+  ## buffers, and animVertices/animNormals are CPU-deformed on
+  ## demand by the first library reader that needs them (CPU
+  ## draw fallback, wires/points, GetRayCollisionMesh). Reading
+  ## mesh.animVertices directly right after this call may return
+  ## the previous pose; the arrays are kept allocated (bind pose
+  ## until first deformed) so their length stays valid.
   UpdateModelAnimationBones(model, anim, frame)
   for mi in 0 ..< model.meshes.len:
     var mesh = addr model.meshes[mi]
     if mesh.boneWeights.len == 0 or mesh.boneIds.len == 0: continue
     if mesh.animVertices.len < mesh.vertexCount * 3:
-      mesh.animVertices = newSeq[float32](mesh.vertexCount * 3)
+      mesh.animVertices = mesh.vertices
+      mesh.animVertices.setLen(mesh.vertexCount * 3)
     if mesh.animNormals.len < mesh.vertexCount * 3:
-      mesh.animNormals = newSeq[float32](mesh.vertexCount * 3)
-    for i in 0 ..< mesh.vertexCount:
-      let v = meshVertex(mesh[], i, false)
-      let n = if mesh.normals.len >= mesh.vertexCount * 3:
-          vec3(mesh.normals[i * 3], mesh.normals[i * 3 + 1],
-               mesh.normals[i * 3 + 2])
-        else: vec3(0, 1, 0)
-      var av = vec3(0, 0, 0)
-      var an = vec3(0, 0, 0)
-      var totalWeight = 0.0'f32
-      for j in 0 ..< 4:
-        let w = mesh.boneWeights[i * 4 + j]
-        if w == 0: continue
-        let boneId = mesh.boneIds[i * 4 + j].int
-        if boneId >= mesh.boneMatrices.len: continue
-        let bm = mesh.boneMatrices[boneId]
-        av = av + xformPoint(bm, v) * w
-        an = an + xformNormal(bm, n) * w
-        totalWeight += w
-      if totalWeight == 0:
-        av = v
-        an = n
-      mesh.animVertices[i * 3] = av.x
-      mesh.animVertices[i * 3 + 1] = av.y
-      mesh.animVertices[i * 3 + 2] = av.z
-      let nn = normalize(an)
-      mesh.animNormals[i * 3] = nn.x
-      mesh.animNormals[i * 3 + 1] = nn.y
-      mesh.animNormals[i * 3 + 2] = nn.z
+      mesh.animNormals = mesh.normals
+      mesh.animNormals.setLen(mesh.vertexCount * 3)
 
 proc UnloadModelAnimation*(anim: var ModelAnimation) =
   ## Unload animation data.
@@ -2426,7 +2913,7 @@ proc loadGltf(fileName: string): Model =
   for nodeIdx, node in nodes:
     let meshIdx = jint(node, "mesh", -1)
     if meshIdx < 0 or meshIdx >= meshes.len: continue
-    let world = gltfNodeWorldMatrix(g, parents, nodeIdx)
+    let nodeWorld = gltfNodeWorldMatrix(g, parents, nodeIdx)
     for prim in jarr(meshes[meshIdx], "primitives"):
       let mode = jint(prim, "mode", 4)
       if mode notin {4, 5, 6}: continue # triangles / strip / fan
@@ -2434,6 +2921,13 @@ proc loadGltf(fileName: string): Model =
       if attrs == nil: continue
       let posIdx = jint(attrs, "POSITION", -1)
       if posIdx < 0: continue
+      # Skinned vertices stay in mesh-local space: skinning applies
+      # jointWorld * inverseBindMatrix, which already yields world
+      # space. Baking the mesh node world here double-transforms
+      # rigs whose mesh/rig nodes carry scale/rotation (Sketchfab).
+      let world = if jint(attrs, "JOINTS_0", -1) >= 0 and
+                     joints.len > 0: matIdentity()
+                  else: nodeWorld
       let positions = gltfReadAccessor(g, posIdx)
       let vertexCount = positions.len div 3
       if vertexCount == 0: continue
@@ -2678,6 +3172,20 @@ proc loadGltfAnimations(fileName: string): seq[ModelAnimation] =
       result = newSeq[float32](comps)
       for c in 0 ..< comps:
         result[c] = v0[c] + (v1[c] - v0[c]) * t
+    # Ancestor world matrix above each bone's root joint (rig root
+    # scale/rotation from FBX conversions must be part of the pose).
+    let parents = gltfNodeParents(g)
+    var ancestorMats = newSeq[Matrix](bones.len)
+    for boneIdx, joint in joints:
+      var root = joint
+      while root >= 0 and root < parents.len and parents[root] >= 0 and
+            parents[root] in joints:
+        root = parents[root]
+      let anc = if root >= 0 and root < parents.len: parents[root]
+                else: -1
+      ancestorMats[boneIdx] = if anc >= 0:
+          gltfNodeWorldMatrix(g, parents, anc)
+        else: matIdentity()
     # Node base transforms, parsed once per animation instead of
     # per bone per frame.
     var basePose = newSeq[Transform](bones.len)
@@ -2711,6 +3219,9 @@ proc loadGltfAnimations(fileName: string): seq[ModelAnimation] =
           if v.len == 3: tr.scale = vec3(v[0], v[1], v[2])
         pose[boneIdx] = tr
       buildPoseFromParents(bones, pose)
+      for boneIdx in 0 ..< pose.len:
+        pose[boneIdx] = matDecompose(matMul(ancestorMats[boneIdx],
+          transformToMatrix(pose[boneIdx])))
       anim.framePoses.add pose
     result.add anim
 

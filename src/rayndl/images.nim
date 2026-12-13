@@ -8,10 +8,15 @@
 ## uncompressed formats (grayscale, R5G6B5, float, half float, ...)
 ## convert through a normalized float intermediate, so every
 ## manipulation/drawing command works in every uncompressed format
-## and preserves it. Compressed formats (DXT/ETC/PVRT/ASTC) can be
-## loaded raw, sized with GetPixelDataSize, exported as code and
-## uploaded to the GPU (see textures.nim); like raylib, CPU
-## manipulation of compressed data is not supported.
+## and preserves it. Compressed formats (DXT/BC, ETC, PVRT, ASTC)
+## can be loaded raw (LoadImageRaw), from pre-compressed container
+## files (.astc, .ktx, .ktx2 — see the container section below,
+## mip chains included), sized with GetPixelDataSize, exported as
+## code or back to .astc/.ktx, and uploaded to the GPU raw when the
+## driver supports the format (see textures.nim); like raylib, CPU
+## manipulation of compressed data is not supported, and rayndl
+## never encodes ASTC at load time (encoding is an offline step,
+## e.g. astcenc; the .astc/.ktx file is the cache).
 ##
 ## NOTE: rayndl.nim must `import rayndl/images` and export it for
 ## these commands to be reachable through `import rayndl`.
@@ -89,10 +94,29 @@ const
   PIXELFORMAT_COMPRESSED_PVRT_RGBA* = 22
   PIXELFORMAT_COMPRESSED_ASTC_4x4_RGBA* = 23
   PIXELFORMAT_COMPRESSED_ASTC_8x8_RGBA* = 24
+  # rayndl extensions (raylib's PixelFormat stops at 24): the other
+  # 2D ASTC footprints SDL_GPU exposes, plus BC7. They behave like
+  # the raylib compressed formats everywhere (isCompressedFormat,
+  # GetPixelDataSize, raw GPU upload); only rlGetPixelFormatName and
+  # friends do not know their names.
+  PIXELFORMAT_COMPRESSED_ASTC_5x4_RGBA* = 25
+  PIXELFORMAT_COMPRESSED_ASTC_5x5_RGBA* = 26
+  PIXELFORMAT_COMPRESSED_ASTC_6x5_RGBA* = 27
+  PIXELFORMAT_COMPRESSED_ASTC_6x6_RGBA* = 28
+  PIXELFORMAT_COMPRESSED_ASTC_8x5_RGBA* = 29
+  PIXELFORMAT_COMPRESSED_ASTC_8x6_RGBA* = 30
+  PIXELFORMAT_COMPRESSED_ASTC_10x5_RGBA* = 31
+  PIXELFORMAT_COMPRESSED_ASTC_10x6_RGBA* = 32
+  PIXELFORMAT_COMPRESSED_ASTC_10x8_RGBA* = 33
+  PIXELFORMAT_COMPRESSED_ASTC_10x10_RGBA* = 34
+  PIXELFORMAT_COMPRESSED_ASTC_12x10_RGBA* = 35
+  PIXELFORMAT_COMPRESSED_ASTC_12x12_RGBA* = 36
+  PIXELFORMAT_COMPRESSED_BC7_RGBA* = 37
 
 const FmtRGBA8 = PIXELFORMAT_UNCOMPRESSED_R8G8B8A8.ord
 
 proc isCompressedFormat*(format: int): bool {.inline.} =
+  ## Check whether a pixel format is a compressed format
   format >= PIXELFORMAT_COMPRESSED_DXT1_RGB
 
 proc bitsPerPixel(format: int): int =
@@ -119,9 +143,64 @@ proc bitsPerPixel(format: int): int =
   of PIXELFORMAT_COMPRESSED_ASTC_8x8_RGBA: 2
   else: 0
 
+proc astcBlockSize*(format: int): tuple[w, h: int] =
+  ## ASTC block footprint of a compressed format, (0, 0) when the
+  ## format is not ASTC (rayndl helper).
+  case format
+  of PIXELFORMAT_COMPRESSED_ASTC_4x4_RGBA: (4, 4)
+  of PIXELFORMAT_COMPRESSED_ASTC_5x4_RGBA: (5, 4)
+  of PIXELFORMAT_COMPRESSED_ASTC_5x5_RGBA: (5, 5)
+  of PIXELFORMAT_COMPRESSED_ASTC_6x5_RGBA: (6, 5)
+  of PIXELFORMAT_COMPRESSED_ASTC_6x6_RGBA: (6, 6)
+  of PIXELFORMAT_COMPRESSED_ASTC_8x5_RGBA: (8, 5)
+  of PIXELFORMAT_COMPRESSED_ASTC_8x6_RGBA: (8, 6)
+  of PIXELFORMAT_COMPRESSED_ASTC_8x8_RGBA: (8, 8)
+  of PIXELFORMAT_COMPRESSED_ASTC_10x5_RGBA: (10, 5)
+  of PIXELFORMAT_COMPRESSED_ASTC_10x6_RGBA: (10, 6)
+  of PIXELFORMAT_COMPRESSED_ASTC_10x8_RGBA: (10, 8)
+  of PIXELFORMAT_COMPRESSED_ASTC_10x10_RGBA: (10, 10)
+  of PIXELFORMAT_COMPRESSED_ASTC_12x10_RGBA: (12, 10)
+  of PIXELFORMAT_COMPRESSED_ASTC_12x12_RGBA: (12, 12)
+  else: (0, 0)
+
+proc astcFormatForBlockSize*(blockW, blockH: int): int =
+  ## Compressed format for an ASTC block footprint, 0 when SDL_GPU
+  ## has no such 2D format (rayndl helper).
+  for format in PIXELFORMAT_COMPRESSED_ASTC_4x4_RGBA ..
+                PIXELFORMAT_COMPRESSED_ASTC_12x12_RGBA:
+    let bs = astcBlockSize(format)
+    if bs.w == blockW and bs.h == blockH: return format
+  0
+
+proc compressedBlockInfo(format: int):
+    tuple[w, h, bytes: int] =
+  ## Block footprint and byte size of a compressed format;
+  ## (0, 0, 0) for uncompressed formats and for PVRT, whose storage
+  ## is not a simple block grid (GetPixelDataSize keeps the raylib
+  ## bits-per-pixel formula for it).
+  let astc = astcBlockSize(format)
+  if astc.w > 0: return (astc.w, astc.h, 16)
+  case format
+  of PIXELFORMAT_COMPRESSED_DXT1_RGB, PIXELFORMAT_COMPRESSED_DXT1_RGBA,
+     PIXELFORMAT_COMPRESSED_ETC1_RGB,
+     PIXELFORMAT_COMPRESSED_ETC2_RGB: (4, 4, 8)
+  of PIXELFORMAT_COMPRESSED_DXT3_RGBA, PIXELFORMAT_COMPRESSED_DXT5_RGBA,
+     PIXELFORMAT_COMPRESSED_ETC2_EAC_RGBA,
+     PIXELFORMAT_COMPRESSED_BC7_RGBA: (4, 4, 16)
+  else: (0, 0, 0)
+
 proc GetPixelDataSize*(width, height, format: int): int =
-  ## Size in bytes of width*height pixels in `format` (raylib rules,
-  ## including the minimum block size for tiny compressed images).
+  ## Size in bytes of width*height pixels in `format`. Block
+  ## formats round each dimension up to whole blocks, so e.g. a
+  ## 10x10 ASTC 4x4 image is 3x3 blocks = 144 bytes (raylib's
+  ## bits-per-pixel formula undercounts non-multiple sizes and
+  ## would truncate the GPU upload; sizes raylib got right, like
+  ## 16x16 or the tiny-image minimum block, are unchanged).
+  if width <= 0 or height <= 0: return 0
+  let blk = compressedBlockInfo(format)
+  if blk.bytes > 0:
+    return ((width + blk.w - 1) div blk.w) *
+           ((height + blk.h - 1) div blk.h) * blk.bytes
   let bpp = bitsPerPixel(format)
   result = int(bpp.float64 / 8.0 * width.float64 * height.float64)
   if width < 4 and height < 4:
@@ -441,13 +520,16 @@ proc newImage*(width, height, format: int): Image =
     result.data = newSeq[uint8](GetPixelDataSize(width, height, format))
 
 proc baseDataSize*(image: Image): int =
+  ## Size in bytes of an image's base-level pixel data
   GetPixelDataSize(image.width, image.height, image.format)
 
 proc IsImageValid*(image: Image): bool =
   image.width > 0 and image.height > 0 and image.format > 0 and
     image.data.len >= baseDataSize(image) and baseDataSize(image) > 0
 
-proc IsImageReady*(image: Image): bool = IsImageValid(image)
+proc IsImageReady*(image: Image): bool =
+  ## Check whether an image is valid and ready to use
+  IsImageValid(image)
 
 proc UnloadImage*(image: var Image) =
   image.data.setLen(0)
@@ -494,6 +576,7 @@ proc imageToRgba8*(image: Image): seq[uint8] =
                            image.format))
 
 proc rgba8ToImage*(pixels: openArray[uint8], width, height: int): Image =
+  ## Create an Image from raw RGBA8 pixels
   result = Image(width: width, height: height, mipmaps: 1,
                  format: FmtRGBA8)
   result.data = @pixels
@@ -533,9 +616,356 @@ proc imageFromStbFloat(data: ptr cfloat, w, h: int): Image =
   result.data = newSeq[uint8](w * h * 16)
   copyMem(addr result.data[0], data, w * h * 16)
 
+# ------------------------------------------- compressed containers
+# Pre-compressed texture files: .astc (astcenc output, single level)
+# and KTX 1 / KTX 2 (mip chain included). The blocks are stored
+# as-is in Image.data, levels back to back like every other image,
+# and textures.nim uploads them raw when the GPU supports the
+# format. rayndl never encodes ASTC at load time: encoding is an
+# offline step (astcenc / toktx) and the container file is the
+# cache. KTX2 supercompression (BasisLZ / Zstd / Zlib) and cubemap
+# / array / 3D containers are rejected with a log message; bake
+# ASTC for mobile GPUs, BC7/DXT for desktop, in a plain KTX.
+const astcFormatsInOrder = [
+  PIXELFORMAT_COMPRESSED_ASTC_4x4_RGBA,
+  PIXELFORMAT_COMPRESSED_ASTC_5x4_RGBA,
+  PIXELFORMAT_COMPRESSED_ASTC_5x5_RGBA,
+  PIXELFORMAT_COMPRESSED_ASTC_6x5_RGBA,
+  PIXELFORMAT_COMPRESSED_ASTC_6x6_RGBA,
+  PIXELFORMAT_COMPRESSED_ASTC_8x5_RGBA,
+  PIXELFORMAT_COMPRESSED_ASTC_8x6_RGBA,
+  PIXELFORMAT_COMPRESSED_ASTC_8x8_RGBA,
+  PIXELFORMAT_COMPRESSED_ASTC_10x5_RGBA,
+  PIXELFORMAT_COMPRESSED_ASTC_10x6_RGBA,
+  PIXELFORMAT_COMPRESSED_ASTC_10x8_RGBA,
+  PIXELFORMAT_COMPRESSED_ASTC_10x10_RGBA,
+  PIXELFORMAT_COMPRESSED_ASTC_12x10_RGBA,
+  PIXELFORMAT_COMPRESSED_ASTC_12x12_RGBA]
+
+proc readU32LE(data: openArray[uint8], off: int): uint32 {.inline.} =
+  uint32(data[off]) or (uint32(data[off + 1]) shl 8) or
+    (uint32(data[off + 2]) shl 16) or (uint32(data[off + 3]) shl 24)
+proc readU64LE(data: openArray[uint8], off: int): uint64 {.inline.} =
+  uint64(readU32LE(data, off)) or (uint64(readU32LE(data, off + 4)) shl 32)
+
+proc maxMipLevels*(width, height: int): int =
+  ## Levels in a full mip chain down to 1x1 (rayndl helper).
+  result = 1
+  var w = width
+  var h = height
+  while w > 1 or h > 1:
+    w = max(w div 2, 1)
+    h = max(h div 2, 1)
+    inc result
+
+proc hasAstcMagic(data: openArray[uint8]): bool =
+  data.len >= 16 and data[0] == 0x13 and data[1] == 0xAB and
+    data[2] == 0xA1 and data[3] == 0x5C
+
+proc ktxVersion(data: openArray[uint8]): int =
+  ## 1 or 2 for a KTX identifier, 0 otherwise.
+  const ident = [0xAB'u8, 0x4B, 0x54, 0x58, 0x20, 0x31, 0x31, 0xBB,
+                 0x0D, 0x0A, 0x1A, 0x0A]
+  if data.len < 12: return 0
+  for i in 0 ..< 12:
+    if i == 5 or i == 6: continue # version digits
+    if data[i] != ident[i]: return 0
+  if data[5] == '1'.uint8 and data[6] == '1'.uint8: 1
+  elif data[5] == '2'.uint8 and data[6] == '0'.uint8: 2
+  else: 0
+
+proc parseAstcFile(data: openArray[uint8], source: string): Image =
+  ## .astc: 16-byte header (magic, block xyz, dimensions as 24-bit
+  ## little-endian), then the blocks of the single level.
+  let blockW = data[4].int
+  let blockH = data[5].int
+  let blockD = data[6].int
+  let w = data[7].int or (data[8].int shl 8) or (data[9].int shl 16)
+  let h = data[10].int or (data[11].int shl 8) or (data[12].int shl 16)
+  let d = data[13].int or (data[14].int shl 8) or (data[15].int shl 16)
+  if blockD != 1 or d > 1:
+    logMsg("LoadImage: 3D ASTC not supported: " & source)
+    return Image()
+  let format = astcFormatForBlockSize(blockW, blockH)
+  if format == 0 or w <= 0 or h <= 0:
+    logMsg("LoadImage: unsupported ASTC block size " & $blockW & "x" &
+           $blockH & ": " & source)
+    return Image()
+  let size = GetPixelDataSize(w, h, format)
+  if data.len < 16 + size:
+    logMsg("LoadImage: truncated .astc file: " & source)
+    return Image()
+  result = Image(width: w, height: h, mipmaps: 1, format: format)
+  result.data = @data[16 ..< 16 + size]
+
+type ContainerFormat = tuple[format: int, swizzleBGRA, srgb: bool]
+
+proc formatFromGlInternal(glInternal: uint32): ContainerFormat =
+  ## KTX1 glInternalFormat -> rayndl format (0 = unsupported).
+  case glInternal
+  of 0x83F0: (PIXELFORMAT_COMPRESSED_DXT1_RGB, false, false)
+  of 0x83F1: (PIXELFORMAT_COMPRESSED_DXT1_RGBA, false, false)
+  of 0x83F2: (PIXELFORMAT_COMPRESSED_DXT3_RGBA, false, false)
+  of 0x83F3: (PIXELFORMAT_COMPRESSED_DXT5_RGBA, false, false)
+  of 0x8D64: (PIXELFORMAT_COMPRESSED_ETC1_RGB, false, false)
+  of 0x9274: (PIXELFORMAT_COMPRESSED_ETC2_RGB, false, false)
+  of 0x9275: (PIXELFORMAT_COMPRESSED_ETC2_RGB, false, true)
+  of 0x9276, 0x9277: # ETC2 punchthrough alpha: alpha is dropped
+    (PIXELFORMAT_COMPRESSED_ETC2_RGB, false, glInternal == 0x9277)
+  of 0x9278: (PIXELFORMAT_COMPRESSED_ETC2_EAC_RGBA, false, false)
+  of 0x9279: (PIXELFORMAT_COMPRESSED_ETC2_EAC_RGBA, false, true)
+  of 0x8C00: (PIXELFORMAT_COMPRESSED_PVRT_RGB, false, false)
+  of 0x8C02: (PIXELFORMAT_COMPRESSED_PVRT_RGBA, false, false)
+  of 0x8E8C: (PIXELFORMAT_COMPRESSED_BC7_RGBA, false, false)
+  of 0x8E8D: (PIXELFORMAT_COMPRESSED_BC7_RGBA, false, true)
+  of 0x1908, 0x8058: (FmtRGBA8, false, false)       # RGBA / RGBA8
+  of 0x8C43: (FmtRGBA8, false, true)                # SRGB8_ALPHA8
+  of 0x1907, 0x8051:
+    (PIXELFORMAT_UNCOMPRESSED_R8G8B8.ord, false, false)
+  of 0x8C41:
+    (PIXELFORMAT_UNCOMPRESSED_R8G8B8.ord, false, true) # SRGB8
+  of 0x8229, 0x1903:
+    (PIXELFORMAT_UNCOMPRESSED_GRAYSCALE.ord, false, false) # R8 / RED
+  else:
+    if glInternal >= 0x93B0 and glInternal <= 0x93BD:
+      (astcFormatsInOrder[glInternal.int - 0x93B0], false, false)
+    elif glInternal >= 0x93D0 and glInternal <= 0x93DD:
+      (astcFormatsInOrder[glInternal.int - 0x93D0], false, true)
+    else:
+      (0, false, false)
+
+proc formatFromVkFormat(vkFormat: uint32): ContainerFormat =
+  ## KTX2 vkFormat -> rayndl format (0 = unsupported).
+  case vkFormat
+  of 37: (FmtRGBA8, false, false)                   # R8G8B8A8_UNORM
+  of 43: (FmtRGBA8, false, true)                    # ..._SRGB
+  of 44: (FmtRGBA8, true, false)                    # B8G8R8A8_UNORM
+  of 50: (FmtRGBA8, true, true)                     # ..._SRGB
+  of 23:
+    (PIXELFORMAT_UNCOMPRESSED_R8G8B8.ord, false, false)
+  of 29:
+    (PIXELFORMAT_UNCOMPRESSED_R8G8B8.ord, false, true)
+  of 9:
+    (PIXELFORMAT_UNCOMPRESSED_GRAYSCALE.ord, false, false) # R8_UNORM
+  of 131: (PIXELFORMAT_COMPRESSED_DXT1_RGB, false, false)  # BC1
+  of 133: (PIXELFORMAT_COMPRESSED_DXT1_RGBA, false, false)
+  of 135: (PIXELFORMAT_COMPRESSED_DXT3_RGBA, false, false) # BC2
+  of 137: (PIXELFORMAT_COMPRESSED_DXT5_RGBA, false, false) # BC3
+  of 145: (PIXELFORMAT_COMPRESSED_BC7_RGBA, false, false)
+  of 146: (PIXELFORMAT_COMPRESSED_BC7_RGBA, false, true)
+  of 147: (PIXELFORMAT_COMPRESSED_ETC2_RGB, false, false)
+  of 148: (PIXELFORMAT_COMPRESSED_ETC2_RGB, false, true)
+  of 149: (PIXELFORMAT_COMPRESSED_ETC2_RGB, false, false) # punchthrough
+  of 150: (PIXELFORMAT_COMPRESSED_ETC2_RGB, false, true)
+  of 151: (PIXELFORMAT_COMPRESSED_ETC2_EAC_RGBA, false, false)
+  of 152: (PIXELFORMAT_COMPRESSED_ETC2_EAC_RGBA, false, true)
+  else:
+    if vkFormat >= 157 and vkFormat <= 170:
+      (astcFormatsInOrder[vkFormat.int - 157], false, false)
+    elif vkFormat >= 171 and vkFormat <= 184:
+      (astcFormatsInOrder[vkFormat.int - 171], false, true)
+    else:
+      (0, false, false)
+
+proc finishContainerImage(w, h, levels: int, cf: ContainerFormat,
+                          source: string,
+                          levelData: seq[seq[uint8]]): Image =
+  if cf.srgb:
+    logMsg("LoadImage: sRGB texture loaded as UNORM (raylib has " &
+           "no sRGB pixel format): " & source)
+  result = Image(width: w, height: h, mipmaps: levels,
+                 format: cf.format)
+  for level in levelData:
+    var bytes = level
+    if cf.swizzleBGRA:
+      for i in countup(0, bytes.len - 4, 4):
+        swap(bytes[i], bytes[i + 2])
+    result.data.add(bytes)
+
+proc parseKtx1(data: openArray[uint8], source: string): Image =
+  if data.len < 64:
+    logMsg("LoadImage: truncated KTX file: " & source)
+    return Image()
+  if readU32LE(data, 12) != 0x04030201'u32:
+    logMsg("LoadImage: big-endian KTX not supported: " & source)
+    return Image()
+  let glType = readU32LE(data, 16)
+  let cf = formatFromGlInternal(readU32LE(data, 28))
+  let w = readU32LE(data, 36).int
+  let h = readU32LE(data, 40).int
+  let depth = readU32LE(data, 44).int
+  let arrayElements = readU32LE(data, 48).int
+  let faces = readU32LE(data, 52).int
+  var levels = readU32LE(data, 56).int
+  let kvBytes = readU32LE(data, 60).int
+  if cf.format == 0:
+    logMsg("LoadImage: unsupported KTX internal format 0x" &
+           toHex(readU32LE(data, 28).int, 4) & ": " & source)
+    return Image()
+  if w <= 0 or h <= 0 or depth > 0 or arrayElements > 0 or faces != 1:
+    logMsg("LoadImage: only plain 2D KTX textures are supported " &
+           "(no cubemap/array/3D): " & source)
+    return Image()
+  if not isCompressedFormat(cf.format) and glType != 0x1401:
+    logMsg("LoadImage: only unsigned-byte uncompressed KTX is " &
+           "supported: " & source)
+    return Image()
+  if levels == 0: levels = 1 # 0 = "generate mipmaps", base only
+  levels = min(levels, maxMipLevels(w, h))
+  var pos = 64 + kvBytes
+  var levelData: seq[seq[uint8]]
+  for level in 0 ..< levels:
+    if pos + 4 > data.len:
+      logMsg("LoadImage: truncated KTX mip level: " & source)
+      return Image()
+    let imageSize = readU32LE(data, pos).int
+    pos += 4
+    let lw = max(w shr level, 1)
+    let lh = max(h shr level, 1)
+    let expected = GetPixelDataSize(lw, lh, cf.format)
+    if imageSize < expected or pos + imageSize > data.len:
+      logMsg("LoadImage: KTX mip level size mismatch: " & source)
+      return Image()
+    let bpp = bytesPerPixel(cf.format)
+    let paddedRow = (lw * bpp + 3) and not 3
+    if bpp > 0 and imageSize == paddedRow * lh and
+       paddedRow != lw * bpp:
+      # Uncompressed rows padded to a multiple of 4 bytes.
+      var bytes = newSeq[uint8](expected)
+      for y in 0 ..< lh:
+        copyMem(addr bytes[y * lw * bpp],
+                unsafeAddr data[pos + y * paddedRow], lw * bpp)
+      levelData.add(bytes)
+    elif imageSize == expected:
+      levelData.add(@data[pos ..< pos + expected])
+    else:
+      logMsg("LoadImage: KTX mip level size mismatch: " & source)
+      return Image()
+    pos += imageSize + ((4 - (imageSize and 3)) and 3)
+  finishContainerImage(w, h, levels, cf, source, levelData)
+
+proc parseKtx2(data: openArray[uint8], source: string): Image =
+  if data.len < 80:
+    logMsg("LoadImage: truncated KTX2 file: " & source)
+    return Image()
+  let vkFormat = readU32LE(data, 12)
+  let cf = formatFromVkFormat(vkFormat)
+  let w = readU32LE(data, 20).int
+  let h = readU32LE(data, 24).int
+  let depth = readU32LE(data, 28).int
+  let layerCount = readU32LE(data, 32).int
+  let faceCount = readU32LE(data, 36).int
+  var levels = readU32LE(data, 40).int
+  let supercompression = readU32LE(data, 44).int
+  if supercompression != 0:
+    let scheme = case supercompression
+      of 1: "BasisLZ"
+      of 2: "Zstd"
+      of 3: "Zlib"
+      else: "unknown"
+    logMsg("LoadImage: KTX2 supercompression (" & scheme &
+           ") not supported, transcode to plain KTX2/KTX: " & source)
+    return Image()
+  if cf.format == 0:
+    logMsg("LoadImage: unsupported KTX2 vkFormat " & $vkFormat &
+           ": " & source)
+    return Image()
+  if w <= 0 or h <= 0 or depth > 0 or layerCount > 1 or faceCount != 1:
+    logMsg("LoadImage: only plain 2D KTX2 textures are supported " &
+           "(no cubemap/array/3D): " & source)
+    return Image()
+  if levels == 0: levels = 1 # 0 = "generate mipmaps", base only
+  levels = min(levels, maxMipLevels(w, h))
+  if 80 + levels * 24 > data.len:
+    logMsg("LoadImage: truncated KTX2 level index: " & source)
+    return Image()
+  var levelData: seq[seq[uint8]]
+  for level in 0 ..< levels:
+    let indexOff = 80 + level * 24
+    let byteOffset = readU64LE(data, indexOff)
+    let byteLength = readU64LE(data, indexOff + 8)
+    let lw = max(w shr level, 1)
+    let lh = max(h shr level, 1)
+    let expected = GetPixelDataSize(lw, lh, cf.format)
+    if byteLength < expected.uint64 or
+       byteOffset > data.len.uint64 or
+       byteLength > data.len.uint64 - byteOffset:
+      logMsg("LoadImage: KTX2 mip level size mismatch: " & source)
+      return Image()
+    let start = byteOffset.int
+    levelData.add(@data[start ..< start + expected])
+  finishContainerImage(w, h, levels, cf, source, levelData)
+
+proc loadContainerImage(data: openArray[uint8], source: string):
+    Image =
+  ## .astc / KTX1 / KTX2 by magic bytes; invalid Image when the
+  ## data is none of those.
+  if hasAstcMagic(data): return parseAstcFile(data, source)
+  case ktxVersion(data)
+  of 1: parseKtx1(data, source)
+  of 2: parseKtx2(data, source)
+  else: Image()
+
+proc decodeAstcConstantBlocks*(image: Image): Image =
+  ## CPU-decode an ASTC image whose blocks are all LDR void-extent
+  ## (constant-color) blocks — the blocks encoders emit for solid
+  ## areas — into an RGBA8 image (base level only). Returns an
+  ## invalid Image when any block is a general ASTC block: rayndl
+  ## has no full ASTC software decoder, so on a GPU without ASTC
+  ## support such textures fail with a clear log message instead
+  ## (see LoadTextureFromImage). This is the fallback for solid /
+  ## flat-color ASTC assets on ASTC-less desktop GPUs.
+  let bs = astcBlockSize(image.format)
+  if bs.w == 0 or not IsImageValid(image): return Image()
+  result = Image(width: image.width, height: image.height,
+                 mipmaps: 1, format: FmtRGBA8)
+  result.data = newSeq[uint8](image.width * image.height * 4)
+  let blocksX = (image.width + bs.w - 1) div bs.w
+  let blocksY = (image.height + bs.h - 1) div bs.h
+  for by in 0 ..< blocksY:
+    for bx in 0 ..< blocksX:
+      let off = (by * blocksX + bx) * 16
+      if off + 16 > image.data.len: return Image()
+      let mode = uint16(image.data[off]) or
+                 (uint16(image.data[off + 1]) shl 8)
+      # Void-extent: bits 0..8 = 0x1FC, bit 9 = 0 (LDR UNORM16,
+      # 1 would be FP16), bits 10..11 = 0b11 reserved.
+      if (mode and 0x1FF) != 0x1FC or (mode and 0x200) != 0 or
+         (mode and 0xC00) != 0xC00:
+        return Image()
+      var rgba: array[4, uint8]
+      for ch in 0 ..< 4:
+        let v = int(image.data[off + 8 + ch * 2]) or
+                (int(image.data[off + 9 + ch * 2]) shl 8)
+        rgba[ch] = uint8((v * 255 + 32767) div 65535)
+      for y in 0 ..< bs.h:
+        let py = by * bs.h + y
+        if py >= image.height: break
+        for x in 0 ..< bs.w:
+          let px = bx * bs.w + x
+          if px >= image.width: break
+          let dst = (py * image.width + px) * 4
+          for ch in 0 ..< 4: result.data[dst + ch] = rgba[ch]
+
 proc LoadImage*(fileName: string): Image =
   ## PNG/JPG/BMP/TGA/GIF(first frame)/PSD/PNM/... via stb_image;
-  ## .hdr loads as R32G32B32A32 float. Everything else becomes RGBA8.
+  ## .hdr loads as R32G32B32A32 float; .astc/.ktx/.ktx2 load as
+  ## pre-compressed blocks (sniffed by magic, any extension) with
+  ## their mip chain. Everything else becomes RGBA8.
+  try:
+    var f = open(fileName, fmRead)
+    var head: array[16, uint8]
+    let headLen = f.readBuffer(addr head[0], head.len)
+    f.close()
+    if headLen >= 12 and
+       (hasAstcMagic(head) or ktxVersion(head) != 0):
+      let raw = readFile(fileName)
+      var bytes = newSeq[uint8](raw.len)
+      if raw.len > 0:
+        copyMem(addr bytes[0], unsafeAddr raw[0], raw.len)
+      return loadContainerImage(bytes, fileName)
+  except IOError:
+    discard # stb_image below reports the failure
   var w, h, comp: cint
   if fileName.toLowerAscii.endsWith(".hdr"):
     let data = stbiLoadf(fileName.cstring, addr w, addr h, addr comp, 4)
@@ -554,9 +984,12 @@ proc LoadImage*(fileName: string): Image =
 
 proc LoadImageFromMemory*(fileType: string, fileData: openArray[uint8]):
     Image =
-  ## fileType is the extension (".png", "png", ".hdr", ...); decoding
-  ## itself sniffs the content, as stb_image does.
+  ## fileType is the extension (".png", "png", ".hdr", ".astc",
+  ## ".ktx", ...); decoding itself sniffs the content, as stb_image
+  ## does (compressed containers by magic bytes).
   if fileData.len == 0: return Image()
+  if hasAstcMagic(fileData) or ktxVersion(fileData) != 0:
+    return loadContainerImage(fileData, fileType)
   var w, h, comp: cint
   if fileType.toLowerAscii.contains("hdr"):
     let data = stbiLoadfFromMemory(unsafeAddr fileData[0],
@@ -689,12 +1122,109 @@ proc collectWrite(context: pointer, data: pointer, size: cint) {.cdecl.} =
   buf[].setLen(old + size.int)
   copyMem(addr buf[][old], data, size.int)
 
+proc glInternalForFormat(format: int): uint32 =
+  ## Inverse of formatFromGlInternal for the formats ExportImage
+  ## can write as KTX1; 0 when there is no mapping.
+  case format
+  of PIXELFORMAT_COMPRESSED_DXT1_RGB: 0x83F0
+  of PIXELFORMAT_COMPRESSED_DXT1_RGBA: 0x83F1
+  of PIXELFORMAT_COMPRESSED_DXT3_RGBA: 0x83F2
+  of PIXELFORMAT_COMPRESSED_DXT5_RGBA: 0x83F3
+  of PIXELFORMAT_COMPRESSED_ETC1_RGB: 0x8D64
+  of PIXELFORMAT_COMPRESSED_ETC2_RGB: 0x9274
+  of PIXELFORMAT_COMPRESSED_ETC2_EAC_RGBA: 0x9278
+  of PIXELFORMAT_COMPRESSED_PVRT_RGB: 0x8C00
+  of PIXELFORMAT_COMPRESSED_PVRT_RGBA: 0x8C02
+  of PIXELFORMAT_COMPRESSED_BC7_RGBA: 0x8E8C
+  of FmtRGBA8: 0x8058
+  of PIXELFORMAT_UNCOMPRESSED_R8G8B8.ord: 0x8051
+  of PIXELFORMAT_UNCOMPRESSED_GRAYSCALE.ord: 0x8229
+  else:
+    for i, f in astcFormatsInOrder:
+      if f == format: return uint32(0x93B0 + i)
+    0
+
+proc exportAstcToMemory(image: Image): seq[uint8] =
+  ## .astc container: header + base-level blocks. The format has
+  ## no mip chain; extra levels are dropped with a log message
+  ## (use .ktx to keep them).
+  let bs = astcBlockSize(image.format)
+  if bs.w == 0:
+    logMsg("ExportImage: .astc needs an ASTC image, format is " &
+           $image.format)
+    return @[]
+  if image.mipmaps > 1:
+    logMsg("ExportImage: .astc stores one level, dropping " &
+           $(image.mipmaps - 1) & " mip levels (use .ktx)")
+  result = @[0x13'u8, 0xAB, 0xA1, 0x5C, bs.w.uint8, bs.h.uint8, 1]
+  for dim in [image.width, image.height, 1]:
+    result.add(uint8(dim and 0xFF))
+    result.add(uint8((dim shr 8) and 0xFF))
+    result.add(uint8((dim shr 16) and 0xFF))
+  result.add(image.data[0 ..< baseDataSize(image)])
+
+proc exportKtxToMemory(image: Image): seq[uint8] =
+  ## KTX1 container with the full mip chain, for compressed
+  ## formats and RGBA8/RGB/grayscale. This is the on-disk cache
+  ## form of a pre-compressed texture: LoadImage reads it back
+  ## and LoadTextureFromImage uploads the blocks raw.
+  let glInternal = glInternalForFormat(image.format)
+  if glInternal == 0:
+    logMsg("ExportImage: no KTX mapping for format " & $image.format)
+    return @[]
+  let levels = clamp(image.mipmaps, 1, maxMipLevels(image.width,
+                                                     image.height))
+  let compressed = isCompressedFormat(image.format)
+  proc addU32(buf: var seq[uint8], v: uint32) =
+    for i in 0 ..< 4: buf.add(uint8((v shr (8 * i)) and 0xFF))
+  result = @[0xAB'u8, 0x4B, 0x54, 0x58, 0x20, 0x31, 0x31, 0xBB,
+             0x0D, 0x0A, 0x1A, 0x0A]
+  result.addU32(0x04030201)          # endianness
+  result.addU32(if compressed: 0 else: 0x1401) # glType
+  result.addU32(1)                   # glTypeSize
+  result.addU32(if compressed: 0
+                elif image.format == FmtRGBA8: 0x1908
+                elif image.format ==
+                     PIXELFORMAT_UNCOMPRESSED_GRAYSCALE.ord: 0x1903
+                else: 0x1907)        # glFormat
+  result.addU32(glInternal)
+  result.addU32(if image.format ==
+                   PIXELFORMAT_UNCOMPRESSED_GRAYSCALE.ord: 0x1903
+                elif image.format ==
+                     PIXELFORMAT_UNCOMPRESSED_R8G8B8.ord: 0x1907
+                else: 0x1908)        # glBaseInternalFormat
+  result.addU32(image.width.uint32)
+  result.addU32(image.height.uint32)
+  result.addU32(0)                   # pixelDepth
+  result.addU32(0)                   # arrayElements
+  result.addU32(1)                   # faces
+  result.addU32(levels.uint32)
+  result.addU32(0)                   # key/value bytes
+  for level in 0 ..< levels:
+    let size = mipLevelSize(image.width, image.height,
+                            image.format, level)
+    let off = mipLevelOffset(image, level)
+    if off + size > image.data.len:
+      logMsg("ExportImage: image data shorter than its mip chain")
+      return @[]
+    result.addU32(size.uint32)
+    result.add(image.data[off ..< off + size])
+    for i in 0 ..< ((4 - (size and 3)) and 3): result.add(0)
+
 proc ExportImageToMemory*(image: Image, fileType: string): seq[uint8] =
-  ## Encodes to ".png"/".bmp"/".tga"/".jpg"/".hdr" in memory.
+  ## Encodes to ".png"/".bmp"/".tga"/".jpg"/".hdr" in memory, or
+  ## writes the pre-compressed blocks as ".astc" (ASTC images, base
+  ## level) / ".ktx" (KTX1 with mip chain). Compressed images
+  ## cannot be encoded to the stb formats (no CPU decoder).
   ## (raylib returns a malloc'd buffer + size; rayndl returns a seq.)
-  if not IsImageValid(image) or isCompressedFormat(image.format):
+  if not IsImageValid(image):
     return @[]
   let ext = fileType.toLowerAscii.strip(chars = {'.'})
+  if ext == "astc": return exportAstcToMemory(image)
+  if ext == "ktx": return exportKtxToMemory(image)
+  if isCompressedFormat(image.format):
+    logMsg("ExportImageToMemory: compressed image, use .astc/.ktx")
+    return @[]
   if ext == "hdr":
     # float RGBA data, whatever the source format
     var floats = newSeq[float32](image.width * image.height * 4)
@@ -725,7 +1255,8 @@ proc ExportImageToMemory*(image: Image, fileType: string): seq[uint8] =
     result.setLen(0)
 
 proc ExportImage*(image: Image, fileName: string): bool =
-  ## Extension decides the format: .png .bmp .tga .jpg .hdr
+  ## Extension decides the format: .png .bmp .tga .jpg .hdr, plus
+  ## .astc/.ktx for pre-compressed blocks (see ExportImageToMemory)
   let ext = fileName.splitFile.ext
   let bytes = ExportImageToMemory(image, ext)
   if bytes.len == 0: return false
