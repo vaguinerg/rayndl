@@ -511,6 +511,24 @@ rayndl's own introductory examples live directly in `examples/`:
 (cube + grid + orbital camera), `textures`, `audio_sound`,
 `models_basic` and `shaders_basic`. `nimble examples` builds those.
 
+**Tech demo** (`examples/others/tech_demo.nim`): a rotating showcase
+of the performance work above — one scene per technique, 8 seconds
+each, looping: an instanced forest (thousands of trees in 2 draw
+calls), rlights with moving shadow-casting lights, thousands of
+transparent smoke billboards, a frustum-culled city with drawn/culled
+counters, GPU-skinned procedural creatures, a heavy 2D HUD, and
+dynamic render scale with mipmaps. An FPS governor starts at Ultra
+and steps quality down (fewer instances/particles/lights, lower
+render scale) whenever the frame rate falls below 60, stepping back
+up with sustained headroom and hysteresis against oscillation; the
+HUD shows the scene, technique, FPS, counters and current quality.
+SPACE/RIGHT/tap/click skips a scene. Everything is procedural, no
+external assets. Build and run it like any example
+(`nim c -d:release -o:build/examples/tech_demo
+examples/others/tech_demo.nim`), or as an Android APK with
+`EXAMPLE_MAIN=examples/others/tech_demo.nim
+OUTPUT_APK=rayndl-tech-demo.apk android/build.sh`.
+
 ## Lighting with rlights
 
 rayndl includes **rlights**, a lean lighting system whose public

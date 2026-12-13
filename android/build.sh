@@ -4,6 +4,7 @@
 # ~/workspace/nim-sdl3 (or $NIM_SDL3), SDL3 at ~/workspace/SDL3 (or $SDL3_SRC),
 # JDK 17, Android SDK platform 34/build-tools 34.0.0, NDK r27c.
 # Usage: android/build.sh   |   VERSION_CODE=2 VERSION_NAME=1.1 android/build.sh
+#        EXAMPLE_MAIN=examples/others/tech_demo.nim OUTPUT_APK=rayndl-tech-demo.apk android/build.sh
 set -e
 export JAVA_HOME=${JAVA_HOME:-$HOME/jdk17}
 export PATH=$JAVA_HOME/bin:$PATH
@@ -18,6 +19,8 @@ NIM=${NIM:-$HOME/nim-2.2.8/bin/nim}
 NDK=${ANDROID_NDK_HOME:-$SDK/ndk/27.2.12479018}
 [ -d "$NDK" ] || NDK=$(ls -d $SDK/ndk/*/ 2>/dev/null | head -n 1)
 [ -d "$NDK" ] || { echo "NDK not found in $SDK/ndk/"; exit 1; }
+EXAMPLE_MAIN=${EXAMPLE_MAIN:-android/main.nim}
+OUTPUT_APK=${OUTPUT_APK:-rayndl-example.apk}
 VERSION_CODE=${VERSION_CODE:-1}
 VERSION_NAME=${VERSION_NAME:-1.0}
 echo "Nim: $("$NIM" --version | head -n 1) | NDK: $NDK"
@@ -48,14 +51,22 @@ fi
 cp "$BUILD/sdl-android/libSDL3.so" "$BUILD/lib/arm64-v8a/libSDL3.so"
 
 # 2) main.nim -> libmain.so (linked directly against libSDL3.so).
-echo "== Building android/main.nim -> libmain.so =="
+# An example outside android/ is built through a generated wrapper
+# in android/ so android/config.nims (NDK toolchain) applies.
+MAIN_NIM="$EXAMPLE_MAIN"
+if [ "$EXAMPLE_MAIN" != "android/main.nim" ]; then
+  MAIN_NIM="android/build_example_main.nim"
+  printf 'include "%s"\n' "$ROOT/$EXAMPLE_MAIN" > "$MAIN_NIM"
+fi
+echo "== Building $EXAMPLE_MAIN -> libmain.so =="
 "$NIM" c -d:release --os:android --cpu:arm64 \
   -d:AndroidApiVersion=24 -d:AndroidNdk="$NDK" \
   --dynlibOverride:libSDL3.so \
   --passL:"-L$BUILD/sdl-android" --passL:-lSDL3 \
   --passL:-lm --passL:-llog --passL:-landroid --passL:-ldl \
   --nimcache:"$BUILD/nimcache" \
-  -o:"$BUILD/lib/arm64-v8a/libmain.so" android/main.nim
+  -o:"$BUILD/lib/arm64-v8a/libmain.so" "$MAIN_NIM"
+[ "$MAIN_NIM" != "$EXAMPLE_MAIN" ] && rm -f "$MAIN_NIM"
 "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -d \
   "$BUILD/lib/arm64-v8a/libmain.so" | grep -i NEEDED || true
 "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm" -D \
@@ -91,10 +102,10 @@ echo "== Packaging APK v$VERSION_NAME (code $VERSION_CODE) =="
   -storepass android -keypass android -keyalg RSA -keysize 2048 \
   -validity 10000 -dname "CN=Android Debug,O=Android,C=US" -noprompt
 "$BT/apksigner" sign --ks "$BUILD/debug.keystore" --ks-pass pass:android \
-  --key-pass pass:android --out "$BUILD/rayndl-example.apk" \
+  --key-pass pass:android --out "$BUILD/$OUTPUT_APK" \
   "$BUILD/app-aligned.apk"
-"$BT/apksigner" verify "$BUILD/rayndl-example.apk"
+"$BT/apksigner" verify "$BUILD/$OUTPUT_APK"
 mkdir -p "$HOME/workspace/your_files"
-cp "$BUILD/rayndl-example.apk" "$HOME/workspace/your_files/rayndl-example.apk"
-ls -lh "$HOME/workspace/your_files/rayndl-example.apk"
-echo "OK: rayndl-example.apk v$VERSION_NAME ready"
+cp "$BUILD/$OUTPUT_APK" "$HOME/workspace/your_files/$OUTPUT_APK"
+ls -lh "$HOME/workspace/your_files/$OUTPUT_APK"
+echo "OK: $OUTPUT_APK v$VERSION_NAME ready"
