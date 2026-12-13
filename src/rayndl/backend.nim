@@ -56,6 +56,7 @@ import std/[hashes, math, os, sequtils, strformat, tables]
 import sdl3 except Color, GamepadButton, GamepadAxis, Texture, BlendMode, PixelFormat
 import ./types
 import ./shaders
+import ./coreutils
 
 
 const
@@ -612,6 +613,7 @@ proc fatal*(step: string): bool =
   false
 
 proc openLog() =
+  traceLogFileHook = proc(msg: string) = logMsg(msg)
   when defined(android):
     let ext = getAndroidExternalStoragePath()
     if ext != nil:

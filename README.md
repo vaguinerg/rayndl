@@ -512,22 +512,35 @@ rayndl's own introductory examples live directly in `examples/`:
 `models_basic` and `shaders_basic`. `nimble examples` builds those.
 
 **Tech demo** (`examples/others/tech_demo.nim`): a rotating showcase
-of the performance work above — one scene per technique, 8 seconds
-each, looping: an instanced forest (thousands of trees in 2 draw
-calls), rlights with moving shadow-casting lights, thousands of
-transparent smoke billboards, a frustum-culled city with drawn/culled
-counters, GPU-skinned procedural creatures, a heavy 2D HUD, and
-dynamic render scale with mipmaps. An FPS governor starts at Ultra
-and steps quality down (fewer instances/particles/lights, lower
-render scale) whenever the frame rate falls below 60, stepping back
-up with sustained headroom and hysteresis against oscillation; the
-HUD shows the scene, technique, FPS, counters and current quality.
+of the performance work above — one scene per technique, 15 seconds
+each, looping: an instanced forest, rlights with moving
+shadow-casting lights, transparent smoke billboards, a
+frustum-culled city with drawn/culled counters, GPU-skinned
+procedural creatures, a heavy 2D HUD, and mipmapped checker
+spheres. It is a benchmark **by quantity with a fixed ceiling per
+scene** (3,000 trees = 6,000 instances, 4 shadow lights, 2,500
+smoke billboards, 1,600 buildings, 48 creatures, 3,000 2D
+elements, 240 spheres): each scene starts at 8% of its ceiling
+and ramps the quantity up every 0.75 s while the FPS stays at or
+above 58, stepping back (x0.8) whenever the FPS drops below 55.
+The HUD shows current count, ceiling, maximum reached (the
+benchmark result) and FPS; quantity is the only variable (no
+quality levels, no render scale, no MSAA — MSAA forced a
+full-screen multisample offscreen on mobile and an earlier
+full-blast version reset the Android GUI on a Galaxy A17, likely
+GPU memory/watchdog; starting low avoids allocating/drawing
+everything on the first frame, and the rlights shadow atlas is
+created lazily when its scene is first entered). Scene changes,
+ramp steps and a 5-second heartbeat go through `TraceLog`, which
+is also appended to rayndl's `log.txt` (on Android:
+`Android/data/<package>/files/log.txt`).
 SPACE/RIGHT/tap/click skips a scene. Everything is procedural, no
 external assets. Build and run it like any example
 (`nim c -d:release -o:build/examples/tech_demo
 examples/others/tech_demo.nim`), or as an Android APK with
 `EXAMPLE_MAIN=examples/others/tech_demo.nim
-OUTPUT_APK=rayndl-tech-demo.apk android/build.sh`.
+OUTPUT_APK=rayndl-tech-demo.apk VERSION_CODE=2 VERSION_NAME=1.1
+android/build.sh`.
 
 ## Lighting with rlights
 

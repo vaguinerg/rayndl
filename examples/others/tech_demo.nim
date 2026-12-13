@@ -1,17 +1,29 @@
 ## rayndl example - tech demo
 ##
 ## A rotating showcase of the performance work in rayndl: one scene
-## per technique, 8 seconds each, looping. Every scene is built to
+## per technique, 15 seconds each, looping. Every scene is built to
 ## be far heavier than the old CPU paths could afford (thousands of
 ## instances, shadow-casting lights, transparent smoke, a culled
-## city, GPU-skinned creatures, a heavy 2D HUD, dynamic render
-## scale with mipmaps).
+## city, GPU-skinned creatures, a heavy 2D HUD, mipmapped spheres).
 ##
-## An FPS governor watches the frame rate: below 60 FPS it steps
-## the quality down (fewer instances/particles/lights, lower
-## render scale), and with sustained headroom it steps back up,
-## with hysteresis so it does not oscillate. It starts at Ultra on
-## purpose; the governor is what holds 60.
+## This is a benchmark by QUANTITY with a fixed ceiling per
+## scene: every scene starts at 8% of its ceiling and ramps the
+## quantity up every 0.75 s while the FPS stays at or above 58,
+## stepping back (x0.8) whenever the FPS drops below 55. The
+## HUD shows the current count, the ceiling, the maximum
+## reached this scene and the FPS - that maximum is the
+## benchmark result. Quantity is the only variable: no quality
+## levels, no render scale. Starting low also means nothing huge
+## is allocated/drawn on the first frame (an earlier full-blast
+## version reset the Android GUI on a Galaxy A17, likely GPU
+## memory/watchdog). No MSAA (it forced a full-screen multisample
+## offscreen + resolve on mobile); fixed flags:
+## FLAG_DIRECT_SWAPCHAIN_HINT, FLAG_OPAQUE_NO_BLEND_HINT.
+##
+## Scene changes and a 5-second heartbeat are written with
+## TraceLog, which rayndl also appends to its log.txt (on Android:
+## Android/data/<package>/files/log.txt), so a crash report can
+## say exactly which scene and second it died in.
 ##
 ## Controls: SPACE / RIGHT / tap / click skips to the next scene.
 ## Everything is procedural; no external assets.
@@ -19,8 +31,7 @@
 ## Test hooks (environment, desktop): RAYNDL_TECH_DEMO_SCENE_SECONDS,
 ## RAYNDL_TECH_DEMO_START_SCENE, RAYNDL_TECH_DEMO_FRAMES (exit after
 ## N frames), RAYNDL_TECH_DEMO_SCREENSHOT_DIR (one PNG per scene),
-## RAYNDL_TECH_DEMO_QUALITY (fixed 0..4, governor off),
-## RAYNDL_TECH_DEMO_SELFTEST=1 (governor logic check, no window).
+## RAYNDL_TECH_DEMO_RAMP=full (start at the ceiling, screenshots).
 
 import std/[algorithm, math, os, strformat, strutils]
 import rayndl
@@ -35,79 +46,6 @@ proc rndRange(a, b: float32): float32 = a + rnd() * (b - a)
 proc fract(x: float32): float32 = x - floor(x)
 
 # ------------------------------------------------------------------
-# FPS governor: quality 0 (Low) .. 4 (Ultra), starts at Ultra.
-# Steps down fast when under 60, steps up slowly with headroom,
-# cooldown after every change (hysteresis, no oscillation).
-type Governor = object
-  quality: int
-  emaFps: float32
-  underTime: float32   # seconds spent below target
-  overTime: float32    # seconds spent with headroom
-  cooldown: float32
-  changes: int
-
-proc newGovernor(): Governor =
-  Governor(quality: 4, emaFps: 60)
-
-proc updateGovernor(g: var Governor, dt, fps: float32) =
-  if dt <= 0: return
-  # Frame-rate EMA (~0.5 s window) so single hitches do not count.
-  let a = min(1.0'f32, dt * 2.0'f32)
-  g.emaFps += (fps - g.emaFps) * a
-  g.cooldown = max(0.0'f32, g.cooldown - dt)
-  if g.emaFps < 57.0'f32:
-    g.underTime += dt
-    g.overTime = 0
-  elif g.emaFps >= 59.5'f32:
-    g.overTime += dt
-    g.underTime = 0
-  else:
-    g.underTime = 0
-    g.overTime = 0
-  if g.cooldown > 0: return
-  if g.underTime >= 0.6'f32 and g.quality > 0:
-    dec g.quality
-    inc g.changes
-    g.underTime = 0
-    g.cooldown = 1.5'f32
-  elif g.overTime >= 5.0'f32 and g.quality < 4:
-    inc g.quality
-    inc g.changes
-    g.overTime = 0
-    g.cooldown = 3.0'f32
-
-const QualityNames = ["Low", "Medium", "High", "Very High", "Ultra"]
-# Render scale per quality (scene 7 uses the dynamic governor).
-const QualityScale = [0.55'f32, 0.7, 0.85, 1.0, 1.0]
-
-proc governorSelfTest(): int =
-  ## Pure-logic check of the governor (no window/GPU needed).
-  var failures = 0
-  proc expect(cond: bool, name: string) =
-    if cond: echo "  ok: ", name
-    else:
-      inc failures
-      echo "  FAILED: ", name
-  var g = newGovernor()
-  expect(g.quality == 4, "starts at Ultra")
-  for i in 0 ..< 60: updateGovernor(g, 1.0'f32 / 30, 30) # 2 s @30
-  expect(g.quality < 4, "drops quality under 60 FPS")
-  let dropped = g.quality
-  for i in 0 ..< 60 * 20: updateGovernor(g, 1.0'f32 / 30, 30)
-  expect(g.quality == 0, "bottoms out at Low, never below")
-  for i in 0 ..< 60 * 30: updateGovernor(g, 1.0'f32 / 60, 60)
-  expect(g.quality > dropped, "climbs back with headroom")
-  var g2 = newGovernor()
-  for i in 0 ..< 60 * 10: updateGovernor(g2, 1.0'f32 / 60, 60)
-  expect(g2.quality == 4 and g2.changes == 0,
-         "no oscillation at a steady 60 FPS")
-  var g3 = newGovernor()
-  for i in 0 ..< 10: updateGovernor(g3, 1.0'f32 / 60, 5) # hitch
-  expect(g3.quality == 4, "brief hitch does not drop quality")
-  echo "governor selftest: ", (if failures == 0: "PASS" else: "FAIL")
-  failures
-
-# ------------------------------------------------------------------
 const SceneCount = 7
 const SceneNames = [
   "Instanced Forest",
@@ -116,7 +54,7 @@ const SceneNames = [
   "Frustum-Culled City",
   "GPU-Skinned Creatures",
   "Heavy 2D HUD",
-  "Dynamic Render Scale + Mipmaps"]
+  "Mipmapped Spheres"]
 const SceneTech = [
   "DrawMeshInstanced: thousands of trees, 2 draw calls",
   "rlights: moving shadow-casting lights, static GPU geometry",
@@ -124,24 +62,36 @@ const SceneTech = [
   "rlEnableFrustumCulling: off-screen buildings skipped",
   "GPU skinning: bone matrices only, no CPU vertex deformation",
   "lean indexed 2D batch: thousands of shapes and texts",
-  "SetDynamicRenderScale(60) + GenTextureMipmaps"]
+  "GenTextureMipmaps: checker spheres near and far, scale 1.0"]
 
-# Per-quality counts [Low .. Ultra]
-const TreeCount    = [800, 1500, 2500, 4000, 6000]
-const LightCount   = [2, 3, 4, 5, 6]
-const SmokeCount   = [600, 1200, 2200, 3500, 5000]
-const BuildingGrid = [24, 32, 40, 48, 56] # grid side, squared
-const CreatureCount = [12, 24, 40, 64, 96]
-const HudCount     = [800, 1600, 2800, 4200, 6000]
-const ScaleSpheres = [60, 120, 220, 360, 520]
+# Fixed quantity ceiling per scene. The ramp starts at 8% of
+# the ceiling and climbs in steps while the FPS allows, so
+# nothing huge is allocated/drawn on the first frame: an
+# earlier full-blast version (6000 trees, 6 shadow lights,
+# 5000 billboards, 3136 buildings, 96 creatures, 6000 2D
+# elements, MSAA 4x, all on frame one) reset the Android GUI
+# on a Galaxy A17, likely GPU memory/watchdog. Ceilings are
+# sized for that class of device (Mali-G68, shared memory).
+const MaxCounts = [3000, 4, 2500, 1600, 48, 3000, 240]
+  # trees, lights, smoke, buildings, creatures, 2D elements, spheres
+const RampStartFraction = 0.08'f32 # start at 8% of the ceiling
+const RampStepSecs  = 0.75'f32
+const RampUpFactor  = 1.25'f32 # per step while FPS >= 58
+const RampDownFactor = 0.8'f32 # per step while FPS < 55
 
 type Demo = object
   scene: int
   sceneTime: float32
   sceneSeconds: float32
-  gov: Governor
-  fixedQuality: int # -1 = governor active
   counterText: string
+  totalFrames: int
+  lastHeartbeat: float32
+  qty: float32         # current quantity, capped at the ceiling
+  rampTimer: float32
+  rampBoost: bool      # test hook: start at the ceiling
+  fpsEma: float32
+  curCount: int        # quantity drawn this frame
+  maxReached: int      # max quantity reached this scene
   # shared assets
   ground: Model
   trunkMesh, foliageMesh: Mesh
@@ -150,17 +100,17 @@ type Demo = object
   smokeTex: Texture2D
   buildingModel: Model
   buildings: seq[tuple[pos: Vector3, scale: float32, tint: Color]]
+  creatureBase: Model
   creatures: seq[Model]
   creatureAnim: ModelAnimation
   checkerTex: Texture2D
-  scaleSpheres: seq[Vector3]
+  spheres: seq[Vector3]
+  trunkMat, leafMat, checkerGroundMat, checkerSphereMat: Material
+  creatureTints: seq[Color]
   rlgCtx: RLG_Context
   shotDir: string
   shotTaken: bool
   smokeOrder: seq[tuple[dist: float32, idx: int]]
-
-proc quality(d: Demo): int =
-  if d.fixedQuality >= 0: d.fixedQuality else: d.gov.quality
 
 proc orbitCamera(radius, height, speed, t: float32,
                  targetY: float32 = 0): Camera3D =
@@ -168,6 +118,37 @@ proc orbitCamera(radius, height, speed, t: float32,
   Camera3D(position: vec3(sin(a) * radius, height, cos(a) * radius),
            target: vec3(0, targetY, 0), up: vec3(0, 1, 0),
            fovy: 50, projection: CAMERA_PERSPECTIVE.ord)
+
+proc ceiling(d: Demo): int = MaxCounts[d.scene]
+
+proc rampCount(d: var Demo, minimum: int = 1): int =
+  ## Current quantity, never above the scene ceiling; tracks
+  ## the maximum reached.
+  result = clamp(int(d.qty), minimum, d.ceiling)
+  d.curCount = result
+  if result > d.maxReached: d.maxReached = result
+
+proc updateRamp(d: var Demo, dt: float32) =
+  ## Quantity ramp with ceiling: start at 8% of the ceiling,
+  ## step up every 0.75 s while FPS >= 58, step back (x0.8)
+  ## while FPS < 55. The band between holds the quantity.
+  if dt <= 0: return
+  let fps = 1.0'f32 / dt
+  d.fpsEma = if d.fpsEma <= 0: fps
+             else: d.fpsEma * 0.92'f32 + fps * 0.08'f32
+  d.rampTimer += dt
+  if d.rampTimer < RampStepSecs: return
+  d.rampTimer = 0
+  let cap = d.ceiling.float32
+  if d.fpsEma >= 58.0'f32 and d.qty < cap:
+    d.qty = min(cap, max(d.qty * RampUpFactor, d.qty + 1))
+    TraceLog(LOG_INFO, "tech demo: ramp up qty %i/%i (ema %i FPS)",
+             $int(d.qty), $d.ceiling, $int(d.fpsEma))
+  elif d.fpsEma < 55.0'f32:
+    let floorQty = max(1.0'f32, cap * RampStartFraction)
+    d.qty = max(floorQty, d.qty * RampDownFactor)
+    TraceLog(LOG_INFO, "tech demo: ramp down qty %i/%i (ema %i FPS)",
+             $int(d.qty), $d.ceiling, $int(d.fpsEma))
 
 # ------------------------------------------------------------- assets
 proc makeSmokeTexture(): Texture2D =
@@ -259,30 +240,11 @@ proc buildAssets(d: var Demo) =
   UploadMesh(d.trunkMesh, false)
   d.foliageMesh = GenMeshCone(1.1, 3.4, 8)
   UploadMesh(d.foliageMesh, false)
-  let maxTrees = TreeCount[^1]
-  for i in 0 ..< maxTrees:
-    let x = rndRange(-95, 95); let z = rndRange(-95, 95)
-    let s = rndRange(0.8, 2.1)
-    let rot = MatrixRotateY(rndRange(0, 6.28))
-    d.treeTrunks.add MatrixMultiply(rot, MatrixMultiply(
-      MatrixScale(s, s, s), MatrixTranslate(x, 0.8 * s, z)))
-    d.treeTops.add MatrixMultiply(rot, MatrixMultiply(
-      MatrixScale(s, s, s), MatrixTranslate(x, (1.6 + 1.7) * s, z)))
   d.knotModel = LoadModelFromMesh(GenMeshKnot(1.1, 0.45, 96, 24))
   d.sphereModel = LoadModelFromMesh(GenMeshSphere(1.0, 24, 32))
   d.cubeModel = LoadModelFromMesh(GenMeshCube(1.6, 1.6, 1.6))
   d.smokeTex = makeSmokeTexture()
   d.buildingModel = LoadModelFromMesh(GenMeshCube(1, 1, 1))
-  let side = BuildingGrid[^1]
-  for gx in 0 ..< side:
-    for gz in 0 ..< side:
-      let h = rndRange(2, 16)
-      d.buildings.add (
-        pos: vec3((gx - side div 2).float32 * 7, h / 2,
-                  (gz - side div 2).float32 * 7),
-        scale: h,
-        tint: color(int(rndRange(90, 230)), int(rndRange(90, 220)),
-                    int(rndRange(120, 255)), 255))
   # Creatures: copies of one skinned model, each with its own bone
   # matrices (phase offset), sharing the uploaded static buffers.
   var base = LoadModelFromMesh(makeCreatureMesh())
@@ -295,60 +257,95 @@ proc buildAssets(d: var Demo) =
       rotation: QuaternionFromAxisAngle(vec3(0, 0, 1), 0),
       scale: vec3(1, 1, 1))
   d.creatureAnim = makeCreatureAnim()
-  let palette = [color(255, 140, 60, 255), color(80, 200, 255, 255),
-                 color(180, 255, 120, 255), color(255, 110, 190, 255),
-                 color(255, 220, 90, 255)]
-  for i in 0 ..< CreatureCount[^1]:
-    var m = base
-    m.materials[0].maps[MATERIAL_MAP_DIFFUSE.ord].color =
-      palette[i mod palette.len]
-    d.creatures.add m
+  d.creatureBase = base
   d.checkerTex = makeCheckerTexture()
-  for i in 0 ..< ScaleSpheres[^1]:
-    d.scaleSpheres.add vec3(rndRange(-45, 45), rndRange(1, 9),
-                            rndRange(-70, 25))
-  d.rlgCtx = RLG_CreateContext()
-  RLG_SetContext(d.rlgCtx)
-  RLG_SetAmbientColor(color(96, 102, 124, 255))
-  let lightColors = [color(255, 90, 70, 255), color(80, 200, 255, 255),
-                     color(255, 210, 80, 255), color(150, 255, 140, 255),
-                     color(255, 120, 230, 255), color(140, 160, 255, 255)]
-  for i in 0 ..< 6:
-    RLG_UseLight(i, true)
-    RLG_SetLightType(i, RLG_OMNILIGHT)
-    RLG_EnableShadow(i, 1024)
-    RLG_SetLightColor(i, lightColors[i])
-    RLG_SetLightValue(i, RLG_LIGHT_ENERGY, 3.6)
-    RLG_SetLightTarget(i, 0, 0, 0)
+  # rlights context (shadow atlas) is created lazily on first
+  # entering the lights scene, not at startup.
+  # Materials are created once here, never per frame.
+  d.trunkMat = LoadMaterialDefault()
+  d.trunkMat.maps[MATERIAL_MAP_DIFFUSE.ord].color =
+    color(110, 74, 44, 255)
+  d.leafMat = LoadMaterialDefault()
+  d.leafMat.maps[MATERIAL_MAP_DIFFUSE.ord].color =
+    color(34, 150, 62, 255)
+  d.checkerGroundMat = LoadMaterialDefault()
+  d.checkerGroundMat.maps[MATERIAL_MAP_DIFFUSE.ord].texture =
+    d.checkerTex
+  d.checkerGroundMat.maps[MATERIAL_MAP_DIFFUSE.ord].color = WHITE
+  d.checkerSphereMat = LoadMaterialDefault()
+  d.checkerSphereMat.maps[MATERIAL_MAP_DIFFUSE.ord].texture =
+    d.checkerTex
+  d.checkerSphereMat.maps[MATERIAL_MAP_DIFFUSE.ord].color =
+    color(255, 190, 120, 255)
+
+# ------------------------------------------- incremental growth
+# Scene data grows on demand as the ramp climbs toward the
+# ceiling (seq.add is amortized); nothing for the full ceiling
+# is allocated up front.
+proc ensureTrees(d: var Demo, n: int): int =
+  result = n
+  while d.treeTrunks.len < n:
+    let x = rndRange(-95, 95); let z = rndRange(-95, 95)
+    let s = rndRange(0.8, 2.1)
+    let rot = MatrixRotateY(rndRange(0, 6.28))
+    d.treeTrunks.add MatrixMultiply(rot, MatrixMultiply(
+      MatrixScale(s, s, s), MatrixTranslate(x, 0.8 * s, z)))
+    d.treeTops.add MatrixMultiply(rot, MatrixMultiply(
+      MatrixScale(s, s, s), MatrixTranslate(x, (1.6 + 1.7) * s, z)))
+
+proc ensureBuildings(d: var Demo, n: int): int =
+  result = n
+  while d.buildings.len < n:
+    let i = d.buildings.len
+    let fi = i.float32
+    # Golden-angle spiral, denser near the center.
+    let r = 4.6'f32 * sqrt(fi + 1)
+    let a = fi * 2.39996'f32
+    let h = 2.0'f32 + fract(fi * 0.754877'f32) * 14.0'f32
+    d.buildings.add (
+      pos: vec3(sin(a) * r, h / 2, cos(a) * r),
+      scale: h,
+      tint: color(int(90 + 140 * fract(fi * 0.318'f32)),
+                  int(90 + 130 * fract(fi * 0.531'f32)),
+                  int(120 + 135 * fract(fi * 0.731'f32)), 255))
+
+proc ensureCreatures(d: var Demo, n: int): int =
+  result = n
+  const palette = [color(255, 140, 60, 255), color(80, 200, 255, 255),
+                   color(180, 255, 120, 255), color(255, 110, 190, 255),
+                   color(255, 220, 90, 255)]
+  while d.creatures.len < n:
+    d.creatureTints.add palette[d.creatures.len mod palette.len]
+    d.creatures.add d.creatureBase
+
+proc ensureSpheres(d: var Demo, n: int): int =
+  result = n
+  while d.spheres.len < n:
+    let fi = d.spheres.len.float32
+    d.spheres.add vec3(rndRange(-45, 45), rndRange(1, 9),
+                       25.0'f32 - fract(fi * 0.618034'f32) * 95.0'f32)
 
 # ------------------------------------------------------------- scenes
 proc sceneForest(d: var Demo, t: float32) =
-  let q = d.quality
-  let n = TreeCount[q]
+  let n = d.ensureTrees(d.rampCount())
   let cam = orbitCamera(70, 26, 0.07, t, 4)
   BeginMode3D(cam)
   DrawModel(d.ground, vec3(0, 0, 0), 1, color(46, 110, 52, 255))
-  var trunkMat = LoadMaterialDefault()
-  trunkMat.maps[MATERIAL_MAP_DIFFUSE.ord].color =
-    color(110, 74, 44, 255)
-  var leafMat = LoadMaterialDefault()
-  leafMat.maps[MATERIAL_MAP_DIFFUSE.ord].color =
-    color(34, 150, 62, 255)
-  DrawMeshInstanced(d.trunkMesh, trunkMat, d.treeTrunks[0 ..< n])
-  DrawMeshInstanced(d.foliageMesh, leafMat, d.treeTops[0 ..< n])
+  DrawMeshInstanced(d.trunkMesh, d.trunkMat, d.treeTrunks, n)
+  DrawMeshInstanced(d.foliageMesh, d.leafMat, d.treeTops, n)
   EndMode3D()
-  d.counterText = fmt"{n} trees = {n * 2} instances, 2 draw calls"
+  d.counterText = fmt"{n}/{MaxCounts[0]} trees = {n * 2} instances " &
+                  fmt"(max {d.maxReached} trees), 2 draw calls"
 
 proc lightSceneObjects(d: var Demo, castShader: Shader,
                        casting: bool) =
   ## Shared by the shadow cast and the lit draw.
-  let q = d.quality
   if casting:
     RLG_CastModel(castShader, d.ground, vec3(0, -1.6, 0), 1)
   else:
     RLG_DrawModel(d.ground, vec3(0, -1.6, 0), 1,
                   color(120, 125, 140, 255))
-  let rings = 3 + q # heavier static geometry at higher quality
+  let rings = 6 # fixed heavy static geometry
   for ring in 0 ..< rings:
     let radius = 5.0'f32 + ring.float32 * 5.0'f32
     let count = 6 + ring * 4
@@ -368,12 +365,28 @@ proc lightSceneObjects(d: var Demo, castShader: Shader,
   else:
     RLG_DrawModel(d.knotModel, vec3(0, 3.2, 0), 2.2, WHITE)
 
+proc ensureRlights(d: var Demo) =
+  if d.rlgCtx != nil: return
+  TraceLog(LOG_INFO, "tech demo: creating rlights context")
+  d.rlgCtx = RLG_CreateContext()
+  RLG_SetContext(d.rlgCtx)
+  RLG_SetAmbientColor(color(96, 102, 124, 255))
+  let lightColors = [color(255, 90, 70, 255), color(80, 200, 255, 255),
+                     color(255, 210, 80, 255), color(150, 255, 140, 255)]
+  for i in 0 ..< MaxCounts[1]:
+    RLG_UseLight(i, true)
+    RLG_SetLightType(i, RLG_OMNILIGHT)
+    RLG_EnableShadow(i, 1024)
+    RLG_SetLightColor(i, lightColors[i mod lightColors.len])
+    RLG_SetLightValue(i, RLG_LIGHT_ENERGY, 3.6)
+    RLG_SetLightTarget(i, 0, 0, 0)
+
 proc sceneLights(d: var Demo, t: float32) =
-  let q = d.quality
-  let lights = LightCount[q]
+  d.ensureRlights()
+  let lights = d.rampCount()
   let cam = orbitCamera(30, 15, 0.11, t, 1)
   RLG_SetViewPositionV(cam.position)
-  for i in 0 ..< 6:
+  for i in 0 ..< MaxCounts[1]:
     RLG_UseLight(i, i < lights)
     if i < lights:
       let a = t * (0.35'f32 + i.float32 * 0.09'f32) +
@@ -393,12 +406,11 @@ proc sceneLights(d: var Demo, t: float32) =
                RLG_GetLightColor(i))
   d.lightSceneObjects(Shader(), false)
   EndMode3D()
-  d.counterText = fmt"{lights} shadow-casting lights, " &
-                  fmt"{(3 + q) * 14} heavy static models"
+  d.counterText = fmt"{lights}/{MaxCounts[1]} shadow lights " &
+                  fmt"(max {d.maxReached}), 98 models"
 
 proc sceneSmoke(d: var Demo, t: float32) =
-  let q = d.quality
-  let n = SmokeCount[q]
+  let n = d.rampCount()
   let cam = orbitCamera(52, 18, 0.06, t + 14.0, 7)
   BeginMode3D(cam)
   DrawModel(d.ground, vec3(0, 0, 0), 1, color(52, 56, 68, 255))
@@ -406,7 +418,7 @@ proc sceneSmoke(d: var Demo, t: float32) =
     DrawCube(vec3((i - 2).float32 * 9, 2.5, 0), 4, 5, 4,
              color(90, 96, 112, 255))
   # Deterministic particle field: position is a pure function of
-  # (index, time), so quality changes just draw fewer of them.
+  # (index, time); the count is fixed.
   # Drawn back-to-front so transparent puffs blend correctly.
   d.smokeOrder.setLen(0)
   for i in 0 ..< n:
@@ -446,35 +458,28 @@ proc sceneSmoke(d: var Demo, t: float32) =
                      h1 * 360.0'f32 + t * 12.0'f32,
                      color(208, 214, 226, alpha))
   EndMode3D()
-  d.counterText = fmt"{n} transparent smoke billboards"
+  d.counterText = fmt"{n}/{MaxCounts[2]} smoke billboards (max {d.maxReached})"
 
 proc sceneCity(d: var Demo, t: float32) =
-  let q = d.quality
-  let side = BuildingGrid[q]
-  let total = side * side
+  let n = d.ensureBuildings(d.rampCount())
   let cam = orbitCamera(58, 30, 0.16, t, 4)
   resetFrustumCullingStats()
   BeginMode3D(cam)
   DrawModel(d.ground, vec3(0, -0.05, 0), 1, color(44, 48, 58, 255))
-  # Buildings are stored on the Ultra grid; draw the centered
-  # sub-grid for this quality level.
-  let ultraSide = BuildingGrid[^1]
-  let off = (ultraSide - side) div 2
-  for gx in 0 ..< side:
-    for gz in 0 ..< side:
-      let b = d.buildings[(gx + off) * ultraSide + (gz + off)]
-      var m = d.buildingModel
-      m.materials[0].maps[MATERIAL_MAP_DIFFUSE.ord].color = b.tint
-      DrawModelEx(m, b.pos, vec3(0, 1, 0), 0,
-                    vec3(4.2, b.scale, 4.2), WHITE)
+  # Tint goes through DrawModelEx: no per-building model/material
+  # copies per frame.
+  for i in 0 ..< n:
+    let b = d.buildings[i]
+    DrawModelEx(d.buildingModel, b.pos, vec3(0, 1, 0), 0,
+                  vec3(4.2, b.scale, 4.2), b.tint)
   EndMode3D()
   let stats = frustumCullingStats()
-  d.counterText = fmt"{total} buildings: {stats.tested - stats.culled} " &
-                  fmt"drawn, {stats.culled} culled off-screen"
+  d.counterText = fmt"{n}/{MaxCounts[3]} buildings (max {d.maxReached}): " &
+                  fmt"{stats.tested - stats.culled} drawn, " &
+                  fmt"{stats.culled} culled off-screen"
 
 proc sceneCreatures(d: var Demo, t: float32) =
-  let q = d.quality
-  let n = CreatureCount[q]
+  let n = d.ensureCreatures(d.rampCount())
   let cam = orbitCamera(30, 11, 0.09, t, 3)
   BeginMode3D(cam)
   DrawModel(d.ground, vec3(0, -3.4, 0), 1, color(24, 70, 96, 255))
@@ -488,13 +493,13 @@ proc sceneCreatures(d: var Demo, t: float32) =
                    cos(a + t * 0.12'f32) * r)
     UpdateModelAnimation(d.creatures[i], d.creatureAnim,
                          (frame + i * 7) mod 60)
-    DrawModel(d.creatures[i], pos, 0.85, WHITE)
+    DrawModel(d.creatures[i], pos, 0.85, d.creatureTints[i])
   EndMode3D()
-  d.counterText = fmt"{n} GPU-skinned creatures, 8 bones each"
+  d.counterText = fmt"{n}/{MaxCounts[4]} GPU-skinned creatures " &
+                  fmt"(max {d.maxReached}), 8 bones each"
 
 proc sceneHud(d: var Demo, t: float32) =
-  let q = d.quality
-  let n = HudCount[q]
+  let n = d.rampCount()
   let w = GetScreenWidth(); let h = GetScreenHeight()
   ClearBackground(color(16, 18, 28, 255))
   for i in 0 ..< n:
@@ -510,51 +515,46 @@ proc sceneHud(d: var Demo, t: float32) =
     of 1: DrawCircle(int(x), int(y), 9, c)
     of 2: DrawText("rayndl", int(x), int(y), 16, c)
     else: DrawRectangleLines(int(x), int(y), 30, 18, c)
-  d.counterText = fmt"{n} 2D shapes/texts per frame"
+  d.counterText = fmt"{n}/{MaxCounts[5]} 2D shapes/texts per frame " &
+                  fmt"(max {d.maxReached})"
 
-proc sceneScale(d: var Demo, t: float32) =
-  let q = d.quality
-  let n = ScaleSpheres[q]
+proc sceneMipmaps(d: var Demo, t: float32) =
+  let n = d.ensureSpheres(d.rampCount())
   let cam = Camera3D(position: vec3(sin(t * 0.1'f32) * 16, 7, 34),
                      target: vec3(0, 2, -30), up: vec3(0, 1, 0),
                      fovy: 55, projection: CAMERA_PERSPECTIVE.ord)
   BeginMode3D(cam)
-  var groundMat = LoadMaterialDefault()
-  groundMat.maps[MATERIAL_MAP_DIFFUSE.ord].texture = d.checkerTex
-  groundMat.maps[MATERIAL_MAP_DIFFUSE.ord].color = WHITE
-  DrawMesh(d.ground.meshes[0], groundMat,
+  DrawMesh(d.ground.meshes[0], d.checkerGroundMat,
            MatrixTranslate(0, 0, -60))
-  var sphereMat = LoadMaterialDefault()
-  sphereMat.maps[MATERIAL_MAP_DIFFUSE.ord].texture = d.checkerTex
-  sphereMat.maps[MATERIAL_MAP_DIFFUSE.ord].color =
-    color(255, 190, 120, 255)
   for i in 0 ..< n:
-    let p = d.scaleSpheres[i]
-    DrawMesh(d.sphereModel.meshes[0], sphereMat,
+    let p = d.spheres[i]
+    DrawMesh(d.sphereModel.meshes[0], d.checkerSphereMat,
              MatrixMultiply(MatrixScale(1.6, 1.6, 1.6),
                             MatrixTranslate(p.x, p.y +
                               sin(t * 1.3'f32 + i.float32) * 0.5'f32,
                               p.z)))
   EndMode3D()
-  d.counterText = fmt"{n} mipmapped spheres, render scale " &
-                  fmt"{GetRenderScale():.2f} (dynamic, target 60)"
+  d.counterText = fmt"{n}/{MaxCounts[6]} mipmapped spheres " &
+                  fmt"(max {d.maxReached}), render scale 1.00"
 
 # ---------------------------------------------------------- scene flow
 proc enterScene(d: var Demo, scene: int) =
   d.scene = scene
   d.sceneTime = 0
   d.shotTaken = false
-  # Per-scene library switches; everything else stays default.
+  d.lastHeartbeat = 0
+  d.qty = MaxCounts[scene].float32 *
+          (if d.rampBoost: 1.0'f32 else: RampStartFraction)
+  d.rampTimer = 0
+  d.fpsEma = 0
+  d.curCount = 0
+  d.maxReached = 0
+  # The only per-scene library switch; everything else is fixed.
   if scene == 3: rlEnableFrustumCulling()
   else: rlDisableFrustumCulling()
-  if scene == 6:
-    SetDynamicRenderScale(60, 0.5)
-  else:
-    SetRenderScale(QualityScale[d.quality])
-
-proc applyQualityScale(d: Demo) =
-  if d.scene != 6:
-    SetRenderScale(QualityScale[d.quality])
+  TraceLog(LOG_INFO, "tech demo: scene %i/%i %s at t=%.1fs frame %i",
+           $(scene + 1), $SceneCount, SceneNames[scene],
+           formatFloat(GetTime(), ffDecimal, 1), $d.totalFrames)
 
 proc drawHud(d: Demo) =
   let w = GetScreenWidth()
@@ -563,13 +563,11 @@ proc drawHud(d: Demo) =
            SceneNames[d.scene], 16, 10, 30, RAYWHITE)
   DrawText(SceneTech[d.scene], 16, 46, 20, color(160, 200, 255, 255))
   let fps = GetFPS()
-  let fpsColor = if fps >= 58: color(120, 255, 140, 255)
+  let fpsColor = if fps >= 60: color(120, 255, 140, 255)
                  elif fps >= 45: color(255, 220, 110, 255)
                  else: color(255, 120, 110, 255)
   DrawText(fmt"{fps} FPS", w - 170, 10, 34, fpsColor)
-  DrawText(fmt"quality: {QualityNames[d.quality]}" &
-           (if d.fixedQuality >= 0: " (fixed)" else: " (governor)"),
-           w - 330, 50, 20, RAYWHITE)
+  DrawText("quantity ramp - no MSAA", w - 330, 50, 20, RAYWHITE)
   DrawRectangle(0, GetScreenHeight() - 40, w, 40,
                 color(8, 10, 16, 205))
   DrawText(d.counterText, 16, GetScreenHeight() - 32, 22,
@@ -580,40 +578,44 @@ proc drawHud(d: Demo) =
                 color(90, 200, 255, 255))
 
 proc run() =
-  if getEnv("RAYNDL_TECH_DEMO_SELFTEST") == "1":
-    quit(governorSelfTest())
-  SetConfigFlags(FLAG_MSAA_4X_HINT.ord.uint32 or
-                 FLAG_DIRECT_SWAPCHAIN_HINT.ord.uint32 or
+  # No MSAA: on mobile it forces a full-screen multisample
+  # offscreen + resolve (large GPU memory, and it disables the
+  # direct-swapchain path).
+  SetConfigFlags(FLAG_DIRECT_SWAPCHAIN_HINT.ord.uint32 or
                  FLAG_OPAQUE_NO_BLEND_HINT.ord.uint32)
   InitWindow(1280, 720, "rayndl tech demo")
-  var d = Demo(gov: newGovernor(), fixedQuality: -1,
-               sceneSeconds: 8.0'f32)
+  var d = Demo(sceneSeconds: 15.0'f32)
   let secs = getEnv("RAYNDL_TECH_DEMO_SCENE_SECONDS")
   if secs.len > 0: d.sceneSeconds = max(0.2'f32, parseFloat(secs).float32)
-  let qual = getEnv("RAYNDL_TECH_DEMO_QUALITY")
-  if qual.len > 0: d.fixedQuality = clamp(parseInt(qual), 0, 4)
+  d.rampBoost = getEnv("RAYNDL_TECH_DEMO_RAMP") == "full"
   d.shotDir = getEnv("RAYNDL_TECH_DEMO_SCREENSHOT_DIR")
   if d.shotDir.len > 0: createDir(d.shotDir)
   let maxFrames = block:
     let v = getEnv("RAYNDL_TECH_DEMO_FRAMES")
     if v.len > 0: parseInt(v) else: 0
+  TraceLog(LOG_INFO, "tech demo: building assets")
   d.buildAssets()
+  TraceLog(LOG_INFO, "tech demo: assets ready")
   let startScene = block:
     let v = getEnv("RAYNDL_TECH_DEMO_START_SCENE")
     if v.len > 0: clamp(parseInt(v), 0, SceneCount - 1) else: 0
   d.enterScene(startScene)
-  SetTargetFPS(0) # uncapped: the governor + vsync hold the pace
+  SetTargetFPS(0) # uncapped: benchmark measures raw FPS
   var frames = 0
-  var lastQuality = d.quality
   while not WindowShouldClose():
     let dt = GetFrameTime()
     let t = GetTime().float32
-    if d.fixedQuality < 0 and dt > 0:
-      updateGovernor(d.gov, dt, 1.0'f32 / dt)
-      if d.quality != lastQuality:
-        lastQuality = d.quality
-        d.applyQualityScale()
     d.sceneTime += dt
+    d.totalFrames = frames
+    d.updateRamp(dt)
+    if d.sceneTime - d.lastHeartbeat >= 5.0'f32:
+      d.lastHeartbeat = d.sceneTime
+      TraceLog(LOG_INFO,
+        "tech demo: scene %i %s, %.1fs in scene, qty %i/%i " &
+        "(max %i), %i FPS, frame %i",
+        $(d.scene + 1), SceneNames[d.scene],
+        formatFloat(d.sceneTime, ffDecimal, 1), $d.curCount,
+        $d.ceiling, $d.maxReached, $GetFPS(), $frames)
     let skip = IsKeyPressed(KEY_SPACE) or IsKeyPressed(KEY_RIGHT) or
                IsMouseButtonPressed(MOUSE_BUTTON_LEFT.ord) or
                GetTouchPointCount() > 0 and d.sceneTime > 0.4'f32
@@ -634,7 +636,7 @@ proc run() =
     of 5:
       d.sceneHud(t) # clears itself
     else:
-      ClearBackground(color(120, 180, 235, 255)); d.sceneScale(t)
+      ClearBackground(color(120, 180, 235, 255)); d.sceneMipmaps(t)
     d.drawHud()
     if d.shotDir.len > 0 and not d.shotTaken and
        d.sceneTime > min(1.0'f32, d.sceneSeconds * 0.5'f32):
@@ -644,7 +646,7 @@ proc run() =
     EndDrawing()
     inc frames
     if maxFrames > 0 and frames >= maxFrames: break
-  RLG_DestroyContext(d.rlgCtx)
+  if d.rlgCtx != nil: RLG_DestroyContext(d.rlgCtx)
   CloseWindow()
 
 rayndlMain: run()

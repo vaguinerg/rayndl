@@ -304,6 +304,13 @@ check(captured[0].level == LOG_INFO.ord and
       captured[0].text == "value 42 and text", "TraceLog formatting")
 check(captured[1].text == "100% sure", "TraceLog %% escape")
 SetTraceLogCallback(nil)
+# Backend log.txt hook: TraceLog also reaches the file writer.
+var fileLines: seq[string] = @[]
+traceLogFileHook = proc(msg: string) = fileLines.add msg
+TraceLog(LOG_WARNING, "to file %i", 7)
+check(fileLines.len == 1 and fileLines[0] == "WARNING: to file 7",
+      "TraceLog reaches log file hook")
+traceLogFileHook = nil
 SetTraceLogLevel(LOG_WARNING)
 
 # ------------------------------------------------------------- automation

@@ -82,6 +82,11 @@ type
 var
   traceLogLevel = LOG_INFO.ord
   traceLogCallback: TraceLogCallback
+  traceLogFileHook*: proc(msg: string) {.closure.}
+    ## Internal: backend registers its log.txt writer here so
+    ## TraceLog messages also land in the app log file (on
+    ## Android: Android/data/<package>/files/log.txt), not only
+    ## on stdout/logcat. Set by InitWindow; nil before that.
 
 proc SetTraceLogLevel*(logLevel: int) =
   ## Set the current threshold (minimum) log level.
@@ -128,6 +133,9 @@ proc TraceLog*(logLevel: int, text: string,
   ## Show trace log messages (LOG_DEBUG, LOG_INFO, LOG_WARNING,
   ## LOG_ERROR...). Extra arguments fill printf-style % placeholders.
   ## Messages below the SetTraceLogLevel() threshold are dropped.
+  ## After InitWindow, messages are also appended to rayndl's
+  ## log.txt (see traceLogFileHook), so they survive a crash on
+  ## Android where stdout is not visible to the user.
   ## LOG_FATAL prints and exits with failure, as in raylib (unless a
   ## custom callback is set, mirroring raylib's early return).
   if logLevel < traceLogLevel: return
@@ -144,6 +152,8 @@ proc TraceLog*(logLevel: int, text: string,
     of LOG_FATAL.ord: "FATAL: "
     else: ""
   echo prefix & msg
+  if traceLogFileHook != nil:
+    traceLogFileHook(prefix & msg)
   if logLevel == LOG_FATAL.ord:
     quit(QuitFailure)
 
@@ -1038,6 +1048,7 @@ const automationEventTypeNames: array[24, string] = [
   "ACTION_SETTARGETFPS"]
 
 proc automationEventTypeName*(eventType: int): string =
+  ## Name of an automation event type, for display in event lists
   if eventType >= 0 and eventType < automationEventTypeNames.len:
     automationEventTypeNames[eventType]
   else:
@@ -1150,6 +1161,7 @@ proc StopAutomationEventRecording*() =
   automationRecording = false
 
 proc IsAutomationEventRecording*(): bool =
+  ## Check whether automation event recording is active
   automationRecording
 
 proc automationFrameTick*() =
