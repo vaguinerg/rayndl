@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Build every example (raylib translations, the rlights translations in
-# examples/rlights/ + rayndl's own) into build/examples/.
-# Usage: tools/build_examples.sh [category]   (e.g. rlights, models, core)
+# Build every example (raylib translations + rayndl's own) into
+# build/examples/.
+# Usage: tools/build_examples.sh [category]   (e.g. models, core)
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 NIM="${NIM:-nim}"

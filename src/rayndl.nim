@@ -32,7 +32,6 @@ import rayndl/models
 import rayndl/customshaders
 import rayndl/vr
 import rayndl/rlgl
-import rayndl/rlights
 import rayndl/raygui
 import rayndl/reasings
 import rayndl/mobile
@@ -40,7 +39,7 @@ import rayndl/culling
 
 export types, window, input, shapes, textures, text, camera3d
 export raymath, coreutils, audio, images, textutils, models
-export customshaders, vr, rlgl, rlights, raygui, reasings, mobile
+export customshaders, vr, rlgl, raygui, reasings, mobile
 export culling
 # gestures is re-exported through input (export gestures there)
 

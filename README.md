@@ -79,24 +79,23 @@ optimizations came out of profiling on a Galaxy A17 (Mali-G68,
   to +Y, and a zero normal shades ambient-only, matching the CPU
   path; normals are stored normalized in 1/127 steps, which is
   invisible in the fixed-light shading.
-  Custom/material shaders (`BeginShaderMode`, `material.shaderId`,
-  including rlights' model and shadow-depth shaders) draw from
-  the same buffers: a fragment-only shader uses a passthrough
+  Custom/material shaders (`BeginShaderMode`, `material.shaderId`)
+  draw from the same buffers: a fragment-only shader uses a passthrough
   static vertex shader (raw vertex color, no CPU lighting), a
   GLSL vertex shader gets a generated static variant (same body
   and uniforms; the `gl_Position` preset becomes
   `mvp * vertexPosition`, `instanceTransform` reads as the draw
   transform, built lazily on the first static mesh draw), and a
   precompiled SPIR-V/MSL vertex shader whose inputs fit the
-  static layouts is used as-is (rlights registers dedicated
-  static variants of its embedded shaders through the
+  static layouts is used as-is (a lighting system can register
+  dedicated static variants of its embedded shaders through the
   `attachStaticVertexShaderVariant` extension, so nothing needs
   glslc on the device). Shaders inputting tangent, second UV set
   or bone data use a full 48-byte layout (plus snorm8x4 tangent,
   float2 uv2, unorm8x4 bone ids/weights) uploaded lazily on
   first need; GPU skinning (`boneMatrices`) works from it. A
-  20k-triangle plane under a custom shader or rlights (shadow
-  cast included) went from 11,520,000 bytes of vertex upload per
+  20k-triangle plane under a custom shader went from
+  11,520,000 bytes of vertex upload per
   frame to 0. Wires/points, VR, `dynamic=true` meshes, animated
   meshes beyond the GPU bone capacity, and shaders that do not
   qualify (DXIL binaries, clip-position inputs in precompiled
@@ -146,8 +145,8 @@ optimizations came out of profiling on a Galaxy A17 (Mali-G68,
   Animated meshes skin in the vertex shader from the full layout:
   custom shaders declaring `boneMatrices` skin themselves with
   the auto-fed matrices, while the default material, fragment-only
-  shaders and rlights use internal skinning variants (128 bones
-  max, bone matrices pushed per draw). `UpdateModelAnimation`
+  shaders and attached-variant shaders use internal skinning
+  variants (128 bones max, bone matrices pushed per draw). `UpdateModelAnimation`
   therefore only computes bone matrices; `animVertices`/
   `animNormals` are CPU-deformed lazily by the library readers
   that need them (CPU fallback draws, wires/points,
@@ -160,8 +159,8 @@ optimizations came out of profiling on a Galaxy A17 (Mali-G68,
 
 - **Opt-in frustum culling** (`rlEnableFrustumCulling()`, off by
   default): `BeginMode3D` stores the current frustum (nested
-  blocks save/restore it, so the rlights shadow cast tests
-  against the light frustum) and `DrawMesh`/`DrawModel` skip
+  blocks save/restore it, so a shadow cast tests against the
+  light frustum) and `DrawMesh`/`DrawModel` skip
   draws whose cached bind-pose bounding sphere (computed at
   `UploadMesh`, recomputed by `UpdateMeshBuffer` index 0) is
   fully outside it — before any vertex work. Instanced draws,
@@ -261,7 +260,7 @@ sampled (`maxLod` fix), so minified textures can look different
 ## API coverage: 100% of the raylib cheat sheet
 
 The complete API reference is **[CHEATSHEET.md](CHEATSHEET.md)**:
-every exported function (raylib/rlgl/raymath, rlights, raygui,
+every exported function (raylib/rlgl/raymath, raygui,
 reasings, mobile and rayndl's own extensions), type, enum and
 constant, with Nim signatures, grouped like the raylib cheatsheet.
 It is generated from the sources by
@@ -359,7 +358,6 @@ also importable individually as `rayndl/<module>`.
 | `raymath` | the complete raymath API: scalar, Vector2/3/4, Matrix and Quaternion math |
 | `rlgl` | the complete rlgl API: immediate mode, render batches, vertex buffers/VAOs, textures, framebuffers, shaders and compute (SSBOs) on SDL_GPU |
 | `vr` | VR stereo simulator (`VrDeviceInfo`, `VrStereoConfig`, lens distortion pass) |
-| `rlights` | lean rlights lighting system (API inspired by Bigfoot71's rlights, MIT): `RLG_*` lights, normal/emission/occlusion maps, shadow mapping, skyboxes — see the rlights section below |
 | `raygui` | complete raygui 4.5-dev GUI (`Gui*` controls, styles, icons), ported from raylib's bundled header |
 | `reasings` | complete reasings easing functions (`Ease*`, Robert Penner equations) |
 | `mobile` | rayndl extension (not raylib API): virtual keyboard on demand, accelerometer/gyroscope, orientation, battery, safe area, keep-screen-awake, vibration — see the mobile section below |
@@ -480,19 +478,16 @@ The full library (including the audio decoders) is compiled into
 **All 153 raylib 5.5 examples**, translated to Nim/rayndl with the same
 names, logic and comments, in `examples/<category>/`:
 core (36), shapes (18), textures (26), text (12), models (22),
-shaders (26), audio (7) and others (6) — plus the **8 rlights
-examples** in `examples/rlights/` (see the rlights section below), for
-153 + 8 translated examples in total, plus rayndl's own
-`examples/mobile/mobile_sensors.nim` for the mobile extension. Verify with
-`python3 tools/check_examples_coverage.py <raylib-checkout>
-<rlights-checkout>` (153/153 raylib and 8/8 rlights, missing 0; the
-rlights check is skipped when no rlights checkout is given/found). The
-original license headers are preserved in each file.
+shaders (26), audio (7) and others (6) — 153 translated examples
+in total, plus rayndl's own `examples/mobile/mobile_sensors.nim`
+for the mobile extension. Verify with
+`python3 tools/check_examples_coverage.py <raylib-checkout>`
+(153/153, missing 0). The original license headers are preserved
+in each file.
 
 The example resources (about 39 MB of raylib models, textures, fonts,
-sounds and shaders, plus about 49 MB of rlights textures) are not
-stored in this repository; fetch them from the official raylib 5.5 tag
-and the pinned rlights commit:
+sounds and shaders) are not stored in this repository; fetch them
+from the official raylib 5.5 tag:
 
 ```bash
 tools/fetch_example_resources.sh
@@ -513,14 +508,13 @@ rayndl's own introductory examples live directly in `examples/`:
 
 **Tech demo** (`examples/others/tech_demo.nim`): a rotating showcase
 of the performance work above — one scene per technique, 15 seconds
-each, looping: an instanced forest, rlights with moving
-shadow-casting lights, transparent smoke billboards, a
-frustum-culled city with drawn/culled counters, GPU-skinned
-procedural creatures, a heavy 2D HUD, and mipmapped checker
+each, looping: an instanced forest, transparent smoke
+billboards, a frustum-culled city with drawn/culled counters,
+GPU-skinned procedural
+creatures, a heavy 2D HUD, and mipmapped checker
 spheres. It is a benchmark **by quantity with a fixed ceiling per
-scene** (15,000 trees = 30,000 instances, 8 spot shadow lights
-(512 shadow maps; omni lights cost six cast passes each), 5,000
-smoke billboards, 5,000 buildings, 250 creatures, 4,000 2D
+scene** (15,000 trees = 30,000 instances, 5,000 smoke
+billboards, 5,000 buildings, 250 creatures, 4,000 2D
 elements, 150 spheres): each scene starts at 8% of its ceiling
 and ramps the quantity up every 0.75 s while the FPS stays at or
 above 58, stepping back (x0.8) whenever the FPS drops below 55.
@@ -530,9 +524,7 @@ quality levels, no render scale, no MSAA — MSAA forced a
 full-screen multisample offscreen on mobile and an earlier
 full-blast version reset the Android GUI on a Galaxy A17, likely
 GPU memory/watchdog; starting low avoids allocating/drawing
-everything on the first frame, and the rlights shadow atlas is
-created lazily when its scene is first entered). Scene changes,
-ramp steps and a 5-second heartbeat go through `TraceLog`, which
+everything on the first frame). Scene changes, ramp steps and a 5-second heartbeat go through `TraceLog`, which
 is also appended to rayndl's `log.txt` (on Android:
 `Android/data/<package>/files/log.txt`).
 SPACE/RIGHT/tap/click skips a scene. Everything is procedural, no
@@ -542,144 +534,6 @@ examples/others/tech_demo.nim`), or as an Android APK with
 `EXAMPLE_MAIN=examples/others/tech_demo.nim
 OUTPUT_APK=rayndl-tech-demo.apk VERSION_CODE=2 VERSION_NAME=1.1
 android/build.sh`.
-
-## Lighting with rlights
-
-rayndl includes **rlights**, a lean lighting system whose public
-API is inspired by **Le Juez Victor's
-([Bigfoot71](https://github.com/Bigfoot71/rlights))** `rlights.h`
-(MIT license). It is a from-scratch reimplementation for the
-SDL_GPU backend, validated on a Galaxy A17 (Mali-G68): the
-original's heavy PBR shader (13 samplers, parallax, irradiance
-convolution) does not run well on tile-based mobile GPUs, and its
-GLSL cannot load on Android (no `glslc` on the device). The
-`RLG_*` names/signatures are kept, so existing code keeps working;
-the internals are the approach that runs fast on a phone:
-
-- **Three small shaders** (model, depth, skybox) in GLSL 450
-  (`src/rayndl/rlights_shaders/`), embedded as **precompiled
-  SPIR-V** (`src/rayndl/rlightsshaders.nim`, regenerated by
-  `tools/build_rlights_shaders.sh`). No shader compiler is needed
-  on the device. On Metal (macOS) SPIR-V cannot load, so
-  `RLG_DrawModel` falls back to rayndl's CPU-lit `DrawModel`
-  (known limitation).
-- **Directional, omni-directional (point) and spotlight** lights
-  (`RLG_DIRLIGHT`, `RLG_OMNILIGHT`, `RLG_SPOTLIGHT`), up to
-  `RLG_MAX_LIGHTS_PER_MATERIAL` (8) per material, with position,
-  direction/target, color, energy, specular, size, inner/outer
-  cutoff, distance and attenuation properties (`RLG_LIGHT_*`).
-  Lighting is diffuse + Blinn specular + ambient.
-- **Material maps**: albedo, normal, occlusion and emission are
-  sampled (5 fragment samplers total, including the shadow
-  atlas); metalness/roughness *values* modulate the specular.
-  Enable maps with `RLG_UseMap`, or set scene-wide defaults with
-  `RLG_UseDefaultMap` / `RLG_SetDefaultMap`. Parallax, height,
-  cubemap/irradiance/prefilter/BRDF maps and parallax layers are
-  kept as stored state / documented no-ops.
-- **Shadow mapping** per light (`RLG_EnableShadow`,
-  `RLG_UpdateShadowMap` with a cast callback, `RLG_CastModel`):
-  one atlas render texture, depth in the R channel, PCF 3x3,
-  tight directional ortho frustum (`RLG_LIGHT_SIZE` = half-extent
-  in meters, default 10), spot perspective and omni 3x2 face
-  blocks. Update every shadow light each frame; the first update
-  of a frame clears the atlas.
-- **Skyboxes** (`RLG_LoadSkybox`, `RLG_LoadSkyboxHDR`,
-  `RLG_DrawSkybox`): cubemap-layout images sample a real cubemap,
-  panoramas sample equirectangularly in the shader; there is no
-  irradiance convolution (`irradiance` aliases `cubemap`).
-- **Custom shader code** (`RLG_SetCustomShaderCode` with
-  `RLG_SHADER_MODEL`, `RLG_SHADER_DEPTH`, `RLG_SHADER_SKYBOX`)
-  must follow the lean uniform/sampler layout documented in
-  `src/rayndl/rlights_shaders/` (see
-  `examples/rlights/shaders/lean/`).
-
-Usage mirrors the C library: create a context, make it current,
-configure lights/maps, then draw models with `RLG_DrawModel` instead of
-`DrawModel`, telling rlights where the camera is each frame:
-
-```nim
-import rayndl
-
-proc run() =
-  InitWindow(800, 600, "basic lighting")
-  var camera = Camera3D(position: vec3(2, 2, 2), target: vec3(0, 0, 0),
-                        up: vec3(0, 1, 0), fovy: 45,
-                        projection: CAMERA_PERSPECTIVE.ord)
-
-  let rlgCtx = RLG_CreateContext()
-  RLG_SetContext(rlgCtx)
-
-  RLG_UseLight(0, true)
-  RLG_SetLightType(0, RLG_OMNILIGHT)
-  RLG_SetLightXYZ(0, RLG_LIGHT_POSITION, 2, 2, 2)
-  RLG_SetLightXYZ(0, RLG_LIGHT_COLOR, 0.5, 0.0, 1.0)
-
-  var cube = LoadModelFromMesh(GenMeshCube(1, 1, 1))
-  SetTargetFPS(60)
-  while not WindowShouldClose():
-    UpdateCamera(camera, CAMERA_ORBITAL.ord)
-    RLG_SetViewPositionV(camera.position)
-    BeginDrawing()
-    ClearBackground(BLACK)
-    BeginMode3D(camera)
-    RLG_DrawModel(cube, Vector3Zero(), 1, WHITE)
-    EndMode3D()
-    EndDrawing()
-  UnloadModel(cube)
-  RLG_DestroyContext(rlgCtx)
-  CloseWindow()
-
-rayndlMain: run()
-```
-
-API summary (same names as `rlights.h`): context —
-`RLG_CreateContext`, `RLG_DestroyContext`, `RLG_SetContext`,
-`RLG_GetContext`; view/ambient — `RLG_SetViewPosition(V)`,
-`RLG_GetViewPosition`, `RLG_SetAmbientColor`, `RLG_GetAmbientColor`,
-`RLG_SetParallaxLayers`, `RLG_GetParallaxLayers`; maps — `RLG_UseMap`,
-`RLG_IsMapUsed`, `RLG_UseDefaultMap`, `RLG_SetDefaultMap`,
-`RLG_GetDefaultMap`, `RLG_IsDefaultMapUsed`; lights — `RLG_UseLight`,
-`RLG_IsLightUsed`, `RLG_ToggleLight`, `RLG_SetLightType`,
-`RLG_GetLightType`, `RLG_SetLightValue`, `RLG_SetLightXYZ`,
-`RLG_SetLightVec3`, `RLG_SetLightColor`, `RLG_GetLightValue`,
-`RLG_GetLightVec3`, `RLG_GetLightColor`, `RLG_LightTranslate(V)`,
-`RLG_LightRotateX/Y/Z`, `RLG_LightRotate`, `RLG_SetLightTarget(V)`,
-`RLG_GetLightTarget`; shadows — `RLG_EnableShadow`,
-`RLG_DisableShadow`, `RLG_IsShadowEnabled`, `RLG_SetShadowBias`,
-`RLG_GetShadowBias`, `RLG_UpdateShadowMap`, `RLG_GetShadowMap`,
-`RLG_CastMesh`, `RLG_CastModel`, `RLG_CastModelEx`; drawing —
-`RLG_DrawMesh`, `RLG_DrawModel`, `RLG_DrawModelEx`; skybox —
-`RLG_LoadSkybox`, `RLG_LoadSkyboxHDR`, `RLG_UnloadSkybox`,
-`RLG_DrawSkybox`; shaders — `RLG_SetCustomShaderCode`, `RLG_GetShader`.
-Types/enums: `RLG_Context`, `RLG_Skybox`, `RLG_LightType`,
-`RLG_Shader`, `RLG_LightProperty`, `RLG_ShaderLocationIndex`.
-
-All **8 rlights examples** live in `examples/rlights/` with the
-same names and intent: `basic`, `bump` (normal mapping),
-`emission`, `external` (lean custom shader code loaded from
-`shaders/lean/`), `lights` (multiple lights, metalness/roughness
-keys), `pbr` (map preview; metalness/roughness textures are not
-sampled by the lean shader), `shadow` and `skybox`. Their
-resources are fetched by `tools/fetch_example_resources.sh` into
-`examples/rlights/resources/`; build with
-`tools/build_examples.sh rlights` and run from `examples/rlights/`
-so the relative paths resolve:
-
-```bash
-tools/build_examples.sh rlights
-cd examples/rlights && ../../build/examples/basic
-```
-
-Two adaptations versus the C originals, documented in the files:
-`RLG_MAX_LIGHTS_PER_MATERIAL` is fixed at 8 in rayndl, so `lights`
-(4) and `shadow` (2), which `#define` it smaller, simply use that
-many of the lights; and `external` loads the lean shader pair from
-`shaders/lean/` instead of the original PBR shader.
-
-The rlights API is inspired by rlights.h, Copyright (c) 2024
-Le Juez Victor (Bigfoot71), MIT license — see
-https://github.com/Bigfoot71/rlights. The examples keep the
-original copyright/license header.
 
 ## Mobile extension
 
@@ -712,12 +566,11 @@ python3 tools/check_api_coverage.py   # 880/880 functions, types, enum values
 nim c -r tests/test_rayndl.nim        # one test file
 ```
 
-The suite is eighteen files in `tests/` (the original eleven plus
-`test_rlights`, `test_raygui`, `test_reasings`, `test_mobile`,
-`test_culling`, `test_astc_mipmap` and `test_perf_final`),
-1,625 checks in total at the time of writing. Coverage scripts:
-`tools/check_raygui_coverage.py` (57/57), `check_reasings_coverage.py`
-(28/28) and `check_rlights_coverage.py` (58/58).
+The suite is seventeen files in `tests/` (the original eleven plus
+`test_raygui`, `test_reasings`, `test_mobile`, `test_culling`,
+`test_astc_mipmap` and `test_perf_final`). Coverage scripts:
+`tools/check_raygui_coverage.py` (57/57) and
+`check_reasings_coverage.py` (28/28).
 Math/CPU asserts always run; with a GPU available (Vulkan/Metal) the
 tests also draw 2D/3D scenes and check pixels (depth, scissor, render
 texture, text, screenshot, custom shaders, rlgl compute, ...).
@@ -850,7 +703,6 @@ src/rayndl/coreutils.nim  files, compression, hashes, automation
 src/rayndl/raymath.nim    complete raymath API
 src/rayndl/rlgl.nim       complete rlgl API on SDL_GPU
 src/rayndl/vr.nim         VR stereo simulator
-src/rayndl/rlights.nim    rlights lighting (RLG_* API, Bigfoot71 MIT)
 src/rayndl/raygui.nim     complete raygui GUI (Gui* API)
 src/rayndl/reasings.nim   complete reasings easing functions (Ease*)
 src/rayndl/mobile.nim     mobile extension (keyboard, sensors, battery)
@@ -873,7 +725,4 @@ raylib is by Ramon Santamaria and contributors (zlib); rayndl is an
 independent reimplementation of the API. The `raygui` and `reasings`
 modules are ports of raylib's bundled raygui (Ramon Santamaria,
 zlib/libpng) and reasings (Robert Penner easing equations) headers,
-with credits preserved in the module headers. rlights
-(the `rlights` module and the `examples/rlights/` examples) is
-Copyright (c) 2024 Le Juez Victor (Bigfoot71),
-https://github.com/Bigfoot71/rlights, MIT license.
+with credits preserved in the module headers.

@@ -20,7 +20,7 @@
 ## resolves to "visible", never to "culled".
 ##
 ## Clip-space convention: rayndl's backend projection (backend.nim
-## `projMatrix`, rlights `orthoMat`/`perspMat`) is Vulkan-style,
+## `projMatrix`) is Vulkan-style,
 ## clip z in [0, w]. That is the default here (`clipVulkan`). The
 ## OpenGL convention (clip z in [-w, w], e.g. raymath's
 ## MatrixPerspective/MatrixOrtho or rlgl's glProjFromVk output) is
@@ -30,7 +30,7 @@
 ##
 ## Integration (done by the draw paths, not by user code):
 ## BeginMode3D stores the frustum (nested Begin/EndMode3D saves and
-## restores it, so the rlights shadow cast tests against the light
+## restores it, so a shadow cast tests against the light
 ## frustum), and DrawMesh/DrawModel gate on the mesh's cached
 ## bounding sphere. Instanced draws, VR, billboards, 3D primitives
 ## and rlgl draws are never culled; animated meshes are not culled
@@ -51,7 +51,7 @@ import ./types
 
 type
   FrustumClip* = enum
-    clipVulkan ## clip z in [0, w] (rayndl backend / rlights)
+    clipVulkan ## clip z in [0, w] (rayndl backend)
     clipOpenGL ## clip z in [-w, w] (raymath / rlgl GL matrices)
 
   FrustumPlaneIndex* = enum

@@ -16,48 +16,91 @@ import rayndl
 const GLSL_VERSION = 330  # PLATFORM_DESKTOP (100 on Android/Web in the C original)
 
 const MAX_CUBES = 30
-const MAX_LIGHTS = 4  # Lights used by this scene (RLG supports 8)
 
-# NOTE (rayndl adaptation): the C original includes raylib's simple
-# examples/shaders/rlights.h helper (CreateLight/UpdateLightValues
-# feeding the deferred shading shader). This translation keeps the
-# light state in rayndl's lean rlights module instead (the
-# RLG_* API exported by `import rayndl`): lights are
-# created/toggled/queried through RLG_*, and their values are
-# uploaded to the deferred shader below. The G-buffer + deferred
-# pass itself stays, because RLG is a forward renderer and has no
-# deferred equivalent; only the light bookkeeping migrates.
-type LightLocs = object  # Deferred shader locations for one light
-  enabled, `type`, position, target, color: int
+#----------------------------------------------------------------------------------
+# Simple lights helper (the C original includes a small header with
+# this code; it is inlined here so the example stays self-contained)
+#----------------------------------------------------------------------------------
 
-proc GetLightLocs(shader: Shader, index: int): LightLocs =
-  # NOTE: Deferred shader naming must be the provided ones
-  result.enabled = GetShaderLocation(shader,
-      TextFormat("lights[%i].enabled", index))
-  result.`type` = GetShaderLocation(shader,
-      TextFormat("lights[%i].type", index))
-  result.position = GetShaderLocation(shader,
-      TextFormat("lights[%i].position", index))
-  result.target = GetShaderLocation(shader,
-      TextFormat("lights[%i].target", index))
-  result.color = GetShaderLocation(shader,
-      TextFormat("lights[%i].color", index))
+const MAX_LIGHTS = 4  # Max dynamic lights supported by shader
 
-proc UpdateDeferredLight(shader: Shader, locs: LightLocs, index: int) =
-  # Send the RLG light properties to the deferred shader
-  var enabled = if RLG_IsLightUsed(index): 1'i32 else: 0'i32
-  SetShaderValue(shader, locs.enabled, enabled)
-  # Deferred shader light types: 0 = directional, 1 = point
-  var lightType = if RLG_GetLightType(index) == RLG_DIRLIGHT: 0'i32
-                  else: 1'i32
-  SetShaderValue(shader, locs.`type`, lightType)
-  SetShaderValue(shader, locs.position,
-                 RLG_GetLightVec3(index, RLG_LIGHT_POSITION))
-  SetShaderValue(shader, locs.target, RLG_GetLightTarget(index))
-  let c = RLG_GetLightColor(index)
-  SetShaderValue(shader, locs.color,
-                 vec4(c.r.float32 / 255, c.g.float32 / 255,
-                      c.b.float32 / 255, c.a.float32 / 255))
+#----------------------------------------------------------------------------------
+# Types and Structures Definition
+#----------------------------------------------------------------------------------
+
+type
+  LightType = enum  # Light type
+    LIGHT_DIRECTIONAL = 0
+    LIGHT_POINT
+
+  Light = object  # Light data
+    `type`: int
+    enabled: bool
+    position: Vector3
+    target: Vector3
+    color: Color
+    attenuation: float32
+
+    # Shader locations
+    enabledLoc: int
+    typeLoc: int
+    positionLoc: int
+    targetLoc: int
+    colorLoc: int
+    attenuationLoc: int
+
+#----------------------------------------------------------------------------------
+# Global Variables Definition
+#----------------------------------------------------------------------------------
+var lightsCount = 0  # Current amount of created lights
+
+#----------------------------------------------------------------------------------
+# Module Functions Definition
+#----------------------------------------------------------------------------------
+
+# Send light properties to shader
+# NOTE: Light shader locations should be available
+proc UpdateLightValues(shader: Shader, light: Light) =
+  # Send to shader light enabled state and type
+  SetShaderValue(shader, light.enabledLoc, light.enabled.int32)
+  SetShaderValue(shader, light.typeLoc, light.`type`.int32)
+
+  # Send to shader light position values
+  SetShaderValue(shader, light.positionLoc, light.position)
+
+  # Send to shader light target position values
+  SetShaderValue(shader, light.targetLoc, light.target)
+
+  # Send to shader light color values
+  SetShaderValue(shader, light.colorLoc,
+                 vec4(light.color.r.float32 / 255, light.color.g.float32 / 255,
+                      light.color.b.float32 / 255, light.color.a.float32 / 255))
+
+# Create a light and get shader locations
+proc CreateLight(lightType: LightType, position, target: Vector3,
+                 color: Color, shader: Shader): Light =
+  if lightsCount < MAX_LIGHTS:
+    result.enabled = true
+    result.`type` = lightType.ord
+    result.position = position
+    result.target = target
+    result.color = color
+
+    # NOTE: Lighting shader naming must be the provided ones
+    result.enabledLoc = GetShaderLocation(shader,
+        TextFormat("lights[%i].enabled", lightsCount))
+    result.typeLoc = GetShaderLocation(shader,
+        TextFormat("lights[%i].type", lightsCount))
+    result.positionLoc = GetShaderLocation(shader,
+        TextFormat("lights[%i].position", lightsCount))
+    result.targetLoc = GetShaderLocation(shader,
+        TextFormat("lights[%i].target", lightsCount))
+    result.colorLoc = GetShaderLocation(shader,
+        TextFormat("lights[%i].color", lightsCount))
+
+    UpdateLightValues(shader, result)
+
+    inc lightsCount
 
 type
   GBuffer = object  # GBuffer data
@@ -164,23 +207,17 @@ proc run() =
   model.materials[0].shaderId = gbufferShader.id.int
   cube.materials[0].shaderId = gbufferShader.id.int
 
-  # Create lights (point lights in the original, omni lights here)
+  # Create lights
   #--------------------------------------------------------------------------------------
-  let rlgCtx = RLG_CreateContext()
-  RLG_SetContext(rlgCtx)
-
-  let lightPositions = [vec3(-2, 1, -2), vec3(2, 1, 2),
-                        vec3(-2, 1, 2), vec3(2, 1, -2)]
-  let lightColors = [YELLOW, RED, GREEN, BLUE]
-  var lightLocs: array[MAX_LIGHTS, LightLocs]
-  for i in 0 ..< MAX_LIGHTS:
-    RLG_UseLight(i, true)
-    RLG_SetLightType(i, RLG_OMNILIGHT)
-    RLG_SetLightVec3(i, RLG_LIGHT_POSITION, lightPositions[i])
-    RLG_SetLightTargetV(i, Vector3Zero())
-    RLG_SetLightColor(i, lightColors[i])
-    lightLocs[i] = GetLightLocs(deferredShader, i)
-    UpdateDeferredLight(deferredShader, lightLocs[i], i)
+  var lights: array[MAX_LIGHTS, Light]
+  lights[0] = CreateLight(LIGHT_POINT, vec3(-2, 1, -2), Vector3Zero(),
+                          YELLOW, deferredShader)
+  lights[1] = CreateLight(LIGHT_POINT, vec3(2, 1, 2), Vector3Zero(),
+                          RED, deferredShader)
+  lights[2] = CreateLight(LIGHT_POINT, vec3(-2, 1, 2), Vector3Zero(),
+                          GREEN, deferredShader)
+  lights[3] = CreateLight(LIGHT_POINT, vec3(2, 1, -2), Vector3Zero(),
+                          BLUE, deferredShader)
 
   const CUBE_SCALE = 0.25'f32
   var cubePositions: array[MAX_CUBES, Vector3]
@@ -209,10 +246,10 @@ proc run() =
                    deferredShader.locs[SHADER_LOC_VECTOR_VIEW.ord], camera.position)
 
     # Check key inputs to enable/disable lights
-    if IsKeyPressed(KEY_Y): RLG_ToggleLight(0)
-    if IsKeyPressed(KEY_R): RLG_ToggleLight(1)
-    if IsKeyPressed(KEY_G): RLG_ToggleLight(2)
-    if IsKeyPressed(KEY_B): RLG_ToggleLight(3)
+    if IsKeyPressed(KEY_Y): lights[0].enabled = not lights[0].enabled
+    if IsKeyPressed(KEY_R): lights[1].enabled = not lights[1].enabled
+    if IsKeyPressed(KEY_G): lights[2].enabled = not lights[2].enabled
+    if IsKeyPressed(KEY_B): lights[3].enabled = not lights[3].enabled
 
     # Check key inputs to switch between G-buffer textures
     if IsKeyPressed(KEY_ONE): mode = DEFERRED_POSITION
@@ -221,8 +258,7 @@ proc run() =
     if IsKeyPressed(KEY_FOUR): mode = DEFERRED_SHADING
 
     # Update light values (actually, only enable/disable them)
-    for i in 0 ..< MAX_LIGHTS:
-      UpdateDeferredLight(deferredShader, lightLocs[i], i)
+    for i in 0 ..< MAX_LIGHTS: UpdateLightValues(deferredShader, lights[i])
     #----------------------------------------------------------------------------------
 
     # Draw
@@ -291,13 +327,11 @@ proc run() =
       BeginMode3D(camera)
       rlEnableShader(rlGetShaderIdDefault())
       for i in 0 ..< MAX_LIGHTS:
-        if RLG_IsLightUsed(i):
-          DrawSphereEx(RLG_GetLightVec3(i, RLG_LIGHT_POSITION),
-                       0.2, 8, 8, RLG_GetLightColor(i))
+        if lights[i].enabled:
+          DrawSphereEx(lights[i].position, 0.2, 8, 8, lights[i].color)
         else:
-          DrawSphereWires(RLG_GetLightVec3(i, RLG_LIGHT_POSITION),
-                          0.2, 8, 8,
-                          ColorAlpha(RLG_GetLightColor(i), 0.3))
+          DrawSphereWires(lights[i].position, 0.2, 8, 8,
+                          ColorAlpha(lights[i].color, 0.3))
       rlDisableShader()
       EndMode3D()
 
@@ -346,8 +380,6 @@ proc run() =
   rlUnloadTexture(gBuffer.normalTexture)
   rlUnloadTexture(gBuffer.albedoSpecTexture)
   rlUnloadTexture(gBuffer.depthRenderbuffer)
-
-  RLG_DestroyContext(rlgCtx)
 
   CloseWindow()          # Close window and OpenGL context
   #--------------------------------------------------------------------------------------

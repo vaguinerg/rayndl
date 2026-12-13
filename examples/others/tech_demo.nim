@@ -3,8 +3,8 @@
 ## A rotating showcase of the performance work in rayndl: one scene
 ## per technique, 15 seconds each, looping. Every scene is built to
 ## be far heavier than the old CPU paths could afford (thousands of
-## instances, shadow-casting lights, transparent smoke, a culled
-## city, GPU-skinned creatures, a heavy 2D HUD, mipmapped spheres).
+## instances, transparent smoke, a culled city, GPU-skinned
+## creatures, a heavy 2D HUD, mipmapped spheres).
 ##
 ## This is a benchmark by QUANTITY with a fixed ceiling per
 ## scene: every scene starts at 8% of its ceiling and ramps the
@@ -46,10 +46,9 @@ proc rndRange(a, b: float32): float32 = a + rnd() * (b - a)
 proc fract(x: float32): float32 = x - floor(x)
 
 # ------------------------------------------------------------------
-const SceneCount = 7
+const SceneCount = 6
 const SceneNames = [
   "Instanced Forest",
-  "Lights and Shadows",
   "Smoke",
   "Frustum-Culled City",
   "GPU-Skinned Creatures",
@@ -57,7 +56,6 @@ const SceneNames = [
   "Mipmapped Spheres"]
 const SceneTech = [
   "DrawMeshInstanced: thousands of trees, 2 draw calls",
-  "rlights: moving spotlights with shadows, static GPU geometry",
   "thousands of transparent billboards (lean 2D batch)",
   "rlEnableFrustumCulling: off-screen buildings skipped",
   "GPU skinning: bone matrices only, no CPU vertex deformation",
@@ -67,13 +65,13 @@ const SceneTech = [
 # Fixed quantity ceiling per scene. The ramp starts at 8% of
 # the ceiling and climbs in steps while the FPS allows, so
 # nothing huge is allocated/drawn on the first frame: an
-# earlier full-blast version (6000 trees, 6 shadow lights,
-# 5000 billboards, 3136 buildings, 96 creatures, 6000 2D
+# earlier full-blast version (6000 trees, 5000 billboards,
+# 3136 buildings, 96 creatures, 6000 2D
 # elements, MSAA 4x, all on frame one) reset the Android GUI
 # on a Galaxy A17, likely GPU memory/watchdog. Ceilings are
 # sized for that class of device (Mali-G68, shared memory).
-const MaxCounts = [15000, 8, 5000, 5000, 250, 4000, 150]
-  # trees, lights, smoke, buildings, creatures, 2D elements, spheres
+const MaxCounts = [15000, 5000, 5000, 250, 4000, 150]
+  # trees, smoke, buildings, creatures, 2D elements, spheres
 const RampStartFraction = 0.08'f32 # start at 8% of the ceiling
 const RampStepSecs  = 0.75'f32
 const RampUpFactor  = 1.25'f32 # per step while FPS >= 58
@@ -96,7 +94,7 @@ type Demo = object
   ground: Model
   trunkMesh, foliageMesh: Mesh
   treeTrunks, treeTops: seq[Matrix]
-  knotModel, sphereModel, cubeModel: Model
+  sphereModel: Model
   smokeTex: Texture2D
   buildingModel: Model
   buildings: seq[tuple[pos: Vector3, scale: float32, tint: Color]]
@@ -107,7 +105,6 @@ type Demo = object
   spheres: seq[Vector3]
   trunkMat, leafMat, checkerGroundMat, checkerSphereMat: Material
   creatureTints: seq[Color]
-  rlgCtx: RLG_Context
   shotDir: string
   shotTaken: bool
   smokeOrder: seq[tuple[dist: float32, idx: int]]
@@ -240,9 +237,7 @@ proc buildAssets(d: var Demo) =
   UploadMesh(d.trunkMesh, false)
   d.foliageMesh = GenMeshCone(1.1, 3.4, 8)
   UploadMesh(d.foliageMesh, false)
-  d.knotModel = LoadModelFromMesh(GenMeshKnot(1.1, 0.45, 48, 16))
   d.sphereModel = LoadModelFromMesh(GenMeshSphere(1.0, 16, 24))
-  d.cubeModel = LoadModelFromMesh(GenMeshCube(1.6, 1.6, 1.6))
   d.smokeTex = makeSmokeTexture()
   d.buildingModel = LoadModelFromMesh(GenMeshCube(1, 1, 1))
   # Creatures: copies of one skinned model, each with its own bone
@@ -259,8 +254,6 @@ proc buildAssets(d: var Demo) =
   d.creatureAnim = makeCreatureAnim()
   d.creatureBase = base
   d.checkerTex = makeCheckerTexture()
-  # rlights context (shadow atlas) is created lazily on first
-  # entering the lights scene, not at startup.
   # Materials are created once here, never per frame.
   d.trunkMat = LoadMaterialDefault()
   d.trunkMat.maps[MATERIAL_MAP_DIFFUSE.ord].color =
@@ -337,91 +330,6 @@ proc sceneForest(d: var Demo, t: float32) =
   d.counterText = fmt"{n}/{MaxCounts[0]} trees = {n * 2} instances " &
                   fmt"(max {d.maxReached} trees), 2 draw calls"
 
-proc lightSceneObjects(d: var Demo, castShader: Shader,
-                       casting: bool) =
-  ## Shared by the shadow cast and the lit draw.
-  if casting:
-    RLG_CastModel(castShader, d.ground, vec3(0, -1.6, 0), 1)
-  else:
-    RLG_DrawModel(d.ground, vec3(0, -1.6, 0), 1,
-                  color(120, 125, 140, 255))
-  let rings = 6 # fixed heavy static geometry
-  for ring in 0 ..< rings:
-    let radius = 5.0'f32 + ring.float32 * 5.0'f32
-    let count = 6 + ring * 4
-    for i in 0 ..< count:
-      let a = i.float32 / count.float32 * 2 * PI.float32 +
-              ring.float32 * 0.4'f32
-      let pos = vec3(sin(a) * radius, 0.6, cos(a) * radius)
-      let model = if (i + ring) mod 3 == 0: d.knotModel
-                  elif (i + ring) mod 3 == 1: d.sphereModel
-                  else: d.cubeModel
-      if casting:
-        RLG_CastModel(castShader, model, pos, 1.4)
-      else:
-        RLG_DrawModel(model, pos, 1.4, WHITE)
-  if casting:
-    RLG_CastModel(castShader, d.knotModel, vec3(0, 3.2, 0), 2.2)
-  else:
-    RLG_DrawModel(d.knotModel, vec3(0, 3.2, 0), 2.2, WHITE)
-
-proc ensureRlights(d: var Demo) =
-  if d.rlgCtx != nil: return
-  TraceLog(LOG_INFO, "tech demo: creating rlights context")
-  d.rlgCtx = RLG_CreateContext()
-  RLG_SetContext(d.rlgCtx)
-  RLG_SetAmbientColor(color(96, 102, 124, 255))
-  let lightColors = [color(255, 90, 70, 255), color(80, 200, 255, 255),
-                     color(255, 210, 80, 255), color(150, 255, 140, 255),
-                     color(255, 120, 220, 255), color(120, 140, 255, 255),
-                     color(255, 160, 60, 255), color(90, 255, 230, 255)]
-  for i in 0 ..< MaxCounts[1]:
-    RLG_UseLight(i, true)
-    # Spotlights, not omni: one shadow pass per light instead of
-    # six cubemap faces (4 omni at 1024 meant 24 cast passes and
-    # a 5120x5120 atlas - 9 FPS on a Galaxy A17). 8 spots at 512
-    # are 8 passes and a 1536x1536 atlas.
-    RLG_SetLightType(i, RLG_SPOTLIGHT)
-    RLG_EnableShadow(i, 512)
-    RLG_SetLightColor(i, lightColors[i mod lightColors.len])
-    RLG_SetLightValue(i, RLG_LIGHT_ENERGY, 1.1)
-    RLG_SetLightValue(i, RLG_LIGHT_INNER_CUTOFF, 32)
-    RLG_SetLightValue(i, RLG_LIGHT_OUTER_CUTOFF, 48)
-    RLG_SetLightValue(i, RLG_LIGHT_DISTANCE, 70)
-    RLG_SetLightTarget(i, 0, 0, 0)
-
-proc sceneLights(d: var Demo, t: float32) =
-  d.ensureRlights()
-  let lights = d.rampCount()
-  let cam = orbitCamera(30, 15, 0.11, t, 1)
-  RLG_SetViewPositionV(cam.position)
-  for i in 0 ..< MaxCounts[1]:
-    RLG_UseLight(i, i < lights)
-    if i < lights:
-      let a = t * (0.35'f32 + i.float32 * 0.09'f32) +
-              i.float32 * 1.05'f32
-      let r = 13.0'f32 + 4.0'f32 * sin(t * 0.5'f32 + i.float32)
-      RLG_SetLightXYZ(i, RLG_LIGHT_POSITION,
-                      sin(a) * r, 7.0'f32 + 2.5'f32 * sin(t + i.float32 * 2),
-                      cos(a) * r)
-      # Aim at a moving point on a ring, not all at the center:
-      # spread color pools instead of one blown-out white spot.
-      let ta = -a * 0.7'f32 + i.float32 * 0.8'f32
-      RLG_SetLightTarget(i, sin(ta) * 9.0'f32, 0, cos(ta) * 9.0'f32)
-  var demo = addr d
-  for i in 0 ..< lights:
-    RLG_UpdateShadowMap(i, proc(shader: Shader) =
-      demo[].lightSceneObjects(shader, true))
-  BeginMode3D(cam)
-  for i in 0 ..< lights:
-    DrawSphere(RLG_GetLightVec3(i, RLG_LIGHT_POSITION), 0.35,
-               RLG_GetLightColor(i))
-  d.lightSceneObjects(Shader(), false)
-  EndMode3D()
-  d.counterText = fmt"{lights}/{MaxCounts[1]} spot shadow lights " &
-                  fmt"(max {d.maxReached}, rlights limit 8), " &
-                  "512 shadow, 98 models"
-
 proc sceneSmoke(d: var Demo, t: float32) =
   let n = d.rampCount()
   let cam = orbitCamera(52, 18, 0.06, t + 14.0, 7)
@@ -471,7 +379,7 @@ proc sceneSmoke(d: var Demo, t: float32) =
                      h1 * 360.0'f32 + t * 12.0'f32,
                      color(208, 214, 226, alpha))
   EndMode3D()
-  d.counterText = fmt"{n}/{MaxCounts[2]} smoke billboards (max {d.maxReached})"
+  d.counterText = fmt"{n}/{MaxCounts[1]} smoke billboards (max {d.maxReached})"
 
 proc sceneCity(d: var Demo, t: float32) =
   let n = d.ensureBuildings(d.rampCount())
@@ -487,7 +395,7 @@ proc sceneCity(d: var Demo, t: float32) =
                   vec3(4.2, b.scale, 4.2), b.tint)
   EndMode3D()
   let stats = frustumCullingStats()
-  d.counterText = fmt"{n}/{MaxCounts[3]} buildings (max {d.maxReached}): " &
+  d.counterText = fmt"{n}/{MaxCounts[2]} buildings (max {d.maxReached}): " &
                   fmt"{stats.tested - stats.culled} drawn, " &
                   fmt"{stats.culled} culled off-screen"
 
@@ -508,7 +416,7 @@ proc sceneCreatures(d: var Demo, t: float32) =
                          (frame + i * 7) mod 60)
     DrawModel(d.creatures[i], pos, 0.85, d.creatureTints[i])
   EndMode3D()
-  d.counterText = fmt"{n}/{MaxCounts[4]} GPU-skinned creatures " &
+  d.counterText = fmt"{n}/{MaxCounts[3]} GPU-skinned creatures " &
                   fmt"(max {d.maxReached}), 8 bones each"
 
 proc sceneHud(d: var Demo, t: float32) =
@@ -528,7 +436,7 @@ proc sceneHud(d: var Demo, t: float32) =
     of 1: DrawCircle(int(x), int(y), 9, c)
     of 2: DrawText("rayndl", int(x), int(y), 16, c)
     else: DrawRectangleLines(int(x), int(y), 30, 18, c)
-  d.counterText = fmt"{n}/{MaxCounts[5]} 2D shapes/texts per frame " &
+  d.counterText = fmt"{n}/{MaxCounts[4]} 2D shapes/texts per frame " &
                   fmt"(max {d.maxReached})"
 
 proc sceneMipmaps(d: var Demo, t: float32) =
@@ -547,7 +455,7 @@ proc sceneMipmaps(d: var Demo, t: float32) =
                               sin(t * 1.3'f32 + i.float32) * 0.5'f32,
                               p.z)))
   EndMode3D()
-  d.counterText = fmt"{n}/{MaxCounts[6]} mipmapped spheres " &
+  d.counterText = fmt"{n}/{MaxCounts[5]} mipmapped spheres " &
                   fmt"(max {d.maxReached}), render scale 1.00"
 
 # ---------------------------------------------------------- scene flow
@@ -563,7 +471,7 @@ proc enterScene(d: var Demo, scene: int) =
   d.curCount = 0
   d.maxReached = 0
   # The only per-scene library switch; everything else is fixed.
-  if scene == 3: rlEnableFrustumCulling()
+  if scene == 2: rlEnableFrustumCulling()
   else: rlDisableFrustumCulling()
   TraceLog(LOG_INFO, "tech demo: scene %i/%i %s at t=%.1fs frame %i",
            $(scene + 1), $SceneCount, SceneNames[scene],
@@ -639,14 +547,12 @@ proc run() =
     of 0:
       ClearBackground(color(135, 196, 235, 255)); d.sceneForest(t)
     of 1:
-      ClearBackground(color(10, 12, 22, 255)); d.sceneLights(t)
-    of 2:
       ClearBackground(color(70, 82, 104, 255)); d.sceneSmoke(t)
-    of 3:
+    of 2:
       ClearBackground(color(24, 30, 48, 255)); d.sceneCity(t)
-    of 4:
+    of 3:
       ClearBackground(color(10, 44, 70, 255)); d.sceneCreatures(t)
-    of 5:
+    of 4:
       d.sceneHud(t) # clears itself
     else:
       ClearBackground(color(120, 180, 235, 255)); d.sceneMipmaps(t)
@@ -659,7 +565,6 @@ proc run() =
     EndDrawing()
     inc frames
     if maxFrames > 0 and frames >= maxFrames: break
-  if d.rlgCtx != nil: RLG_DestroyContext(d.rlgCtx)
   CloseWindow()
 
 rayndlMain: run()

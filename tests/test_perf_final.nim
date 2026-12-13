@@ -1,6 +1,6 @@
 ## test_perf_final — pixel checks for the final performance
-## consolidation: opt-in frustum culling (incl. rlights shadow
-## cast), FLAG_OPAQUE_NO_BLEND_HINT, render scale (fixed +
+## consolidation: opt-in frustum culling,
+## FLAG_OPAQUE_NO_BLEND_HINT, render scale (fixed +
 ## dynamic governor) and sampler maxLod (backend + rlgl).
 ## Run headless like test_rayndl (Xvfb + SwiftShader Vulkan).
 
@@ -121,46 +121,6 @@ check(frustumCullingStats().culled == 1 and
       pixelAt(nested, 200, 150).r > 100,
       "nested BeginMode3D save/restore frustum")
 rlDisableFrustumCulling()
-
-# Shadow cast through the light frustum: identical image on/off,
-# and the shadow is really there.
-echo "== culling + rlights shadow =="
-let ctx = RLG_CreateContext()
-RLG_SetContext(ctx)
-RLG_UseLight(0, true)
-RLG_SetLightType(0, RLG_DIRLIGHT)
-RLG_SetLightXYZ(0, RLG_LIGHT_POSITION, 4, 5, 0)
-RLG_SetLightTarget(0, 0, 0, 0)
-RLG_EnableShadow(0, 512)
-var plane = LoadModelFromMesh(GenMeshPlane(20, 20, 1, 1))
-let shadowCam = Camera3D(position: vec3(0, 8, 8),
-                         target: vec3(0, 0, 0), up: vec3(0, 1, 0),
-                         fovy: 45,
-                         projection: CAMERA_PERSPECTIVE.ord)
-RLG_SetViewPositionV(shadowCam.position)
-proc shadowScene(): Image =
-  capture(proc() =
-    ClearBackground(BLACK)
-    RLG_UpdateShadowMap(0, proc(sh: Shader) =
-      RLG_CastModel(sh, cube, vec3(0, 1, 0), 1)
-      # Far outside the light frustum: culled from the cast when
-      # culling is on, must not change the shadow either way.
-      RLG_CastModel(sh, cube, vec3(80, 1, 80), 1))
-    BeginMode3D(shadowCam)
-    RLG_DrawModel(plane, vec3(0, 0, 0), 1, WHITE)
-    RLG_DrawModel(cube, vec3(0, 1, 0), 1, WHITE)
-    EndMode3D())
-let shadowOff = shadowScene()
-resetFrustumCullingStats()
-rlEnableFrustumCulling()
-let shadowOn = shadowScene()
-let shadowStats = frustumCullingStats()
-check(sameImage(shadowOff, shadowOn),
-      "culling on/off screenshot identical (shadow scene)")
-check(shadowStats.culled >= 1,
-      fmt"shadow cast culled outside light frustum: {shadowStats}")
-rlDisableFrustumCulling()
-RLG_DisableShadow(0)
 
 # ------------------------------------------------- opaque no-blend
 echo "== FLAG_OPAQUE_NO_BLEND_HINT =="

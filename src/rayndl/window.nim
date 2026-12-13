@@ -432,8 +432,8 @@ proc BeginMode2D*(camera: Camera2D) = cam2dStack.add camera
 proc EndMode2D*() =
   if cam2dStack.len > 0: cam2dStack.setLen(cam2dStack.len - 1)
 
-# Nested BeginMode3D (e.g. the rlights shadow cast inside a scene
-# block) saves and restores the outer camera, frustum and scaled
+# Nested BeginMode3D (e.g. a shadow cast inside a scene block)
+# saves and restores the outer camera, frustum and scaled
 # scene state, so culling always tests against the frustum of the
 # block the draw belongs to.
 var mode3dStack: seq[tuple[cam: Camera3D, frustum: Frustum,

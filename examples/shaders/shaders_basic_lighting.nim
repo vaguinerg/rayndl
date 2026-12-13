@@ -14,16 +14,98 @@
 ##
 ## Copyright (c) 2019-2024 Chris Camacho (@codifies) and Ramon Santamaria (@raysan5)
 import rayndl
+# NOTE: raymath is included in rayndl
 
-# NOTE (rayndl adaptation): the C original includes raylib's simple
-# examples/shaders/rlights.h helper (CreateLight/UpdateLightValues
-# feeding a hand-written lighting shader). This translation uses
-# rayndl's lean rlights module instead (the RLG_* API
-# exported by `import rayndl`): the context owns the lights and
-# RLG_DrawModel shades with its lean model shader, so there is no
-# lighting shader file to load and no per-frame uniform updates.
-const MAX_LIGHTS = 4  # Lights used by this scene (RLG supports 8)
+const GLSL_VERSION = 330  # PLATFORM_DESKTOP (100 on Android/Web in the C original)
 
+#----------------------------------------------------------------------------------
+# Simple lights helper (the C original includes a small header with
+# this code; it is inlined here so the example stays self-contained)
+#----------------------------------------------------------------------------------
+
+const MAX_LIGHTS = 4  # Max dynamic lights supported by shader
+
+#----------------------------------------------------------------------------------
+# Types and Structures Definition
+#----------------------------------------------------------------------------------
+
+type
+  LightType = enum  # Light type
+    LIGHT_DIRECTIONAL = 0
+    LIGHT_POINT
+
+  Light = object  # Light data
+    `type`: int
+    enabled: bool
+    position: Vector3
+    target: Vector3
+    color: Color
+    attenuation: float32
+
+    # Shader locations
+    enabledLoc: int
+    typeLoc: int
+    positionLoc: int
+    targetLoc: int
+    colorLoc: int
+    attenuationLoc: int
+
+#----------------------------------------------------------------------------------
+# Global Variables Definition
+#----------------------------------------------------------------------------------
+var lightsCount = 0  # Current amount of created lights
+
+#----------------------------------------------------------------------------------
+# Module Functions Definition
+#----------------------------------------------------------------------------------
+
+# Send light properties to shader
+# NOTE: Light shader locations should be available
+proc UpdateLightValues(shader: Shader, light: Light) =
+  # Send to shader light enabled state and type
+  SetShaderValue(shader, light.enabledLoc, light.enabled.int32)
+  SetShaderValue(shader, light.typeLoc, light.`type`.int32)
+
+  # Send to shader light position values
+  SetShaderValue(shader, light.positionLoc, light.position)
+
+  # Send to shader light target position values
+  SetShaderValue(shader, light.targetLoc, light.target)
+
+  # Send to shader light color values
+  SetShaderValue(shader, light.colorLoc,
+                 vec4(light.color.r.float32 / 255, light.color.g.float32 / 255,
+                      light.color.b.float32 / 255, light.color.a.float32 / 255))
+
+# Create a light and get shader locations
+proc CreateLight(lightType: LightType, position, target: Vector3,
+                 color: Color, shader: Shader): Light =
+  if lightsCount < MAX_LIGHTS:
+    result.enabled = true
+    result.`type` = lightType.ord
+    result.position = position
+    result.target = target
+    result.color = color
+
+    # NOTE: Lighting shader naming must be the provided ones
+    result.enabledLoc = GetShaderLocation(shader,
+        TextFormat("lights[%i].enabled", lightsCount))
+    result.typeLoc = GetShaderLocation(shader,
+        TextFormat("lights[%i].type", lightsCount))
+    result.positionLoc = GetShaderLocation(shader,
+        TextFormat("lights[%i].position", lightsCount))
+    result.targetLoc = GetShaderLocation(shader,
+        TextFormat("lights[%i].target", lightsCount))
+    result.colorLoc = GetShaderLocation(shader,
+        TextFormat("lights[%i].color", lightsCount))
+
+    UpdateLightValues(shader, result)
+
+    inc lightsCount
+
+#------------------------------------------------------------------------------------
+# Program main entry point
+#------------------------------------------------------------------------------------
 proc run() =
   # Initialization
   #--------------------------------------------------------------------------------------
@@ -40,24 +122,29 @@ proc run() =
                         fovy: 45.0,                      # Camera field-of-view Y
                         projection: CAMERA_PERSPECTIVE.ord)  # Camera projection type
 
-  # Init light system (ambient defaults to 0.1, as in the original)
-  let rlgCtx = RLG_CreateContext()
-  RLG_SetContext(rlgCtx)
+  # Load basic lighting shader
+  var shader = LoadShader(
+      TextFormat("resources/shaders/glsl%i/lighting.vs", GLSL_VERSION),
+      TextFormat("resources/shaders/glsl%i/lighting.fs", GLSL_VERSION))
+  # Get some required shader locations
+  # NOTE: in C, Shader.locs is a fixed array; in Nim it is a seq and a
+  # failed LoadShader leaves it empty, so size it before indexing.
+  shader.locs.setLen(RL_MAX_SHADER_LOCATIONS)
+  shader.locs[SHADER_LOC_VECTOR_VIEW.ord] = GetShaderLocation(shader, "viewPos")
+  # NOTE: "matModel" location name is automatically assigned on shader loading,
+  # no need to get the location again if using that uniform name
+  #shader.locs[SHADER_LOC_MATRIX_MODEL.ord] = GetShaderLocation(shader, "matModel")
 
-  # Create lights (point lights in the original, omni lights here)
-  let lightPositions = [vec3(-2, 1, -2), vec3(2, 1, 2),
-                        vec3(-2, 1, 2), vec3(2, 1, -2)]
-  let lightColors = [YELLOW, RED, GREEN, BLUE]
-  for i in 0 ..< MAX_LIGHTS:
-    RLG_UseLight(i, true)
-    RLG_SetLightType(i, RLG_OMNILIGHT)
-    RLG_SetLightVec3(i, RLG_LIGHT_POSITION, lightPositions[i])
-    RLG_SetLightColor(i, lightColors[i])
+  # Ambient light level (some basic lighting)
+  let ambientLoc = GetShaderLocation(shader, "ambient")
+  SetShaderValue(shader, ambientLoc, vec4(0.1, 0.1, 0.1, 1.0))
 
-  # Generate meshes/models (the original draws a plane and a cube
-  # inside BeginShaderMode; RLG_DrawModel needs models)
-  var plane = LoadModelFromMesh(GenMeshPlane(10.0, 10.0, 1, 1))
-  var cube = LoadModelFromMesh(GenMeshCube(2.0, 4.0, 2.0))
+  # Create lights
+  var lights: array[MAX_LIGHTS, Light]
+  lights[0] = CreateLight(LIGHT_POINT, vec3(-2, 1, -2), Vector3Zero(), YELLOW, shader)
+  lights[1] = CreateLight(LIGHT_POINT, vec3(2, 1, 2), Vector3Zero(), RED, shader)
+  lights[2] = CreateLight(LIGHT_POINT, vec3(-2, 1, 2), Vector3Zero(), GREEN, shader)
+  lights[3] = CreateLight(LIGHT_POINT, vec3(2, 1, -2), Vector3Zero(), BLUE, shader)
 
   SetTargetFPS(60)                   # Set our game to run at 60 frames-per-second
   #--------------------------------------------------------------------------------------
@@ -68,14 +155,17 @@ proc run() =
     #----------------------------------------------------------------------------------
     UpdateCamera(camera, CAMERA_ORBITAL.ord)
 
-    # Update the light system with the camera view position
-    RLG_SetViewPositionV(camera.position)
+    # Update the shader with the camera view vector (points towards { 0.0, 0.0, 0.0 })
+    SetShaderValue(shader, shader.locs[SHADER_LOC_VECTOR_VIEW.ord], camera.position)
 
     # Check key inputs to enable/disable lights
-    if IsKeyPressed(KEY_Y): RLG_ToggleLight(0)
-    if IsKeyPressed(KEY_R): RLG_ToggleLight(1)
-    if IsKeyPressed(KEY_G): RLG_ToggleLight(2)
-    if IsKeyPressed(KEY_B): RLG_ToggleLight(3)
+    if IsKeyPressed(KEY_Y): lights[0].enabled = not lights[0].enabled
+    if IsKeyPressed(KEY_R): lights[1].enabled = not lights[1].enabled
+    if IsKeyPressed(KEY_G): lights[2].enabled = not lights[2].enabled
+    if IsKeyPressed(KEY_B): lights[3].enabled = not lights[3].enabled
+
+    # Update light values (actually, only enable/disable them)
+    for i in 0 ..< MAX_LIGHTS: UpdateLightValues(shader, lights[i])
     #----------------------------------------------------------------------------------
 
     # Draw
@@ -86,17 +176,20 @@ proc run() =
 
     BeginMode3D(camera)
 
-    RLG_DrawModel(plane, Vector3Zero(), 1.0, WHITE)
-    RLG_DrawModel(cube, Vector3Zero(), 1.0, WHITE)
+    BeginShaderMode(shader)
+
+    DrawPlane(Vector3Zero(), vec2(10.0, 10.0), WHITE)
+    DrawCube(Vector3Zero(), 2.0, 4.0, 2.0, WHITE)
+
+    EndShaderMode()
 
     # Draw spheres to show where the lights are
     for i in 0 ..< MAX_LIGHTS:
-      if RLG_IsLightUsed(i):
-        DrawSphereEx(RLG_GetLightVec3(i, RLG_LIGHT_POSITION),
-                     0.2, 8, 8, RLG_GetLightColor(i))
+      if lights[i].enabled:
+        DrawSphereEx(lights[i].position, 0.2, 8, 8, lights[i].color)
       else:
-        DrawSphereWires(RLG_GetLightVec3(i, RLG_LIGHT_POSITION),
-                        0.2, 8, 8, ColorAlpha(RLG_GetLightColor(i), 0.3))
+        DrawSphereWires(lights[i].position, 0.2, 8, 8,
+                        ColorAlpha(lights[i].color, 0.3))
 
     DrawGrid(10, 1.0)
 
@@ -111,10 +204,7 @@ proc run() =
 
   # De-Initialization
   #--------------------------------------------------------------------------------------
-  UnloadModel(plane)     # Unload models
-  UnloadModel(cube)
-
-  RLG_DestroyContext(rlgCtx)
+  UnloadShader(shader)   # Unload shader
 
   CloseWindow()          # Close window and OpenGL context
   #--------------------------------------------------------------------------------------

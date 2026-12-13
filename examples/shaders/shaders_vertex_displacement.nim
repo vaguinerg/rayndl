@@ -11,10 +11,9 @@
 import rayndl
 
 # NOTE (rayndl adaptation): the C original includes raylib's simple
-# examples/shaders/rlights.h helper but never creates a light with
-# it (the displacement shader does its own shading), so there is
-# nothing to migrate to rayndl's lean rlights module (RLG_*)
-# here; the unused include is simply dropped.
+# lights helper header but never creates a light with it (the
+# displacement shader does its own shading), so the unused include
+# is simply dropped here.
 
 const GLSL_VERSION = 330  # PLATFORM_DESKTOP (100 on Android/Web in the C original)
 

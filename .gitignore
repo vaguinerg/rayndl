@@ -7,6 +7,3 @@ screenshot*.png
 
 # Example resources are fetched, not stored (tools/fetch_example_resources.sh)
 examples/*/resources/
-
-# rlights shader sources are fetched too (tools/fetch_example_resources.sh)
-examples/rlights/shaders/
