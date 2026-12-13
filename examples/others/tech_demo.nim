@@ -57,7 +57,7 @@ const SceneNames = [
   "Mipmapped Spheres"]
 const SceneTech = [
   "DrawMeshInstanced: thousands of trees, 2 draw calls",
-  "rlights: moving shadow-casting lights, static GPU geometry",
+  "rlights: moving spotlights with shadows, static GPU geometry",
   "thousands of transparent billboards (lean 2D batch)",
   "rlEnableFrustumCulling: off-screen buildings skipped",
   "GPU skinning: bone matrices only, no CPU vertex deformation",
@@ -72,7 +72,7 @@ const SceneTech = [
 # elements, MSAA 4x, all on frame one) reset the Android GUI
 # on a Galaxy A17, likely GPU memory/watchdog. Ceilings are
 # sized for that class of device (Mali-G68, shared memory).
-const MaxCounts = [15000, 4, 5000, 5000, 250, 4000, 150]
+const MaxCounts = [15000, 8, 5000, 5000, 250, 4000, 150]
   # trees, lights, smoke, buildings, creatures, 2D elements, spheres
 const RampStartFraction = 0.08'f32 # start at 8% of the ceiling
 const RampStepSecs  = 0.75'f32
@@ -240,8 +240,8 @@ proc buildAssets(d: var Demo) =
   UploadMesh(d.trunkMesh, false)
   d.foliageMesh = GenMeshCone(1.1, 3.4, 8)
   UploadMesh(d.foliageMesh, false)
-  d.knotModel = LoadModelFromMesh(GenMeshKnot(1.1, 0.45, 96, 24))
-  d.sphereModel = LoadModelFromMesh(GenMeshSphere(1.0, 24, 32))
+  d.knotModel = LoadModelFromMesh(GenMeshKnot(1.1, 0.45, 48, 16))
+  d.sphereModel = LoadModelFromMesh(GenMeshSphere(1.0, 16, 24))
   d.cubeModel = LoadModelFromMesh(GenMeshCube(1.6, 1.6, 1.6))
   d.smokeTex = makeSmokeTexture()
   d.buildingModel = LoadModelFromMesh(GenMeshCube(1, 1, 1))
@@ -372,13 +372,22 @@ proc ensureRlights(d: var Demo) =
   RLG_SetContext(d.rlgCtx)
   RLG_SetAmbientColor(color(96, 102, 124, 255))
   let lightColors = [color(255, 90, 70, 255), color(80, 200, 255, 255),
-                     color(255, 210, 80, 255), color(150, 255, 140, 255)]
+                     color(255, 210, 80, 255), color(150, 255, 140, 255),
+                     color(255, 120, 220, 255), color(120, 140, 255, 255),
+                     color(255, 160, 60, 255), color(90, 255, 230, 255)]
   for i in 0 ..< MaxCounts[1]:
     RLG_UseLight(i, true)
-    RLG_SetLightType(i, RLG_OMNILIGHT)
-    RLG_EnableShadow(i, 1024)
+    # Spotlights, not omni: one shadow pass per light instead of
+    # six cubemap faces (4 omni at 1024 meant 24 cast passes and
+    # a 5120x5120 atlas - 9 FPS on a Galaxy A17). 8 spots at 512
+    # are 8 passes and a 1536x1536 atlas.
+    RLG_SetLightType(i, RLG_SPOTLIGHT)
+    RLG_EnableShadow(i, 512)
     RLG_SetLightColor(i, lightColors[i mod lightColors.len])
-    RLG_SetLightValue(i, RLG_LIGHT_ENERGY, 3.6)
+    RLG_SetLightValue(i, RLG_LIGHT_ENERGY, 1.1)
+    RLG_SetLightValue(i, RLG_LIGHT_INNER_CUTOFF, 32)
+    RLG_SetLightValue(i, RLG_LIGHT_OUTER_CUTOFF, 48)
+    RLG_SetLightValue(i, RLG_LIGHT_DISTANCE, 70)
     RLG_SetLightTarget(i, 0, 0, 0)
 
 proc sceneLights(d: var Demo, t: float32) =
@@ -395,7 +404,10 @@ proc sceneLights(d: var Demo, t: float32) =
       RLG_SetLightXYZ(i, RLG_LIGHT_POSITION,
                       sin(a) * r, 7.0'f32 + 2.5'f32 * sin(t + i.float32 * 2),
                       cos(a) * r)
-      RLG_SetLightTarget(i, 0, 0, 0)
+      # Aim at a moving point on a ring, not all at the center:
+      # spread color pools instead of one blown-out white spot.
+      let ta = -a * 0.7'f32 + i.float32 * 0.8'f32
+      RLG_SetLightTarget(i, sin(ta) * 9.0'f32, 0, cos(ta) * 9.0'f32)
   var demo = addr d
   for i in 0 ..< lights:
     RLG_UpdateShadowMap(i, proc(shader: Shader) =
@@ -406,8 +418,9 @@ proc sceneLights(d: var Demo, t: float32) =
                RLG_GetLightColor(i))
   d.lightSceneObjects(Shader(), false)
   EndMode3D()
-  d.counterText = fmt"{lights}/{MaxCounts[1]} shadow lights " &
-                  fmt"(max {d.maxReached}), 98 models"
+  d.counterText = fmt"{lights}/{MaxCounts[1]} spot shadow lights " &
+                  fmt"(max {d.maxReached}, rlights limit 8), " &
+                  "512 shadow, 98 models"
 
 proc sceneSmoke(d: var Demo, t: float32) =
   let n = d.rampCount()

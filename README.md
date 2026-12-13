@@ -518,7 +518,8 @@ shadow-casting lights, transparent smoke billboards, a
 frustum-culled city with drawn/culled counters, GPU-skinned
 procedural creatures, a heavy 2D HUD, and mipmapped checker
 spheres. It is a benchmark **by quantity with a fixed ceiling per
-scene** (15,000 trees = 30,000 instances, 4 shadow lights, 5,000
+scene** (15,000 trees = 30,000 instances, 8 spot shadow lights
+(512 shadow maps; omni lights cost six cast passes each), 5,000
 smoke billboards, 5,000 buildings, 250 creatures, 4,000 2D
 elements, 150 spheres): each scene starts at 8% of its ceiling
 and ramps the quantity up every 0.75 s while the FPS stays at or
