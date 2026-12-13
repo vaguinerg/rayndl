@@ -114,6 +114,11 @@ type ConfigFlags* = enum
   FLAG_BORDERLESS_WINDOWED_MODE = 0x00008000
   FLAG_MSAA_4X_HINT = 0x00000020
   FLAG_INTERLACED_HINT = 0x00010000
+  FLAG_DIRECT_SWAPCHAIN_HINT = 0x00020000 ## rayndl extra: render
+    ## straight into the swapchain (no offscreen + fullscreen blit;
+    ## much cheaper on tile-based mobile GPUs). Trade-off:
+    ## LoadImageFromScreen/TakeScreenshot outside the frame cannot
+    ## read the last frame; capture inside the frame instead.
 
 type KeyboardKey* = enum
   KEY_NULL = 0
@@ -333,6 +338,7 @@ type BlendMode* = enum
 
 # ---------------------------------------------------------------- colors
 proc color*(r, g, b, a: int): Color {.inline.} =
+  ## Create a Color from red, green, blue and alpha components (0-255)
   Color(r: r.uint8, g: g.uint8, b: b.uint8, a: a.uint8)
 
 const
@@ -369,11 +375,17 @@ const
   RAD2DEG* = 180.0'f32 / PI_F
 
 # ----------------------------------------------------- handy constructors
-proc vec2*(x, y: float32): Vector2 {.inline.} = Vector2(x: x, y: y)
-proc vec3*(x, y, z: float32): Vector3 {.inline.} = Vector3(x: x, y: y, z: z)
+proc vec2*(x, y: float32): Vector2 {.inline.} =
+  ## Create a Vector2 from its components
+  Vector2(x: x, y: y)
+proc vec3*(x, y, z: float32): Vector3 {.inline.} =
+  ## Create a Vector3 from its components
+  Vector3(x: x, y: y, z: z)
 proc vec4*(x, y, z, w: float32): Vector4 {.inline.} =
+  ## Create a Vector4 from its components
   Vector4(x: x, y: y, z: z, w: w)
 proc rect*(x, y, w, h: float32): Rectangle {.inline.} =
+  ## Create a Rectangle from position and size
   Rectangle(x: x, y: y, width: w, height: h)
 
 # Basic operators (raymath equivalents, a subset).
@@ -387,15 +399,20 @@ proc `-`*(a, b: Vector3): Vector3 {.inline.} =
 proc `*`*(a: Vector3, s: float32): Vector3 {.inline.} =
   vec3(a.x * s, a.y * s, a.z * s)
 proc length*(a: Vector3): float32 {.inline.} =
+  ## Length (magnitude) of a vector
   sqrt(a.x * a.x + a.y * a.y + a.z * a.z)
 proc length*(a: Vector2): float32 {.inline.} = sqrt(a.x * a.x + a.y * a.y)
 proc normalize*(a: Vector3): Vector3 =
+  ## Normalize a vector to unit length (zero vector is returned unchanged)
   let l = a.length
   if l == 0: a else: a * (1.0'f32 / l)
 proc normalize*(a: Vector2): Vector2 =
   let l = a.length
   if l == 0: a else: a * (1.0'f32 / l)
 proc cross*(a, b: Vector3): Vector3 {.inline.} =
+  ## Cross product of two Vector3 values
   vec3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
-proc dot*(a, b: Vector3): float32 {.inline.} = a.x * b.x + a.y * b.y + a.z * b.z
+proc dot*(a, b: Vector3): float32 {.inline.} =
+  ## Dot product of two vectors
+  a.x * b.x + a.y * b.y + a.z * b.z
 proc dot*(a, b: Vector2): float32 {.inline.} = a.x * b.x + a.y * b.y

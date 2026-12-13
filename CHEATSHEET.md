@@ -1277,18 +1277,18 @@ The raylib/rlgl/raymath API (880 functions) mirrors [raylib](https://github.com/
 
 | Function | Description |
 | --- | --- |
-| `Vector4Zero(): Vector4` |  |
-| `Vector4One(): Vector4` |  |
-| `Vector4Add(v1: Vector4, v2: Vector4): Vector4` |  |
-| `Vector4AddValue(v: Vector4, add: float32): Vector4` |  |
-| `Vector4Subtract(v1: Vector4, v2: Vector4): Vector4` |  |
-| `Vector4SubtractValue(v: Vector4, add: float32): Vector4` |  |
-| `Vector4Length(v: Vector4): float32` |  |
-| `Vector4LengthSqr(v: Vector4): float32` |  |
-| `Vector4DotProduct(v1: Vector4, v2: Vector4): float32` |  |
+| `Vector4Zero(): Vector4` | Vector with all components set to zero |
+| `Vector4One(): Vector4` | Vector with all components set to one |
+| `Vector4Add(v1: Vector4, v2: Vector4): Vector4` | Add two vectors |
+| `Vector4AddValue(v: Vector4, add: float32): Vector4` | Add a scalar value to all vector components |
+| `Vector4Subtract(v1: Vector4, v2: Vector4): Vector4` | Subtract two vectors |
+| `Vector4SubtractValue(v: Vector4, add: float32): Vector4` | Subtract a scalar value from all vector components |
+| `Vector4Length(v: Vector4): float32` | Calculate vector length |
+| `Vector4LengthSqr(v: Vector4): float32` | Calculate vector square length |
+| `Vector4DotProduct(v1: Vector4, v2: Vector4): float32` | Calculate dot product of two vectors |
 | `Vector4Distance(v1: Vector4, v2: Vector4): float32` | Calculate distance between two vectors |
 | `Vector4DistanceSqr(v1: Vector4, v2: Vector4): float32` | Calculate square distance between two vectors |
-| `Vector4Scale(v: Vector4, scale: float32): Vector4` |  |
+| `Vector4Scale(v: Vector4, scale: float32): Vector4` | Scale vector by a scalar value |
 | `Vector4Multiply(v1: Vector4, v2: Vector4): Vector4` | Multiply vector by vector |
 | `Vector4Negate(v: Vector4): Vector4` | Negate vector |
 | `Vector4Divide(v1: Vector4, v2: Vector4): Vector4` | Divide vector by vector |
@@ -1364,67 +1364,65 @@ Lighting library by Bigfoot71 (MIT), reimplemented over SDL_GPU. `RLG_DrawMeshIn
 | --- | --- |
 | `EXT_LoadShaderEx(vsCodes, fsCodes: openArray[string], vsCount: int = -1, fsCount: int = -1): uint32` | Load a shader from concatenated code chunks (the first vsCount / fsCount chunks, all of them by default) and return its id, compatible with rayndl's Shader.i... |
 | `RLG_CastMesh(shader: Shader, mesh: Mesh, transform: Matrix)` | Draw a mesh into the shadow map with the depth shader passed to the RLG_UpdateShadowMap callback. |
-| `RLG_CastModel(shader: Shader, model: Model, position: Vector3, scale: float32)` |  |
-| `RLG_CastModelEx(shader: Shader, model: Model, position, rotationAxis: Vector3, rotationAngle: float32, scale: Vector3)` |  |
+| `RLG_CastModel(shader: Shader, model: Model, position: Vector3, scale: float32)` | Draw a model into the shadow map with the depth shader passed to the RLG_UpdateShadowMap callback |
+| `RLG_CastModelEx(shader: Shader, model: Model, position, rotationAxis: Vector3, rotationAngle: float32, scale: Vector3)` | Draw a model into the shadow map with rotation and scale, using the depth shader passed to the RLG_UpdateShadowMap callback |
 | `RLG_CreateContext(): RLG_Context` | Create a new lighting context with the original's defaults. |
 | `RLG_DestroyContext(ctx: RLG_Context)` | Destroy a context, releasing its shaders and shadow atlas. |
-| `RLG_DisableShadow(light: int) # forward` |  |
-| `RLG_DisableShadow(light: int)` |  |
+| `RLG_DisableShadow(light: int)` | Disable shadow casting for a light |
 | `RLG_DrawMesh(mesh: Mesh, material: Material, transform: Matrix)` | Draw a mesh with the context's lighting shader. |
 | `RLG_DrawMeshInstanced(mesh: Mesh, material: Material, transforms: openArray[Matrix])` | Draw many instances of a mesh with the context's lighting shader, one transform per instance (rayndl extension). |
-| `RLG_DrawModel(model: Model, position: Vector3, scale: float32, tint: Color)` |  |
+| `RLG_DrawModel(model: Model, position: Vector3, scale: float32, tint: Color)` | Draw a model with the context's lighting shader |
 | `RLG_DrawModelEx(model: Model, position, rotationAxis: Vector3, rotationAngle: float32, scale: Vector3, tint: Color)` | Draw a model with the context's lighting shader; tint multiplies the albedo color, as in the original. |
 | `RLG_DrawSkybox(skybox: RLG_Skybox)` | Draw the skybox. |
-| `RLG_EnableShadow(light: int, shadowMapResolution: int) # forward` | Enable shadow casting for a light at the given shadow map resolution (per tile/face in the atlas). |
-| `RLG_EnableShadow(light: int, shadowMapResolution: int)` |  |
-| `RLG_GetAmbientColor(): Color` |  |
+| `RLG_EnableShadow(light: int, shadowMapResolution: int)` | Enable shadow casting for a light at the given shadow map resolution (per tile/face in the atlas). |
+| `RLG_GetAmbientColor(): Color` | Get the ambient light color of the active context |
 | `RLG_GetContext(): RLG_Context` | The currently active lighting context, or nil. |
-| `RLG_GetDefaultMap(mapIndex: int): MaterialMap` |  |
+| `RLG_GetDefaultMap(mapIndex: int): MaterialMap` | Get the default material map for a map index |
 | `RLG_GetDefaultMap(mapIndex: MaterialMapIndex): MaterialMap` |  |
-| `RLG_GetLightColor(light: int): Color` |  |
+| `RLG_GetLightColor(light: int): Color` | Get the color of a light |
 | `RLG_GetLightTarget(light: int): Vector3` | Position + direction, as in the original. |
-| `RLG_GetLightType(light: int): RLG_LightType` |  |
-| `RLG_GetLightValue(light: int, property: RLG_LightProperty): float32` |  |
-| `RLG_GetLightVec3(light: int, property: RLG_LightProperty): Vector3` |  |
-| `RLG_GetParallaxLayers(min, max: var int)` |  |
+| `RLG_GetLightType(light: int): RLG_LightType` | Get the type of a light |
+| `RLG_GetLightValue(light: int, property: RLG_LightProperty): float32` | Get a scalar property of a light |
+| `RLG_GetLightVec3(light: int, property: RLG_LightProperty): Vector3` | Get a Vector3 property of a light |
+| `RLG_GetParallaxLayers(min, max: var int)` | Get the minimum and maximum parallax layer counts |
 | `RLG_GetShader(shader: RLG_Shader): ptr Shader` | Pointer to the active context's shader of the given type, or nil when there is no active context. |
-| `RLG_GetShadowBias(light: int): float32` |  |
+| `RLG_GetShadowBias(light: int): float32` | Get the shadow depth bias of a light |
 | `RLG_GetShadowMap(light: int): Texture` | The shadow atlas texture containing this light's tile, or an empty texture when the light has no shadow map. |
-| `RLG_GetViewPosition(): Vector3` |  |
-| `RLG_IsDefaultMapUsed(mapIndex: int): bool` |  |
+| `RLG_GetViewPosition(): Vector3` | Get the view (camera) position used for specular lighting |
+| `RLG_IsDefaultMapUsed(mapIndex: int): bool` | Check whether the default map is used for a map index |
 | `RLG_IsDefaultMapUsed(mapIndex: MaterialMapIndex): bool` |  |
-| `RLG_IsLightUsed(light: int): bool` |  |
-| `RLG_IsMapUsed(mapIndex: int): bool` |  |
+| `RLG_IsLightUsed(light: int): bool` | Check whether a light slot is enabled |
+| `RLG_IsMapUsed(mapIndex: int): bool` | Check whether a material map is sampled by the lighting shader |
 | `RLG_IsMapUsed(mapIndex: MaterialMapIndex): bool` |  |
-| `RLG_IsShadowEnabled(light: int): bool` |  |
+| `RLG_IsShadowEnabled(light: int): bool` | Check whether shadow casting is enabled for a light |
 | `RLG_LightRotate(light: int, axis: Vector3, degrees: float32)` | Rotate the light direction around an arbitrary axis. |
 | `RLG_LightRotateX(light: int, degrees: float32)` | Rotate the light direction around the X axis. |
-| `RLG_LightRotateY(light: int, degrees: float32)` |  |
-| `RLG_LightRotateZ(light: int, degrees: float32)` |  |
+| `RLG_LightRotateY(light: int, degrees: float32)` | Rotate a light around the Y axis by the given degrees |
+| `RLG_LightRotateZ(light: int, degrees: float32)` | Rotate a light around the Z axis by the given degrees |
 | `RLG_LightTranslate(light: int, x, y, z: float32)` | Translate the light position by the given offsets. |
-| `RLG_LightTranslateV(light: int, v: Vector3)` |  |
+| `RLG_LightTranslateV(light: int, v: Vector3)` | Translate a light by a Vector3 offset |
 | `RLG_LoadSkybox(skyboxFileName: string): RLG_Skybox` | Load a skybox from a cubemap-layout image file (layout auto-detected). |
 | `RLG_LoadSkyboxHDR(skyboxFileName: string, size: int, format: int): RLG_Skybox` | Load a skybox from an equirectangular panorama. |
-| `RLG_SetAmbientColor(color: Color)` |  |
+| `RLG_SetAmbientColor(color: Color)` | Set the ambient light color of the active context |
 | `RLG_SetContext(ctx: RLG_Context)` | Set the active lighting context (nil clears it). |
 | `RLG_SetCustomShaderCode(shader: RLG_Shader, vsCode, fsCode: string)` | Set custom shader code for a shader type, used by the next RLG_CreateContext and replacing the active context's shader immediately. |
-| `RLG_SetDefaultMap(mapIndex: int, map: MaterialMap)` |  |
+| `RLG_SetDefaultMap(mapIndex: int, map: MaterialMap)` | Set the default material map for a map index |
 | `RLG_SetDefaultMap(mapIndex: MaterialMapIndex, map: MaterialMap)` |  |
-| `RLG_SetLightColor(light: int, color: Color)` |  |
-| `RLG_SetLightTarget(light: int, x, y, z: float32)` |  |
+| `RLG_SetLightColor(light: int, color: Color)` | Set the color of a light |
+| `RLG_SetLightTarget(light: int, x, y, z: float32)` | Set the target point a light is aimed at |
 | `RLG_SetLightTargetV(light: int, targetPosition: Vector3)` | Point the light at a target position (sets its direction). |
 | `RLG_SetLightType(light: int, typ: RLG_LightType)` | Set the type of a light. |
 | `RLG_SetLightValue(light: int, property: RLG_LightProperty, value: float32)` | Set a float light property (energy, specular, size, cutoffs in degrees, distance, attenuation; color sets a gray color). |
-| `RLG_SetLightVec3(light: int, property: RLG_LightProperty, value: Vector3)` |  |
+| `RLG_SetLightVec3(light: int, property: RLG_LightProperty, value: Vector3)` | Set a Vector3 property of a light |
 | `RLG_SetLightXYZ(light: int, property: RLG_LightProperty, x, y, z: float32)` | Set a Vector3 light property (position, direction, color). |
 | `RLG_SetParallaxLayers(min, max: int)` | Stored for API compatibility; the lean shader has no parallax mapping. |
-| `RLG_SetShadowBias(light: int, value: float32)` |  |
-| `RLG_SetViewPosition(x, y, z: float32)` |  |
-| `RLG_SetViewPositionV(position: Vector3)` |  |
-| `RLG_ToggleLight(light: int)` |  |
+| `RLG_SetShadowBias(light: int, value: float32)` | Set the shadow depth bias of a light |
+| `RLG_SetViewPosition(x, y, z: float32)` | Set the view (camera) position used for specular lighting |
+| `RLG_SetViewPositionV(position: Vector3)` | Set the view (camera) position used for specular lighting, as a Vector3 |
+| `RLG_ToggleLight(light: int)` | Toggle a light on or off |
 | `RLG_UnloadSkybox(skybox: RLG_Skybox)` | Unload a skybox's textures (irradiance aliases cubemap). |
 | `RLG_UpdateShadowMap(light: int, drawFunc: RLG_DrawFunc)` | Render the shadow casters for a light into its atlas tile: drawFunc receives the depth shader and should draw casters with RLG_CastMesh / RLG_CastModel / RLG... |
-| `RLG_UseDefaultMap(mapIndex: int, active: bool)` |  |
+| `RLG_UseDefaultMap(mapIndex: int, active: bool)` | Enable or disable the default map for a map index |
 | `RLG_UseDefaultMap(mapIndex: MaterialMapIndex, active: bool)` |  |
 | `RLG_UseLight(light: int, active: bool)` | Activate/deactivate a light (0 ..< RLG_MAX_LIGHTS_PER_MATERIAL). |
 | `RLG_UseMap(mapIndex: int, active: bool)` | Enable/disable a material map. |
@@ -1579,27 +1577,27 @@ Functions rayndl adds on top of the raylib API (backend info, `Is*Ready` checks,
 | `GetGPUDriverName(): string` | rayndl extra (not in raylib): "vulkan", "metal", "direct3d12"... |
 | `GetScreenshotImage(): Image` | rayndl extra: image captured by LoadImageFromScreen in the frame. |
 | `ImageDrawRectangleLinesEx(dst: var Image, rec: Rectangle, thick: int, color: Color)` | Alias of ImageDrawRectangleLines (the raylib name has no Ex). |
-| `IsAutomationEventRecording(): bool` |  |
+| `IsAutomationEventRecording(): bool` | Check whether automation event recording is active |
 | `IsFontReady(font: Font): bool` | rayndl's earlier name for IsFontValid, kept for compatibility. |
-| `IsImageReady(image: Image): bool` |  |
+| `IsImageReady(image: Image): bool` | Check whether an image is valid and ready to use |
 | `IsMusicPlaying(music: Music): bool` | Alias of IsMusicStreamPlaying. |
-| `IsRenderTextureReady(target: RenderTexture2D): bool` |  |
-| `IsTextureReady(texture: Texture2D): bool` |  |
+| `IsRenderTextureReady(target: RenderTexture2D): bool` | Check whether a render texture is loaded on the GPU |
+| `IsTextureReady(texture: Texture2D): bool` | Check whether a texture is loaded on the GPU |
 | `MatrixToFloat(mat: Matrix): array[16, float32]` | Get float array for Matrix (C macro MatrixToFloat), in m0, m1, m2, ... m15 order as in MatrixToFloatV. |
 | `Vector3ToFloat(vec: Vector3): array[3, float32]` | Get float array for Vector3 (C macro Vector3ToFloat). |
-| `color(r, g, b, a: int): Color` |  |
-| `cross(a, b: Vector3): Vector3` |  |
-| `dot(a, b: Vector3): float32` |  |
+| `color(r, g, b, a: int): Color` | Create a Color from red, green, blue and alpha components (0-255) |
+| `cross(a, b: Vector3): Vector3` | Cross product of two Vector3 values |
+| `dot(a, b: Vector3): float32` | Dot product of two vectors |
 | `dot(a, b: Vector2): float32` |  |
-| `length(a: Vector3): float32` |  |
+| `length(a: Vector3): float32` | Length (magnitude) of a vector |
 | `length(a: Vector2): float32` |  |
-| `normalize(a: Vector3): Vector3` |  |
+| `normalize(a: Vector3): Vector3` | Normalize a vector to unit length (zero vector is returned unchanged) |
 | `normalize(a: Vector2): Vector2` |  |
 | `rayndlMain(body: untyped)` | Cross-platform entry point: on Android it exports SDL_main (calling NimMain first); on desktop it becomes a plain main. |
-| `rect(x, y, w, h: float32): Rectangle` |  |
-| `vec2(x, y: float32): Vector2` |  |
-| `vec3(x, y, z: float32): Vector3` |  |
-| `vec4(x, y, z, w: float32): Vector4` |  |
+| `rect(x, y, w, h: float32): Rectangle` | Create a Rectangle from position and size |
+| `vec2(x, y: float32): Vector2` | Create a Vector2 from its components |
+| `vec3(x, y, z: float32): Vector3` | Create a Vector3 from its components |
+| `vec4(x, y, z, w: float32): Vector4` | Create a Vector4 from its components |
 
 ## Internal helpers
 
@@ -1607,9 +1605,9 @@ Exported only so rayndl's own modules can share them (and so tests can drive aut
 
 | Function | Description |
 | --- | --- |
-| `automationEventTypeName(eventType: int): string` |  |
+| `automationEventTypeName(eventType: int): string` | Name of an automation event type, for display in event lists |
 | `automationFrameTick()` | Internal: advance the automation frame counter. |
-| `baseDataSize(image: Image): int` |  |
+| `baseDataSize(image: Image): int` | Size in bytes of an image's base-level pixel data |
 | `bytesPerPixel(format: int): int` | Bytes per pixel for uncompressed formats, 0 for compressed/unknown. |
 | `clearAutomationEventHandlers()` | Internal: drop all registered playback handlers. |
 | `clearDroppedFiles()` | Internal: reset the dropped-files list (EVENT_DROP_BEGIN). |
@@ -1617,7 +1615,7 @@ Exported only so rayndl's own modules can share them (and so tests can drive aut
 | `currentGesture(): int` | Internal: current gesture before the enabled-flags filter (automation event recording). |
 | `getAutomationFrame(): int` | Internal: current automation frame counter. |
 | `imageToRgba8(image: Image): seq[uint8]` | Base level converted to RGBA8 bytes (rayndl helper, used by the GPU upload path). |
-| `isCompressedFormat(format: int): bool` |  |
+| `isCompressedFormat(format: int): bool` | Check whether a pixel format is a compressed format |
 | `mipLevelOffset(image: Image, level: int): int` | Byte offset of a mipmap level inside image.data (rayndl helper). |
 | `mipLevelSize(width, height, format, level: int): int` | Byte size of one mipmap level (rayndl helper). |
 | `newImage(width, height, format: int): Image` | Zero-filled image in `format` (rayndl helper). |
@@ -1630,7 +1628,7 @@ Exported only so rayndl's own modules can share them (and so tests can drive aut
 | `registerAutomationEventHandler(handler: AutomationEventHandler)` | Internal: register a playback handler that applies events to the real input/window state (see module header). |
 | `registerDroppedFile(path: string)` | Internal: the event loop calls this for every SDL EVENT_DROP_FILE (after clearDroppedFiles() on EVENT_DROP_BEGIN). |
 | `resetGesturesForTest()` | rayndl extra (not in raylib): reset the gesture machine to its initial state (all gestures enabled) and restore the real clock. |
-| `rgba8ToImage(pixels: openArray[uint8], width, height: int): Image` |  |
+| `rgba8ToImage(pixels: openArray[uint8], width, height: int): Image` | Create an Image from raw RGBA8 pixels |
 | `rlRegisterRenderTexture(target: RenderTexture2D): uint32` | rayndl extra: register a RenderTexture2D as an rlgl framebuffer (color + depth attached) and return its id. |
 | `rlRegisterTexture(texture: Texture2D): uint32` | rayndl extra: register a raylib Texture so its pixels can be used through rlgl ids (rlSetTexture, rlBindImageTexture...). |
 | `setGestureCurrent(gesture: int)` | Internal: set the current gesture directly (automation event playback, INPUT_GESTURE). |
@@ -2086,9 +2084,9 @@ MobileBatteryInfo = object
 
 ## Enums
 
-### `ConfigFlags` (16)
+### `ConfigFlags` (17)
 
-`FLAG_VSYNC_HINT = 0x00000040`, `FLAG_FULLSCREEN_MODE = 0x00000002`, `FLAG_WINDOW_RESIZABLE = 0x00000004`, `FLAG_WINDOW_UNDECORATED = 0x00000008`, `FLAG_WINDOW_HIDDEN = 0x00000080`, `FLAG_WINDOW_MINIMIZED = 0x00000200`, `FLAG_WINDOW_MAXIMIZED = 0x00000400`, `FLAG_WINDOW_UNFOCUSED = 0x00000800`, `FLAG_WINDOW_TOPMOST = 0x00001000`, `FLAG_WINDOW_ALWAYS_RUN = 0x00000100`, `FLAG_WINDOW_TRANSPARENT = 0x00000010`, `FLAG_WINDOW_HIGHDPI = 0x00002000`, `FLAG_WINDOW_MOUSE_PASSTHROUGH = 0x00004000`, `FLAG_BORDERLESS_WINDOWED_MODE = 0x00008000`, `FLAG_MSAA_4X_HINT = 0x00000020`, `FLAG_INTERLACED_HINT = 0x00010000`
+`FLAG_VSYNC_HINT = 0x00000040`, `FLAG_FULLSCREEN_MODE = 0x00000002`, `FLAG_WINDOW_RESIZABLE = 0x00000004`, `FLAG_WINDOW_UNDECORATED = 0x00000008`, `FLAG_WINDOW_HIDDEN = 0x00000080`, `FLAG_WINDOW_MINIMIZED = 0x00000200`, `FLAG_WINDOW_MAXIMIZED = 0x00000400`, `FLAG_WINDOW_UNFOCUSED = 0x00000800`, `FLAG_WINDOW_TOPMOST = 0x00001000`, `FLAG_WINDOW_ALWAYS_RUN = 0x00000100`, `FLAG_WINDOW_TRANSPARENT = 0x00000010`, `FLAG_WINDOW_HIGHDPI = 0x00002000`, `FLAG_WINDOW_MOUSE_PASSTHROUGH = 0x00004000`, `FLAG_BORDERLESS_WINDOWED_MODE = 0x00008000`, `FLAG_MSAA_4X_HINT = 0x00000020`, `FLAG_INTERLACED_HINT = 0x00010000`, `FLAG_DIRECT_SWAPCHAIN_HINT = 0x00020000`
 
 ### `KeyboardKey` (110)
 

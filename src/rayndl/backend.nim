@@ -25,7 +25,7 @@
 ##   itself on mobile; ShowMobileKeyboard() (mobile.nim) flips the
 ##   hint and re-starts text input when the app actually wants it.
 
-import std/[math, os, strformat, tables]
+import std/[math, os, sequtils, strformat, tables]
 import sdl3 except Color, GamepadButton, GamepadAxis, Texture, BlendMode, PixelFormat
 import ./types
 import ./shaders
@@ -187,6 +187,7 @@ var
   msaaTex: GPUTexture
   depthTex: GPUTexture
   depthClearedTargets: seq[pointer]
+  directFrame: bool ## screen segments target the swapchain directly
 
   verts*: seq[Vert]
   segments*: seq[Segment]
@@ -1386,8 +1387,17 @@ proc beginFrame*() =
   discard getWindowSize(sdlWindow, w, h)
   if w > 0: screenW = w.int; screenH = h.int
   ensureScreenTextures()
+  # Direct-to-swapchain when possible: the offscreen + fullscreen
+  # blit path costs a full-frame read+write in GPU memory every
+  # frame (very visible on tile-based mobile GPUs). MSAA still
+  # resolves into the offscreen; screenshots download from the
+  # swapchain texture in endFrame.
+  directFrame = msaaTex == nil and
+    (configFlags and FLAG_DIRECT_SWAPCHAIN_HINT.ord.uint32) != 0
   let screenTarget = Target(tex: cast[pointer](
-      if msaaTex != nil: msaaTex else: offscreenTex),
+      if msaaTex != nil: msaaTex
+      elif directFrame: swapTex
+      else: offscreenTex),
     depth: cast[pointer](depthTex), w: offscreenW, h: offscreenH,
     format: swapFormat, samples: sampleCount, isScreen: true)
   # Refresh screen segments created before the frame (pointers may have
@@ -1473,6 +1483,14 @@ proc endFrame*() =
   runBeforeBatchHook() # flush pending rlgl vertices into the frame
   flushVrPending()
   applyClearQuads()
+  if directFrame and (screenshotPath.len > 0 or screenshotToImage):
+    # Screenshot download cannot read the swapchain texture;
+    # execution is deferred, so retarget screen segments to the
+    # offscreen and blit as before for this frame only.
+    directFrame = false
+    for seg in segments.mitems:
+      if seg.isScreen and seg.action == nil:
+        seg.targetTex = cast[pointer](offscreenTex)
   if frameSkipped:
     discard cancelGPUCommandBuffer(cmdBuf)
     cmdBuf = nil
@@ -1504,7 +1522,7 @@ proc endFrame*() =
     uploadToGPUBuffer(copy, addr src, addr dst, true)
     endGPUCopyPass(copy)
   # Segments (screen / render textures) in the order they were drawn.
-  for seg in segments:
+  for segIdx, seg in segments:
     if seg.action != nil:
       seg.action(cmdBuf) # queued rlgl GPU operation, in order
       continue
@@ -1527,7 +1545,7 @@ proc endFrame*() =
       # Cycling is only legal with LOADOP_CLEAR (SDL asserts
       # otherwise); LOAD segments (VR distortion composite,
       # returning from a render texture) must not cycle.
-      cycle: seg.doClear)
+      cycle: seg.doClear and not (directFrame and seg.isScreen))
     let firstForTarget = seg.targetDepth notin depthClearedTargets
     if firstForTarget: depthClearedTargets.add seg.targetDepth
     var depth = GPUDepthStencilTargetInfo(
@@ -1537,7 +1555,13 @@ proc endFrame*() =
       loadOp: if firstForTarget or seg.doClear or seg.clearDepth:
                 GPU_LOADOP_CLEAR
               else: GPU_LOADOP_LOAD,
-      storeOp: GPU_STOREOP_STORE,
+      # Screen depth is never sampled after the frame; storing it
+      # writes the full depth buffer to memory on tile GPUs.
+      storeOp: if seg.isScreen and
+                  not segments[segIdx + 1 .. ^1].anyIt(
+                    it.isScreen and it.action == nil):
+                 GPU_STOREOP_DONT_CARE
+               else: GPU_STOREOP_STORE,
       stencilLoadOp: GPU_LOADOP_DONT_CARE,
       stencilStoreOp: GPU_STOREOP_DONT_CARE,
       cycle: firstForTarget or seg.doClear or seg.clearDepth)
@@ -1652,15 +1676,16 @@ proc endFrame*() =
       bindGPUVertexBuffers(pass, 0, addr binding, 1)
       drawGPUPrimitives(pass, cmd.count.uint32, 1, 0, 0)
     endGPURenderPass(pass)
-  # Blit offscreen -> swapchain.
-  var blit: GPUBlitInfo
-  blit.source = GPUBlitRegion(texture: cast[ptr GPUTexture](offscreenTex),
-    w: swapW, h: swapH)
-  blit.destination = GPUBlitRegion(
-    texture: cast[ptr GPUTexture](swapTex), w: swapW, h: swapH)
-  blit.loadOp = GPU_LOADOP_DONT_CARE
-  blit.filter = GPU_FILTER_NEAREST
-  blitGPUTexture(cmdBuf, addr blit)
+  # Blit offscreen -> swapchain (skipped when rendering direct).
+  if not directFrame:
+    var blit: GPUBlitInfo
+    blit.source = GPUBlitRegion(texture: cast[ptr GPUTexture](offscreenTex),
+      w: swapW, h: swapH)
+    blit.destination = GPUBlitRegion(
+      texture: cast[ptr GPUTexture](swapTex), w: swapW, h: swapH)
+    blit.loadOp = GPU_LOADOP_DONT_CARE
+    blit.filter = GPU_FILTER_NEAREST
+    blitGPUTexture(cmdBuf, addr blit)
   # Screenshot: download the offscreen texture in the same command buffer.
   var shotTb: GPUTransferBuffer
   if screenshotPath.len > 0 or screenshotToImage:

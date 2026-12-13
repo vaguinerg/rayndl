@@ -27,6 +27,38 @@ proc run() =
 rayndlMain: run()
 ```
 
+## Performance vs. raylib (mobile GPUs)
+
+raylib renders with OpenGL, where the driver hides framebuffer traffic.
+rayndl renders through SDL_GPU (Vulkan/Metal), so it controls that
+traffic explicitly — which matters on tile-based mobile GPUs, where
+memory bandwidth, not shading, is usually the bottleneck. Two
+optimizations came out of profiling on a Galaxy A17 (Mali-G68,
+2340x1080), where a simple 3D maze scene went from ~100 to ~200 FPS:
+
+- **Hybrid blit (`FLAG_DIRECT_SWAPCHAIN_HINT`)**: by default rayndl
+  renders to an offscreen texture and blits it to the swapchain every
+  frame (~20-30 MB/frame of traffic at 2340x1080), which keeps
+  screenshots and pixel readback working at any time. With the flag
+  set (and MSAA off), the scene renders **directly to the swapchain**
+  and the blit disappears. Trade-off: `TakeScreenshot` /
+  `LoadImageFromScreen` called *outside* the frame no longer see the
+  last frame (the offscreen texture stays empty); screenshots taken
+  *inside* the frame still work — that frame is retargeted to the
+  offscreen path automatically. Recommended for Android/mobile games,
+  which rarely read the screen back outside the frame:
+
+  ```nim
+  SetConfigFlags(FLAG_FULLSCREEN_MODE.ord.uint32 or
+                 FLAG_DIRECT_SWAPCHAIN_HINT.ord.uint32)
+  ```
+
+- **Screen depth is never stored**: the screen depth buffer uses
+  `STOREOP_DONT_CARE` on the last screen segment of the frame. Screen
+  depth is never sampled afterwards, so writing it to memory
+  (~10 MB/frame at 2340x1080) was pure waste. Always on, no flag, no
+  trade-off; render textures keep their own depth behavior.
+
 ## API coverage: 100% of the raylib cheat sheet
 
 The complete API reference is **[CHEATSHEET.md](CHEATSHEET.md)**:
