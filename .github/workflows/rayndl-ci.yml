@@ -86,9 +86,14 @@ jobs:
       - name: Install glslc (lights macro compiles shaders at build time)
         shell: pwsh
         run: |
-          conda install -y -c conda-forge shaderc
+          # Miniconda ships on the runner but is not on PATH; $env:CONDA
+          # points at its root (C:\Miniconda).
+          & "$env:CONDA\Scripts\conda.exe" install -y -c conda-forge shaderc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $glslc = Get-ChildItem $env:CONDA -Recurse -Filter glslc.exe |
             Select-Object -First 1
+          if (-not $glslc) { throw "glslc.exe not found under $env:CONDA" }
+          & $glslc.FullName --version
           Add-Content $env:GITHUB_PATH $glslc.DirectoryName
       - name: Build SDL3 (MinGW)
         shell: bash
