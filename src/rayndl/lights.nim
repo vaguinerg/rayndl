@@ -122,7 +122,7 @@
 ## resolution (default 1024). GetSunPosition(distance) returns where the sun
 ## "is", for drawing a visible orb.
 
-import std/[macros, math, strutils]
+import std/[macros, math, os, strutils]
 import ./types
 import ./coreutils
 import ./customshaders
@@ -290,6 +290,56 @@ proc decodeBase64(data: string): string {.compileTime.} =
       bits -= 8
       result.add char((acc shr bits) and 0xff)
 
+proc encodeBase64(data: string): string {.compileTime.} =
+  const alphabet =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz" &
+    "0123456789+/"
+  var i = 0
+  while i + 3 <= data.len:
+    let n = (data[i].ord shl 16) or (data[i + 1].ord shl 8) or
+      data[i + 2].ord
+    result.add alphabet[(n shr 18) and 63]
+    result.add alphabet[(n shr 12) and 63]
+    result.add alphabet[(n shr 6) and 63]
+    result.add alphabet[n and 63]
+    i += 3
+  let rem = data.len - i
+  if rem == 1:
+    let n = data[i].ord shl 16
+    result.add alphabet[(n shr 18) and 63]
+    result.add alphabet[(n shr 12) and 63]
+    result.add "=="
+  elif rem == 2:
+    let n = (data[i].ord shl 16) or (data[i + 1].ord shl 8)
+    result.add alphabet[(n shr 18) and 63]
+    result.add alphabet[(n shr 12) and 63]
+    result.add alphabet[(n shr 6) and 63]
+    result.add "="
+
+proc findGlslc(): string {.compileTime.} =
+  ## Locate glslc on the build machine: $GLSLC, then PATH, then
+  ## the usual Vulkan SDK / Android NDK spots. "" when missing.
+  let fromEnv = getEnv("GLSLC")
+  if fromEnv.len > 0: return fromEnv
+  let (_, code) = gorgeEx("glslc --version")
+  if code == 0: return "glslc"
+  let exe = when hostOS == "windows": "glslc.exe" else: "glslc"
+  var candidates: seq[string]
+  let vulkanSdk = getEnv("VULKAN_SDK")
+  if vulkanSdk.len > 0:
+    candidates.add vulkanSdk / "bin" / exe
+  for ndkRoot in [getEnv("ANDROID_NDK_HOME"),
+                  getHomeDir() / "android-sdk" / "ndk"]:
+    if ndkRoot.len == 0 or not dirExists(ndkRoot): continue
+    for _, versionDir in walkDir(ndkRoot):
+      let tools = versionDir / "shader-tools"
+      if not dirExists(tools): continue
+      for _, hostDir in walkDir(tools):
+        candidates.add hostDir / exe
+  for candidate in candidates:
+    if fileExists(candidate): return candidate
+  ""
+
 proc lightsFragSpirvBase64(count: int): string
     {.compileTime.} =
   ## Compile the generated GLSL to SPIR-V with glslc on the
@@ -298,23 +348,40 @@ proc lightsFragSpirvBase64(count: int): string
   ## so reflection names survive and no RelaxedPrecision is
   ## introduced. glslc comes with the Android NDK / Vulkan SDK;
   ## set GLSLC to point at it explicitly.
-  let glsl = lightsFragGlsl(count)
-  let tmp = "${TMPDIR:-/tmp}/rayndl_lights_frag_" & $count
-  let cmd = "GLSLC=${GLSLC:-$(command -v glslc || " &
-    "ls $VULKAN_SDK/bin/glslc " &
-    "$ANDROID_NDK_HOME/shader-tools/*/glslc " &
-    "$HOME/android-sdk/ndk/*/shader-tools/*/glslc " &
-    "2>/dev/null | head -n 1)}; " &
-    "[ -x \"$GLSLC\" ] || { echo 'rayndl lights: glslc " &
-    "not found. Compiling a game that uses the lights " &
-    "module requires glslc on the build machine: it ships " &
-    "with the Android NDK (shader-tools) and the Vulkan " &
-    "SDK. Install one of those or set the GLSLC environment " &
-    "variable to the glslc path.' >&2; exit 1; }; " &
-    "printf %s '" & glsl.replace("'", "'\\''") & "' > " &
-    tmp & ".frag && \"$GLSLC\" -fshader-stage=frag " &
-    tmp & ".frag -o " & tmp & ".spv && " &
-    "base64 < " & tmp & ".spv | tr -d '\\n'"
+  ##
+  ## The GLSL travels base64-encoded inside the command and
+  ## the SPIR-V comes back the same way, so no shell quoting
+  ## of shader source is involved. gorgeEx runs through
+  ## cmd.exe on Windows, so that host gets a PowerShell
+  ## one-liner instead of the POSIX pipeline; the old
+  ## POSIX-only script is what broke the Windows CI build of
+  ## the two examples that call InitLights.
+  let glslc = findGlslc()
+  if glslc.len == 0:
+    error("rayndl lights: glslc not found. Compiling a game " &
+      "that uses the lights module requires glslc on the " &
+      "build machine: it ships with the Android NDK " &
+      "(shader-tools) and the Vulkan SDK. Install one of " &
+      "those or set the GLSLC environment variable to the " &
+      "glslc path.")
+  let glsl64 = encodeBase64(lightsFragGlsl(count))
+  let tmp = getTempDir() / ("rayndl_lights_frag_" & $count)
+  when hostOS == "windows":
+    let cmd = "powershell -NoProfile -NonInteractive " &
+      "-Command \"$glsl=[Text.Encoding]::UTF8.GetString(" &
+      "[Convert]::FromBase64String('" & glsl64 & "')); " &
+      "[IO.File]::WriteAllText('" & tmp & ".frag',$glsl); " &
+      "& '" & glslc & "' -fshader-stage=frag '" & tmp &
+      ".frag' -o '" & tmp & ".spv'; " &
+      "if($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; " &
+      "[Convert]::ToBase64String(" &
+      "[IO.File]::ReadAllBytes('" & tmp & ".spv'))\""
+  else:
+    let cmd = "printf %s '" & glsl64 & "' | base64 -d > " &
+      quoteShell(tmp & ".frag") & " && " & quoteShell(glslc) &
+      " -fshader-stage=frag " & quoteShell(tmp & ".frag") &
+      " -o " & quoteShell(tmp & ".spv") & " && base64 < " &
+      quoteShell(tmp & ".spv") & " | tr -d '\\n'"
   let (output, exitCode) = gorgeEx(cmd)
   if exitCode != 0:
     error("rayndl lights: glslc failed: " & output)
