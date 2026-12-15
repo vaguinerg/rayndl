@@ -5,6 +5,8 @@ name: CI
 # SDL is pinned to release-3.4.22: unpinned main broke the Android
 # build (its Java sources now require API 35; we compile against 34).
 # Each job uploads a zip of the compiled examples as an artifact.
+# No glslc anywhere: embedded shaders are precompiled (lights
+# point lights live in a dynamic SSBO, no compile-time macro).
 
 on:
   push:
@@ -29,8 +31,7 @@ jobs:
           sudo apt-get install -y cmake libx11-dev libxext-dev libxrandr-dev \
             libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev \
             libwayland-dev libxkbcommon-dev libegl1-mesa-dev \
-            libgl1-mesa-dev libvulkan-dev libasound2-dev libpulse-dev \
-            glslc
+            libgl1-mesa-dev libvulkan-dev libasound2-dev libpulse-dev
           git clone --depth 1 --branch release-3.4.22 \
             https://github.com/libsdl-org/SDL SDL3
           cmake -S SDL3 -B SDL3/build -DCMAKE_BUILD_TYPE=Release \
@@ -83,18 +84,6 @@ jobs:
       - uses: jiro4989/setup-nim-action@v2
         with:
           nim-version: '2.2.14'
-      - name: Install glslc (lights macro compiles shaders at build time)
-        shell: pwsh
-        run: |
-          # Miniconda ships on the runner but is not on PATH; $env:CONDA
-          # points at its root (C:\Miniconda).
-          & "$env:CONDA\Scripts\conda.exe" install -y -c conda-forge shaderc
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $glslc = Get-ChildItem $env:CONDA -Recurse -Filter glslc.exe |
-            Select-Object -First 1
-          if (-not $glslc) { throw "glslc.exe not found under $env:CONDA" }
-          & $glslc.FullName --version
-          Add-Content $env:GITHUB_PATH $glslc.DirectoryName
       - name: Build SDL3 (MinGW)
         shell: bash
         run: |
@@ -142,7 +131,7 @@ jobs:
         with:
           nim-version: '2.2.14'
       - name: Install SDL3 (Homebrew, Metal)
-        run: brew install sdl3 shaderc
+        run: brew install sdl3
       - name: Build all examples and tests
         working-directory: rayndl
         run: |
@@ -186,13 +175,13 @@ jobs:
       - name: Install SDK/NDK
         run: |
           sdkmanager "platforms;android-34" "build-tools;34.0.0" \
-            "ndk;27.2.12479018"
+            "ndk;30.0.16248370"
       - name: Build example APKs
         working-directory: rayndl
         env:
           SDL3_SRC: ${{ github.workspace }}/SDL3
           ANDROID_SDK_HOME: ${{ env.ANDROID_HOME }}
-          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/30.0.16248370
         run: |
           bash android/build.sh
           EXAMPLE_MAIN=examples/others/tech_demo.nim \
