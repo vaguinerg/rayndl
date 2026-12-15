@@ -328,9 +328,18 @@ proc findGlslc(): string {.compileTime.} =
   let vulkanSdk = getEnv("VULKAN_SDK")
   if vulkanSdk.len > 0:
     candidates.add vulkanSdk / "bin" / exe
+  # ANDROID_NDK_HOME points at the NDK root itself
+  # (shader-tools directly under it); the home fallback points
+  # at the parent of the version directories. Accept both
+  # shapes for every root.
   for ndkRoot in [getEnv("ANDROID_NDK_HOME"),
+                  getEnv("ANDROID_NDK_ROOT"),
                   getHomeDir() / "android-sdk" / "ndk"]:
     if ndkRoot.len == 0 or not dirExists(ndkRoot): continue
+    for tools in [ndkRoot / "shader-tools"]:
+      if dirExists(tools):
+        for _, hostDir in walkDir(tools):
+          candidates.add hostDir / exe
     for _, versionDir in walkDir(ndkRoot):
       let tools = versionDir / "shader-tools"
       if not dirExists(tools): continue
