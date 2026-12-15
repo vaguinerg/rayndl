@@ -460,13 +460,13 @@ to MSL at runtime.
 ### Android
 
 Example APK (arm64, no Gradle) via `android/build.sh`. Requires JDK 17,
-Android SDK (platform 34, build-tools 34.0.0), NDK r30 LTS
-(30.0.16248370), Nim 2.2.14
+Android SDK (platform 34, build-tools 34.0.0), NDK r27c
+(27.2.12479018), Nim 2.2.14
 (the version rayndl is developed and tested with), the
 bindings at `../nim-sdl3` and the SDL3 source at `~/workspace/SDL3` (or
 `$SDL3_SRC`). Toolchain versions rayndl is developed with:
-SDL 3.4.22 (pinned), NDK r30 LTS, glslc shaderc v2026.5 and
-Vulkan SDK 1.4.363.1 for regenerating embedded shaders
+SDL 3.4.22 (pinned), NDK r27c and its bundled glslc
+(shaderc v2022.3) for regenerating embedded shaders
 (`tools/build_*_shaders.sh`); games using the library need
 none of the shader tools:
 
@@ -596,9 +596,8 @@ OUTPUT_APK=rayndl-lights.apk android/build.sh`.
 
 Built Android-first (Galaxy A17 / Mali-G68): SPIR-V embedded as
 escaped strings (nothing compiles on the device; regenerated
-with a current glslc, shaderc v2026.5 — the glslc bundled in
-Android NDKs is shaderc v2022.3 and generated SPIR-V whose
-SSBO reads returned zeros on the Mali-G68), explicit
+with the glslc bundled in NDK r27c, shaderc v2022.3),
+explicit
 `highp` precision everywhere (Mali really runs
 mediump/RelaxedPrecision in fp16, which breaks world positions
 and shadow depth; desktop SwiftShader always computes fp32 and

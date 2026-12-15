@@ -2,8 +2,8 @@
 # rayndl example APK (Android arm64, no Gradle).
 # Requirements: Nim 2.2.14 at ~/nim-2.2.14 (or $NIM), nim-lang/sdl3 bindings at
 # ~/workspace/nim-sdl3 (or $NIM_SDL3), SDL3 at ~/workspace/SDL3 (or $SDL3_SRC),
-# JDK 17, Android SDK platform 34/build-tools 34.0.0, NDK r30 LTS
-# (30.0.16248370; ANDROID_NDK_HOME overrides).
+# JDK 17, Android SDK platform 34/build-tools 34.0.0, NDK r27c
+# (27.2.12479018; ANDROID_NDK_HOME overrides).
 # Usage: android/build.sh   |   VERSION_CODE=2 VERSION_NAME=1.1 android/build.sh
 #        EXAMPLE_MAIN=examples/others/tech_demo.nim OUTPUT_APK=rayndl-tech-demo.apk android/build.sh
 # LTO is on by default (full, -O3 link step); NIM_LTO=0 android/build.sh disables it.
@@ -19,7 +19,7 @@ SDL=${SDL3_SRC:-$HOME/workspace/SDL3}
 NIM=${NIM:-$HOME/nim-2.2.14/bin/nim}
 [ -x "$NIM" ] || NIM=$(command -v nim)
 [ -n "$NIM" ] && [ -x "$NIM" ] || { echo "nim not found"; exit 1; }
-NDK=${ANDROID_NDK_HOME:-$SDK/ndk/30.0.16248370}
+NDK=${ANDROID_NDK_HOME:-$SDK/ndk/27.2.12479018}
 [ -d "$NDK" ] || NDK=$(ls -d $SDK/ndk/*/ 2>/dev/null | head -n 1)
 [ -d "$NDK" ] || { echo "NDK not found in $SDK/ndk/"; exit 1; }
 EXAMPLE_MAIN=${EXAMPLE_MAIN:-android/main.nim}

@@ -7,10 +7,9 @@
 # Run this on a development machine after editing a lights
 # shader; the device never compiles GLSL (SDL compiles the
 # embedded MSL at runtime on macOS).
-# Use a current glslc (shaderc v2026.5): the glslc bundled in
-# Android NDKs is shaderc v2022.3 and generated SPIR-V whose
-# SSBO reads returned zeros on the Galaxy A17's Mali-G68.
-# Set GLSLC to point at the new one explicitly.
+# Default glslc is the one bundled in NDK r27c (shaderc
+# v2022.3), the toolchain rayndl is developed with; set GLSLC
+# to override.
 # No optimization flags: reflection names must survive so
 # GetShaderLocation works by uniform name.
 # Blobs are escaped string literals, not byte arrays: large const
@@ -22,7 +21,8 @@ mkdir -p build/shaders
 
 GLSLC="${GLSLC:-}"
 if [ -z "$GLSLC" ]; then
-  for c in "$HOME/tools/glslc-2026.5/glslc" \
+  for c in "$HOME/android-sdk/ndk/27.2.12479018/shader-tools/linux-x86_64/glslc" \
+           "$HOME/android-sdk/ndk/27.2.12479018/shader-tools/darwin-x86_64/glslc" \
            "$(command -v glslc || true)" \
            "$HOME"/android-sdk/ndk/*/shader-tools/linux-x86_64/glslc \
            "$HOME"/android-sdk/ndk/*/shader-tools/darwin-x86_64/glslc; do
