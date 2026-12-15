@@ -942,6 +942,7 @@ MODULE_SECTIONS = [
     ("reasings", "reasings (easing functions)"),
     ("mobile", "mobile (rayndl extension)"),
     ("lights", "lights (rayndl extension)"),
+    ("debugoverlay", "debugoverlay (rayndl extension)"),
 ]
 # Exported names that are rayndl additions, not raylib API and not
 # part of an extra module. Everything else exported but unknown to
@@ -1336,6 +1337,15 @@ def main():
                   "point lights with compile-time capacity "
                   "declared in InitLights(n). "
                   "See the lights section of the README.",
+        "debugoverlay": "rayndl extension (not raylib API): "
+                  "one-call performance debug panel - "
+                  "DrawDebugOverlay() shows measured frame "
+                  "time with a 120-frame history graph, CPU "
+                  "record/submit time, draw calls, triangles, "
+                  "uploads and live GPU resources. No true GPU "
+                  "time: SDL_GPU has no portable timestamp "
+                  "query. See the debug overlay section of "
+                  "the README.",
         "mobile": "rayndl extension (not raylib API): on-screen "
                   "keyboard, accelerometer/gyroscope, orientation, "
                   "battery, safe area, keep-screen-awake and "

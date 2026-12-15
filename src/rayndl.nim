@@ -37,11 +37,12 @@ import rayndl/reasings
 import rayndl/mobile
 import rayndl/culling
 import rayndl/lights
+import rayndl/debugoverlay
 
 export types, window, input, shapes, textures, text, camera3d
 export raymath, coreutils, audio, images, textutils, models
 export customshaders, vr, rlgl, raygui, reasings, mobile
-export culling, lights
+export culling, lights, debugoverlay
 # gestures is re-exported through input (export gestures there)
 
 # ---------------------------------------------------------- colors (raylib)

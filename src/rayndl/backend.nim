@@ -475,6 +475,25 @@ var
   frameBoneUploadBytes*: int ## bone-matrix uniform bytes pushed
     ## last frame (capacity * 64 per internally-skinned draw)
   frameDrawCalls*: int ## GPU draw calls issued last frame
+  frameTriangles*: int ## triangles submitted last frame
+    ## (instances multiplied in; lines not counted)
+  frameVertices*: int ## vertices/indices submitted last frame
+  frameInstancesDrawn*: int ## instances drawn last frame
+  framePipelineSwitches*: int ## pipeline binds that changed
+    ## the bound pipeline last frame
+  frameTextureBinds*: int ## draws whose texture differed from
+    ## the previous draw last frame
+  frameRenderPasses*: int ## render passes begun last frame
+  frameSegments*: int ## draw segments (target switches) last frame
+  frameUniformBytes*: int ## uniform bytes pushed last frame
+    ## (static-mesh block + custom snapshots + bones)
+  frameBlit*: bool ## fullscreen offscreen->swapchain blit ran
+  frameDirectSwapchain*: bool ## screen drew direct to swapchain
+  frameCpuRecordMs*: float32 ## CPU ms from BeginDrawing to
+    ## EndDrawing's submit (update + draw recording)
+  frameSubmitMs*: float32 ## CPU ms inside endFrame (upload +
+    ## record + submit; includes any vsync wait in acquire)
+  frameCounter*: int ## frames begun since InitWindow
   frameOpaqueNoBlendDraws*: int ## of those, proven-opaque mesh
     ## draws issued with blending disabled last frame
     ## (FLAG_OPAQUE_NO_BLEND_HINT); 0 while the flag is off
@@ -2302,6 +2321,7 @@ proc ensureScreenTextures() =
   logMsg(fmt"swapchain {swapW}x{swapH}")
 
 proc beginFrame*() =
+  inc frameCounter
   updateRenderScaleGovernor()
   frameRenderScaleComposites = 0
   # Does not clear verts/segments: the raylib pattern draws into a render
@@ -2329,6 +2349,7 @@ proc beginFrame*() =
   # swapchain texture in endFrame.
   directFrame = msaaTex == nil and
     (configFlags and FLAG_DIRECT_SWAPCHAIN_HINT.ord.uint32) != 0
+  frameDirectSwapchain = directFrame
   let screenTarget = Target(tex: cast[pointer](
       if msaaTex != nil: msaaTex
       elif directFrame: swapTex
@@ -2413,6 +2434,9 @@ proc applyClearQuads() =
       i = 0 # a later clear in the same segment wins over this one
 
 proc endFrame*() =
+  let submitStartNS = getTicksNS()
+  defer: frameSubmitMs =
+    (getTicksNS() - submitStartNS).float32 / 1.0e6'f32
   inFrame = false
   if cmdBuf == nil: return
   runBeforeBatchHook() # flush pending rlgl vertices into the frame
@@ -2441,6 +2465,15 @@ proc endFrame*() =
     frameInstances.len * sizeof(Mat4)
   frameBoneUploadBytes = 0
   frameDrawCalls = 0
+  frameTriangles = 0
+  frameVertices = 0
+  frameInstancesDrawn = 0
+  framePipelineSwitches = 0
+  frameTextureBinds = 0
+  frameRenderPasses = 0
+  frameSegments = 0
+  frameUniformBytes = 0
+  frameBlit = not directFrame
   frameOpaqueNoBlendDraws = 0
   for seg in segments:
     for cmd in seg.cmds:
@@ -2552,7 +2585,10 @@ proc endFrame*() =
     uploadToGPUBuffer(copy, addr src, addr dst, true)
     endGPUCopyPass(copy)
   # Segments (screen / render textures) in the order they were drawn.
+  var lastPipeline: pointer
+  var lastTex: pointer
   for segIdx, seg in segments:
+    inc frameSegments
     if seg.action != nil:
       seg.action(cmdBuf) # queued rlgl GPU operation, in order
       continue
@@ -2604,6 +2640,9 @@ proc endFrame*() =
       stencilLoadOp: GPU_LOADOP_DONT_CARE,
       stencilStoreOp: GPU_STOREOP_DONT_CARE,
       cycle: firstForTarget or seg.doClear or seg.clearDepth)
+    inc frameRenderPasses
+    lastPipeline = nil
+    lastTex = nil
     let pass = beginGPURenderPass(cmdBuf, addr color, 1, addr depth)
     if pass == nil:
       logMsg("beginGPURenderPass failed: " & $getError())
@@ -2613,7 +2652,25 @@ proc endFrame*() =
     for cmd in seg.cmds:
       if cmd.count == 0: continue
       inc frameDrawCalls
-      bindGPUGraphicsPipeline(pass, pipelineFor(cmd, seg))
+      let inst = max(cmd.instanceCount, 1)
+      frameInstancesDrawn += inst
+      frameVertices += cmd.count * inst
+      if cmd.prim == pkTri:
+        frameTriangles += (cmd.count div 3) * inst
+      if cmd.tex != lastTex:
+        inc frameTextureBinds
+        lastTex = cmd.tex
+      if cmd.vertUniforms != nil:
+        frameUniformBytes += cmd.vertUniforms[].len
+      if cmd.fragUniforms != nil:
+        frameUniformBytes += cmd.fragUniforms[].len
+      if cmd.staticBuf != nil:
+        frameUniformBytes += cmd.staticUniforms.len
+      let pipe = pipelineFor(cmd, seg)
+      if cast[pointer](pipe) != lastPipeline:
+        inc framePipelineSwitches
+        lastPipeline = cast[pointer](pipe)
+      bindGPUGraphicsPipeline(pass, pipe)
       if cmd.viewportOn:
         # Clamp to the target: SDL asserts on oversized viewports
         # (e.g. a screen-sized rlViewport while rendering to a
@@ -2890,3 +2947,51 @@ proc savePng*(path: string, pixels: seq[uint8], w, h: int,
     for i in countup(0, px.len - 4, 4): swap(px[i], px[i + 2])
   stbiWritePng(path.cstring, w.cint, h.cint, 4, addr px[0],
                (w * 4).cint) != 0
+
+# ------------------------------------------------- debug overlay stats
+type FrameStats* = object
+  ## Snapshot for the debug overlay (debugoverlay.nim). All values
+  ## are measured, never estimated, except textureBytes (w*h*bpp
+  ## of registered textures, no mip chain accounting).
+  drawCalls*, triangles*, vertices*, instances*: int
+  pipelineSwitches*, textureBinds*, renderPasses*, segments*: int
+  vertexUploadBytes*, boneUploadBytes*, uniformBytes*: int
+  opaqueNoBlendDraws*: int
+  blit*, directSwapchain*: bool
+  cpuRecordMs*, submitMs*: float32
+  staticBufferCount*, staticBufferBytes*: int
+  textureCount*, textureBytes*: int
+  pipelineCount*, samplerCount*: int
+  batchBufferBytes*: int ## frame batch buffer capacities
+
+proc frameStats*(): FrameStats =
+  result = FrameStats(
+    drawCalls: frameDrawCalls, triangles: frameTriangles,
+    vertices: frameVertices, instances: frameInstancesDrawn,
+    pipelineSwitches: framePipelineSwitches,
+    textureBinds: frameTextureBinds,
+    renderPasses: frameRenderPasses, segments: frameSegments,
+    vertexUploadBytes: frameVertexUploadBytes,
+    boneUploadBytes: frameBoneUploadBytes,
+    uniformBytes: frameUniformBytes,
+    opaqueNoBlendDraws: frameOpaqueNoBlendDraws,
+    blit: frameBlit, directSwapchain: frameDirectSwapchain,
+    cpuRecordMs: frameCpuRecordMs, submitMs: frameSubmitMs,
+    pipelineCount: pipelines.len, samplerCount: samplers.len,
+    batchBufferBytes: vertCapacity * sizeof(Vert) +
+      slimVertCapacity * sizeof(SlimVert) +
+      slimIndexCapacity * sizeof(uint32) +
+      instanceCapacity * sizeof(Mat4))
+  for _, buf in staticBuffers:
+    inc result.staticBufferCount
+    result.staticBufferBytes += buf.bytes + buf.fullBytes
+  for _, tex in textureIdRegistry:
+    inc result.textureCount
+    let bpp = case tex.gpuFormat
+      of GPU_TEXTUREFORMAT_R8_UNORM: 1
+      of GPU_TEXTUREFORMAT_R8G8_UNORM,
+         GPU_TEXTUREFORMAT_D16_UNORM: 2
+      of GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT,
+         GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT: 8
+      else: 4
+    result.textureBytes += tex.w * tex.h * bpp

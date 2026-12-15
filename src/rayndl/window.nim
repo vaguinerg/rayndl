@@ -404,6 +404,8 @@ proc SwapScreenBuffer*() =
   ## call it instead of EndDrawing() to present without the frame
   ## timing and event polling EndDrawing() also performs.
   if inFrame:
+    frameCpuRecordMs =
+      (getTicksNS() - lastFrameNS).float32 / 1.0e6'f32
     endFrame()
 
 proc PollInputEvents*() =
