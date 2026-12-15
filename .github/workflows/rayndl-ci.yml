@@ -1,0 +1,180 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: rayndl
+      - name: Clone nim-lang/sdl3 bindings (sibling of the repo)
+        run: git clone --depth 1 https://github.com/nim-lang/sdl3 nim-sdl3
+      - uses: jiro4989/setup-nim-action@v2
+        with:
+          nim-version: '2.2.14'
+      - name: SDL3 dependencies and build (X11 + Wayland + Vulkan)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake libx11-dev libxext-dev libxrandr-dev \
+            libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev \
+            libwayland-dev libxkbcommon-dev libegl1-mesa-dev \
+            libgl1-mesa-dev libvulkan-dev libasound2-dev libpulse-dev \
+            glslc
+          git clone --depth 1 https://github.com/libsdl-org/SDL SDL3
+          cmake -S SDL3 -B SDL3/build -DCMAKE_BUILD_TYPE=Release \
+            -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TESTS=OFF \
+            -DSDL_EXAMPLES=OFF -DSDL_VULKAN=ON -DSDL_GPU=ON
+          cmake --build SDL3/build -j4
+      - name: API and examples coverage (raylib 5.5 headers)
+        run: |
+          mkdir -p ~/workspace
+          git clone --depth 1 --branch 5.5 \
+            https://github.com/raysan5/raylib ~/workspace/raylib-5.5
+          # raygui/reasings checks look for ../raylib-5.5 next to the repo
+          ln -s ~/workspace/raylib-5.5 raylib-5.5
+          cd rayndl
+          python3 tools/check_api_coverage.py
+          python3 tools/check_examples_coverage.py ~/workspace/raylib-5.5
+          python3 tools/check_raygui_coverage.py
+          python3 tools/check_reasings_coverage.py
+      - name: Build all examples
+        working-directory: rayndl
+        run: bash tools/build_examples.sh
+      - name: Build all tests
+        working-directory: rayndl
+        run: |
+          mkdir -p build/tests
+          for t in tests/test_*.nim; do
+            nim c --hints:off -o:build/tests/$(basename $t .nim) $t
+          done
+      - name: "Run tests (no GPU on the runner: API checks + SKIP)"
+        working-directory: rayndl
+        env:
+          LD_LIBRARY_PATH: ${{ github.workspace }}/SDL3/build
+          SDL_VIDEODRIVER: dummy
+          SDL_AUDIODRIVER: dummy
+        run: |
+          for t in build/tests/test_*; do
+            echo "== $t"
+            ./$t
+          done
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: rayndl
+      - name: Clone nim-lang/sdl3 bindings
+        run: git clone --depth 1 https://github.com/nim-lang/sdl3 nim-sdl3
+      - uses: jiro4989/setup-nim-action@v2
+        with:
+          nim-version: '2.2.14'
+      - name: Build SDL3 (MinGW)
+        shell: bash
+        run: |
+          git clone --depth 1 https://github.com/libsdl-org/SDL SDL3
+          cmake -S SDL3 -B SDL3/build -G "MinGW Makefiles" \
+            -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=ON -DSDL_STATIC=OFF \
+            -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_VULKAN=ON -DSDL_GPU=ON
+          cmake --build SDL3/build -j4
+      - name: Build example and tests
+        working-directory: rayndl
+        shell: bash
+        run: |
+          mkdir -p build/examples
+          nim c -d:release --hints:off -o:build/examples/basic_window.exe \
+            examples/basic_window.nim
+          nim c -d:release --hints:off -o:build/examples/basic_3d.exe \
+            examples/basic_3d.nim
+          mkdir -p build/tests
+          for t in tests/test_*.nim; do
+            nim c --hints:off -o:build/tests/$(basename $t .nim).exe $t
+          done
+          cp ../SDL3/build/SDL3.dll build/tests/ || \
+            cp ../SDL3/build/libSDL3.dll build/tests/
+      - name: Run tests
+        working-directory: rayndl
+        shell: bash
+        env:
+          SDL_VIDEODRIVER: dummy
+          SDL_AUDIODRIVER: dummy
+        run: |
+          for t in build/tests/test_*.exe; do
+            echo "== $t"
+            ./$t
+          done
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: rayndl
+      - name: Clone nim-lang/sdl3 bindings
+        run: git clone --depth 1 https://github.com/nim-lang/sdl3 nim-sdl3
+      - uses: jiro4989/setup-nim-action@v2
+        with:
+          nim-version: '2.2.14'
+      - name: Install SDL3 (Homebrew, Metal)
+        run: brew install sdl3
+      - name: Build examples and tests
+        working-directory: rayndl
+        run: |
+          mkdir -p build/examples
+          for e in basic_window basic_shapes basic_3d textures; do
+            nim c -d:release --hints:off -o:build/examples/$e examples/$e.nim
+          done
+          mkdir -p build/tests
+          for t in tests/test_*.nim; do
+            nim c --hints:off -o:build/tests/$(basename $t .nim) $t
+          done
+      - name: Run tests
+        working-directory: rayndl
+        env:
+          SDL_VIDEODRIVER: dummy
+          SDL_AUDIODRIVER: dummy
+        run: |
+          for t in build/tests/test_*; do
+            echo "== $t"
+            ./$t
+          done
+
+  android:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: rayndl
+      - name: Clone bindings and SDL3
+        run: |
+          git clone --depth 1 https://github.com/nim-lang/sdl3 nim-sdl3
+          git clone --depth 1 https://github.com/libsdl-org/SDL SDL3
+      - uses: jiro4989/setup-nim-action@v2
+        with:
+          nim-version: '2.2.14'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - name: Install SDK/NDK
+        run: |
+          sdkmanager "platforms;android-34" "build-tools;34.0.0" \
+            "ndk;27.2.12479018"
+      - name: Build example APK
+        working-directory: rayndl
+        env:
+          SDL3_SRC: ${{ github.workspace }}/SDL3
+          ANDROID_SDK_HOME: ${{ env.ANDROID_HOME }}
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+        run: bash android/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rayndl-example-apk
+          path: rayndl/build/android/rayndl-example.apk
