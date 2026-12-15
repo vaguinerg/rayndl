@@ -1334,8 +1334,9 @@ def main():
         "lights": "rayndl extension (not raylib API): a "
                   "simplified light and shadow implementation - "
                   "ambient, one shadowed directional sun, "
-                  "point lights with compile-time capacity "
-                  "declared in InitLights(n). "
+                  "dynamic point lights in an SSBO that "
+                  "grows on demand (InitLights() takes no "
+                  "count). "
                   "See the lights section of the README.",
         "debugoverlay": "rayndl extension (not raylib API): "
                   "one-call performance debug panel - "

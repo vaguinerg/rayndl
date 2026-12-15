@@ -2413,6 +2413,34 @@ proc reflectMsl(code: string, fragment: bool): ReflectedStage =
           result.samplers.add SamplerInfo(name: name, slot: slot,
                                           stage: stage, cube: cube)
     i = close + 3
+  # Storage buffers: `device const T *name [[buffer(N)]]` with
+  # N >= 1 (SDL_GPU MSL order: uniform buffers first, then
+  # storage buffers; [[buffer(0)]] is the uniform block).
+  # glBinding follows the Vulkan convention the rest of rayndl
+  # uses for rlBindShaderBuffer: fragment samplers take
+  # bindings 0.. and storage follows, so [[buffer(1)]] with one
+  # uniform block maps to binding 2 when two samplers precede
+  # it. We record slot + 1, which matches the lights module
+  # (2 samplers, storage at binding 2); the backend binds by
+  # this index into boundStorageBuffers.
+  i = 0
+  while i < src.len:
+    let j = src.find("[[buffer(", i)
+    if j < 0: break
+    let close = src.find(")]]", j)
+    if close < 0: break
+    var slot = 0
+    try: slot = parseInt(src[j + 9 ..< close].strip())
+    except ValueError: discard
+    if slot >= 1:
+      let before = src[max(0, j - 120) ..< j]
+      if "device" in before:
+        let nameParts = before.strip().splitWhitespace()
+        var name = if nameParts.len > 0: nameParts[^1] else: ""
+        name = name.strip(chars = {'*'})
+        result.storage.add StorageInfo(blockName: name,
+          instance: name, glBinding: slot + 1, readonly: true)
+    i = close + 3
   if not fragment:
     i = 0
     while i < src.len:

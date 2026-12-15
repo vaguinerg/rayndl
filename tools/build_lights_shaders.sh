@@ -1,12 +1,16 @@
 #!/bin/bash
 # Regenerates src/rayndl/lightsshaders.nim (embedded SPIR-V + MSL)
 # from shaders/lights_*.{vert,frag} and shaders/lights_*.metal.
-# The lit fragment shader is NOT embedded here: the InitLights
-# macro generates it per point-light count at game compile time
-# from shaders/lights_lit.frag / lights_lit_frag.metal.
+# The lit fragment shader IS embedded here, like the rest:
+# point lights live in a dynamic SSBO, so one precompiled
+# shader serves any light count and games need no glslc.
 # Run this on a development machine after editing a lights
 # shader; the device never compiles GLSL (SDL compiles the
 # embedded MSL at runtime on macOS).
+# Use a current glslc (shaderc v2026.5): the glslc bundled in
+# Android NDKs is shaderc v2022.3 and generated SPIR-V whose
+# SSBO reads returned zeros on the Galaxy A17's Mali-G68.
+# Set GLSLC to point at the new one explicitly.
 # No optimization flags: reflection names must survive so
 # GetShaderLocation works by uniform name.
 # Blobs are escaped string literals, not byte arrays: large const
@@ -16,15 +20,18 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 mkdir -p build/shaders
 
-GLSLC="${GLSLC:-$(command -v glslc || true)}"
+GLSLC="${GLSLC:-}"
 if [ -z "$GLSLC" ]; then
-  for c in "$HOME"/android-sdk/ndk/*/shader-tools/linux-x86_64/glslc \
+  for c in "$HOME/tools/glslc-2026.5/glslc" \
+           "$(command -v glslc || true)" \
+           "$HOME"/android-sdk/ndk/*/shader-tools/linux-x86_64/glslc \
            "$HOME"/android-sdk/ndk/*/shader-tools/darwin-x86_64/glslc; do
-    [ -x "$c" ] && GLSLC="$c" && break
+    [ -n "$c" ] && [ -x "$c" ] && GLSLC="$c" && break
   done
 fi
 [ -n "$GLSLC" ] || { echo "glslc not found (set GLSLC)"; exit 1; }
 echo "glslc: $GLSLC"
+"$GLSLC" --version | head -1
 "$GLSLC" -fshader-stage=vert shaders/lights_lit.vert \
     -o build/shaders/lights_lit_vert.spv
 "$GLSLC" -fshader-stage=vert -DINSTANCED shaders/lights_lit.vert \
@@ -35,6 +42,11 @@ echo "glslc: $GLSLC"
     -o build/shaders/lights_depth_instanced_vert.spv
 "$GLSLC" -fshader-stage=frag shaders/lights_depth.frag \
     -o build/shaders/lights_depth_frag.spv
+# --target-env=vulkan1.1: SPIR-V 1.3 storage blocks reflect as
+# StorageBuffer; 1.0 emits BufferBlock+Uniform, which the
+# reflection does not recognize as storage.
+"$GLSLC" -fshader-stage=frag --target-env=vulkan1.1 \
+    shaders/lights_lit.frag -o build/shaders/lights_lit_frag.spv
 
 python3 - <<'PYEOF'
 def resolve(src, defines):
@@ -87,7 +99,8 @@ with open("src/rayndl/lightsshaders.nim", "w") as out:
                     ("lightsDepthVertSpirv", "lights_depth_vert.spv"),
                     ("lightsDepthInstancedVertSpirv",
                      "lights_depth_instanced_vert.spv"),
-                    ("lightsDepthFragSpirv", "lights_depth_frag.spv")]:
+                    ("lightsDepthFragSpirv", "lights_depth_frag.spv"),
+                    ("lightsLitFragSpirv", "lights_lit_frag.spv")]:
         emit_escaped(name, "build/shaders/" + f, out)
     for name, f, defines in [
             ("lightsLitVertMsl", "shaders/lights_lit_vert.metal",
@@ -99,6 +112,8 @@ with open("src/rayndl/lightsshaders.nim", "w") as out:
             ("lightsDepthInstancedVertMsl",
              "shaders/lights_depth_vert.metal", {"INSTANCED"}),
             ("lightsDepthFragMsl", "shaders/lights_depth_frag.metal",
+             set()),
+            ("lightsLitFragMsl", "shaders/lights_lit_frag.metal",
              set())]:
         emit_msl(name, f, defines, out)
 print("src/rayndl/lightsshaders.nim ok")

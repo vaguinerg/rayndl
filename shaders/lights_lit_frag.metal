@@ -4,7 +4,7 @@ using namespace metal;
 // shaders/lights_lit.frag (same uniforms, samplers and math;
 // see src/rayndl/lights.nim). Deliberately simple: ambient +
 // Lambert diffuse + a small Blinn specular, one shadowed
-// directional "sun" and point lights (compile-time capacity) without shadows.
+// directional "sun" and point lights (dynamic storage buffer) without shadows.
 struct FSIn {
     float4 pos [[position]];
     float4 color;
@@ -18,17 +18,24 @@ struct RayndlUniforms {
     float4 sunDir;       // xyz: direction TO the sun, w: shadows on
     float4 sunColor;     // rgb: sun color * intensity
     float4 viewPos;      // xyz: camera position
-    float4 pointPos[RAYNDL_MAX_POINT_LIGHTS];  // xyz: position, w: range (0 = off)
-    float4 pointColor[RAYNDL_MAX_POINT_LIGHTS];// rgb: color * intensity
+    float4 pointLightParams; // x: live point light count
     float4 colDiffuse;   // material diffuse color * draw tint
     float4 shadowParams; // x: shadow texel size, y: depth bias
+};
+// Point lights in a storage buffer: SDL_GPU MSL order is
+// uniform buffers first, then storage buffers, so the uniform
+// block is [[buffer(0)]] and this is [[buffer(1)]].
+struct PointLight {
+    float4 position; // xyz: position, w: range (0 = off)
+    float4 color;    // rgb: color * intensity
 };
 fragment float4 main0(FSIn in [[stage_in]],
                       texture2d<float> texture0Tex [[texture(0)]],
                       sampler texture0Smp [[sampler(0)]],
                       texture2d<float> shadowMapTex [[texture(1)]],
                       sampler shadowMapSmp [[sampler(1)]],
-                      constant RayndlUniforms &u [[buffer(0)]]) {
+                      constant RayndlUniforms &u [[buffer(0)]],
+                      device const PointLight *pointLights [[buffer(1)]]) {
     float4 tex = texture0Tex.sample(texture0Smp, in.uv);
     float3 albedo = tex.rgb * in.color.rgb * u.colDiffuse.rgb;
     float alpha = tex.a * in.color.a * u.colDiffuse.a;
@@ -69,18 +76,19 @@ fragment float4 main0(FSIn in [[stage_in]],
              pow(max(dot(n, halfDir), 0.0), 32.0) * 0.25 * diff;
 
     // Point lights (no shadows, quadratic falloff to range).
-    for (int i = 0; i < RAYNDL_MAX_POINT_LIGHTS; i++) {
-        float range = u.pointPos[i].w;
+    int lightCount = int(u.pointLightParams.x);
+    for (int i = 0; i < lightCount; i++) {
+        float range = pointLights[i].position.w;
         if (range <= 0.0) continue;
-        float3 toLight = u.pointPos[i].xyz - in.worldPos;
+        float3 toLight = pointLights[i].position.xyz - in.worldPos;
         float dist = length(toLight);
         float3 pl = toLight / max(dist, 1e-4);
         float att = clamp(1.0 - dist / range, 0.0, 1.0);
         att *= att;
         float pdiff = max(dot(n, pl), 0.0);
-        light += u.pointColor[i].rgb * pdiff * att;
+        light += pointLights[i].color.rgb * pdiff * att;
         float3 phalf = normalize(pl + viewDir);
-        light += u.pointColor[i].rgb * att *
+        light += pointLights[i].color.rgb * att *
                  pow(max(dot(n, phalf), 0.0), 32.0) * 0.25 * pdiff;
     }
 

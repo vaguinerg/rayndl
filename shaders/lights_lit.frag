@@ -1,6 +1,9 @@
 #version 450
-// Template: RAYNDL_MAX_POINT_LIGHTS is substituted by the
-// InitLights macro at Nim compile time before glslc runs.
+// Embedded precompiled SPIR-V (tools/build_lights_shaders.sh,
+// glslc shaderc v2026.5, --target-env=vulkan1.1 so the storage
+// block reflects as StorageBuffer). Point lights live in an
+// SSBO: dynamic count, no compile-time capacity, no glslc
+// needed to build a game that uses lights.
 // Full precision everywhere, declared explicitly: on Mali
 // (Galaxy A17) RelaxedPrecision/mediump would run in fp16 and
 // break world positions, shadow matrices and depth bias,
@@ -10,7 +13,7 @@ precision highp float;
 precision highp int;
 // rayndl lights module: lit fragment shader. Deliberately simple:
 // ambient + Lambert diffuse + a small Blinn specular, one shadowed
-// directional "sun" and point lights (compile-time capacity) without shadows.
+// directional "sun" and point lights (dynamic SSBO) without shadows.
 // No PBR, no normal maps, no deferred anything.
 layout(location = 0) in vec4 fragColor;
 layout(location = 1) in vec2 fragTexCoord;
@@ -29,11 +32,21 @@ layout(set = 3, binding = 0) uniform FragmentUniforms {
     vec4 sunDir;       // xyz: direction TO the sun, w: shadows on
     vec4 sunColor;     // rgb: sun color * intensity
     vec4 viewPos;      // xyz: camera position
-    vec4 pointPos[RAYNDL_MAX_POINT_LIGHTS];  // xyz: position, w: range (0 = off)
-    vec4 pointColor[RAYNDL_MAX_POINT_LIGHTS];// rgb: color * intensity
+    vec4 pointLightParams; // x: live point light count
     vec4 colDiffuse;   // material diffuse color * draw tint
     vec4 shadowParams; // x: shadow texel size, y: depth bias
 } u;
+// Point lights in a storage buffer (set 2 after the two
+// samplers, SDL_GPU fragment convention): dynamic count, the
+// buffer grows on demand. Same fields the old uniform arrays
+// had, same loop below.
+struct PointLight {
+    vec4 position; // xyz: position, w: range (0 = off)
+    vec4 color;    // rgb: color * intensity
+};
+layout(set = 2, binding = 2, std430) readonly buffer PointLights {
+    PointLight lights[];
+} pointLights;
 
 float shadowFactor(vec3 n, vec3 l) {
     if (u.sunDir.w < 0.5) return 1.0;
@@ -78,18 +91,19 @@ void main() {
              pow(max(dot(n, halfDir), 0.0), 32.0) * 0.25 * diff;
 
     // Point lights (no shadows, quadratic falloff to range).
-    for (int i = 0; i < RAYNDL_MAX_POINT_LIGHTS; i++) {
-        float range = u.pointPos[i].w;
+    int lightCount = int(u.pointLightParams.x);
+    for (int i = 0; i < lightCount; i++) {
+        float range = pointLights.lights[i].position.w;
         if (range <= 0.0) continue;
-        vec3 toLight = u.pointPos[i].xyz - fragWorldPos;
+        vec3 toLight = pointLights.lights[i].position.xyz - fragWorldPos;
         float dist = length(toLight);
         vec3 pl = toLight / max(dist, 1e-4);
         float att = clamp(1.0 - dist / range, 0.0, 1.0);
         att *= att;
         float pdiff = max(dot(n, pl), 0.0);
-        light += u.pointColor[i].rgb * pdiff * att;
+        light += pointLights.lights[i].color.rgb * pdiff * att;
         vec3 phalf = normalize(pl + viewDir);
-        light += u.pointColor[i].rgb * att *
+        light += pointLights.lights[i].color.rgb * att *
                  pow(max(dot(n, phalf), 0.0), 32.0) * 0.25 * pdiff;
     }
 

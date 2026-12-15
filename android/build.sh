@@ -2,7 +2,8 @@
 # rayndl example APK (Android arm64, no Gradle).
 # Requirements: Nim 2.2.14 at ~/nim-2.2.14 (or $NIM), nim-lang/sdl3 bindings at
 # ~/workspace/nim-sdl3 (or $NIM_SDL3), SDL3 at ~/workspace/SDL3 (or $SDL3_SRC),
-# JDK 17, Android SDK platform 34/build-tools 34.0.0, NDK r27c.
+# JDK 17, Android SDK platform 34/build-tools 34.0.0, NDK r30 LTS
+# (30.0.16248370; ANDROID_NDK_HOME overrides).
 # Usage: android/build.sh   |   VERSION_CODE=2 VERSION_NAME=1.1 android/build.sh
 #        EXAMPLE_MAIN=examples/others/tech_demo.nim OUTPUT_APK=rayndl-tech-demo.apk android/build.sh
 # LTO is on by default (full, -O3 link step); NIM_LTO=0 android/build.sh disables it.
@@ -18,7 +19,7 @@ SDL=${SDL3_SRC:-$HOME/workspace/SDL3}
 NIM=${NIM:-$HOME/nim-2.2.14/bin/nim}
 [ -x "$NIM" ] || NIM=$(command -v nim)
 [ -n "$NIM" ] && [ -x "$NIM" ] || { echo "nim not found"; exit 1; }
-NDK=${ANDROID_NDK_HOME:-$SDK/ndk/27.2.12479018}
+NDK=${ANDROID_NDK_HOME:-$SDK/ndk/30.0.16248370}
 [ -d "$NDK" ] || NDK=$(ls -d $SDK/ndk/*/ 2>/dev/null | head -n 1)
 [ -d "$NDK" ] || { echo "NDK not found in $SDK/ndk/"; exit 1; }
 EXAMPLE_MAIN=${EXAMPLE_MAIN:-android/main.nim}
@@ -31,15 +32,13 @@ cd "$ROOT"
 mkdir -p build/android/lib/arm64-v8a
 BUILD=$ROOT/build/android
 
-# 1) libSDL3.so arm64: reuse earlier builds or build from source.
-if [ -f "$BUILD/sdl-android/libSDL3.so" ]; then
-  echo "== libSDL3.so (cache) =="
-elif [ -f "$HOME/workspace/3d-sdl-test/build/sdl-android/libSDL3.so" ]; then
-  echo "== libSDL3.so (reused from 3d-sdl-test) =="
-  mkdir -p "$BUILD/sdl-android"
-  cp "$HOME/workspace/3d-sdl-test/build/sdl-android/libSDL3.so" \
-     "$BUILD/sdl-android/"
+# 1) libSDL3.so arm64: reuse the cache only when it was built
+# with the same NDK (stamp file); an NDK upgrade rebuilds SDL.
+if [ -f "$BUILD/sdl-android/libSDL3.so" ] &&
+   [ "$(cat "$BUILD/sdl-android/.ndk-stamp" 2>/dev/null)" = "$NDK" ]; then
+  echo "== libSDL3.so (cache, $NDK) =="
 else
+  rm -rf "$BUILD/sdl-android"
   echo "== Building SDL3 for Android arm64 =="
   cmake -S "$SDL" -B "$BUILD/sdl-android" \
     -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 \
@@ -49,6 +48,7 @@ else
     -DSDL_TEST_LIBRARY=OFF -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF \
     -DSDL_VULKAN=ON -DSDL_GPU=ON
   cmake --build "$BUILD/sdl-android" -j4
+  echo "$NDK" > "$BUILD/sdl-android/.ndk-stamp"
 fi
 cp "$BUILD/sdl-android/libSDL3.so" "$BUILD/lib/arm64-v8a/libSDL3.so"
 

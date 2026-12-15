@@ -2,10 +2,9 @@
 ##
 ## The lights module is a deliberately simplified implementation:
 ## ambient + one shadowed directional sun + point lights,
-## nothing more. The point light capacity is declared at
-## compile time: InitLights(12) generates the lit shader with
-## room for twelve point lights (glslc runs on the build
-## machine, never on device).
+## nothing more. Point lights are dynamic: they live in an
+## SSBO that grows on demand, so InitLights() takes no count
+## and no glslc is needed to build this example.
 ## One shadowed sun slowly orbiting (watch the yellow orb and
 ## the shadows falling away from it), twelve colored point
 ## lights in a ring, a checkered ground and a few models.
@@ -25,11 +24,11 @@ proc run() =
   InitWindow(1280, 720, "rayndl [lights] example - light and shadows")
   SetTargetFPS(60)
 
-  # Twelve point lights: the capacity is declared here, at
-  # compile time, and the lit shader is generated for twelve.
+  # Twelve point lights, added at runtime; the SSBO grows
+  # to fit however many are added.
   const lampColors = [RED, ORANGE, GOLD, YELLOW, GREEN, LIME,
                       SKYBLUE, BLUE, VIOLET, PURPLE, PINK, MAGENTA]
-  InitLights(12)
+  InitLights()
   var lamps: array[12, int]
   lamps[0] = AddPointLight(vec3(6, 2.2, 0), lampColors[0], 0.85, 11)
   lamps[1] = AddPointLight(vec3(5.2, 2.2, 3), lampColors[1], 0.85, 11)
@@ -111,7 +110,7 @@ proc run() =
       DrawSphere(lampPos[i], 0.28, lampColors[i])
     EndMode3D()
 
-    DrawText("rayndl lights: sun + shadows, 12 point lights (macro)",
+    DrawText("rayndl lights: sun + shadows, 12 point lights (SSBO)",
              16, 14, 24, WHITE)
     DrawText(if shadows: "shadows ON (SPACE/tap to toggle)"
              else: "shadows OFF (SPACE/tap to toggle)",
