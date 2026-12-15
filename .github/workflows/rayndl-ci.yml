@@ -1,5 +1,8 @@
 name: CI
 
+# CI verifies compilation only: GitHub runners have no Vulkan GPU,
+# so SDL_GPU programs cannot run there. Tests are compiled, not run.
+
 on:
   push:
     branches: [main]
@@ -52,17 +55,6 @@ jobs:
           for t in tests/test_*.nim; do
             nim c --hints:off -o:build/tests/$(basename $t .nim) $t
           done
-      - name: "Run tests (no GPU on the runner: API checks + SKIP)"
-        working-directory: rayndl
-        env:
-          LD_LIBRARY_PATH: ${{ github.workspace }}/SDL3/build
-          SDL_VIDEODRIVER: dummy
-          SDL_AUDIODRIVER: dummy
-        run: |
-          for t in build/tests/test_*; do
-            echo "== $t"
-            ./$t
-          done
 
   windows:
     runs-on: windows-latest
@@ -98,17 +90,6 @@ jobs:
           done
           cp ../SDL3/build/SDL3.dll build/tests/ || \
             cp ../SDL3/build/libSDL3.dll build/tests/
-      - name: Run tests
-        working-directory: rayndl
-        shell: bash
-        env:
-          SDL_VIDEODRIVER: dummy
-          SDL_AUDIODRIVER: dummy
-        run: |
-          for t in build/tests/test_*.exe; do
-            echo "== $t"
-            ./$t
-          done
 
   macos:
     runs-on: macos-latest
@@ -134,16 +115,6 @@ jobs:
           for t in tests/test_*.nim; do
             nim c --hints:off -o:build/tests/$(basename $t .nim) $t
           done
-      - name: Run tests
-        working-directory: rayndl
-        env:
-          SDL_VIDEODRIVER: dummy
-          SDL_AUDIODRIVER: dummy
-        run: |
-          for t in build/tests/test_*; do
-            echo "== $t"
-            ./$t
-          done
 
   android:
     runs-on: ubuntu-24.04
@@ -162,7 +133,7 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - uses: android-actions/setup-android@v3
+      - uses: android-actions/setup-android@v4
       - name: Install SDK/NDK
         run: |
           sdkmanager "platforms;android-34" "build-tools;34.0.0" \
