@@ -595,7 +595,6 @@ DrawAsepriteAnimation(anim, position)
 ```
 
 Full documentation is in **[ASEPRITE.md](ASEPRITE.md)**.
-Example: `examples/aseprite/aseprite_example.nim`.
 
 ## Debug overlay extension
 

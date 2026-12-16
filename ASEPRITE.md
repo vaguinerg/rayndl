@@ -143,15 +143,6 @@ to draw from. `UnloadAseprite(hero)` frees the atlas textures
 and zeroes the handle, and is safe to call twice or on an
 invalid sprite. Animations hold their own handle copy.
 
-## Example
-
-`examples/aseprite/aseprite_example.nim` animates the medieval
-character from the nayanim example (JSON + PNG packed, embedded
-in the binary so the APK needs no asset packaging): tap, click
-or SPACE switches IDLE/RUN, F flips, +/- scale. Art: Medieval
-Fantasy Character Pack 4 by OcO, via nayanim — check the pack
-license before redistributing the artwork itself.
-
 ## Limitations, honestly
 
 - No saving or exporting `.aseprite` files; this is a loader.
