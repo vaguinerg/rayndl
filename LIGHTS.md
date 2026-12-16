@@ -317,10 +317,13 @@ Mali GPU that shaped the implementation:
   stale attachment), and proven-opaque draws in the shadow
   and lit passes cull back faces and skip blending, keeping
   the Mali forward pixel kill working.
-- **Shadow atlas format.** One R8 render texture (depth in
-  the red channel; RGBA8 fallback where R8 is not a color
-  target + sampler) — filterable on Mali, a quarter of the
-  bytes of RGBA8. Its depth attachment is stored with
+- **Shadow atlas format.** One R16 render texture (depth in
+  the red channel; R8/RGBA8 fallback) — filterable on Mali,
+  half the bytes of RGBA8. 16 bits are required: spot
+  shadows are perspective depth, and in R8 a flashlight's
+  3-10 m band collapses into a few levels, showing as
+  striped acne lines in the cone. Its depth attachment is
+  stored with
   `DONT_CARE`: it is never sampled.
 - **Divergent sampling.** Shadow taps use `textureLod(..., 0)`;
   implicit derivatives inside divergent control flow broke

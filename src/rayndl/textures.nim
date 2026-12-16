@@ -355,24 +355,28 @@ proc LoadRenderTexture*(width, height: int): RenderTexture2D =
   registerFramebufferId(result.id, result.texture.id, result.depth.id)
 
 proc loadShadowRenderTexture*(width, height: int): RenderTexture2D =
-  ## Internal (lights): render texture whose color is R8_UNORM
-  ## when the device supports it as color target + sampler
-  ## (the shadow map stores depth in the red channel only, so
-  ## RGBA8 writes/reads 4x the bytes for nothing), RGBA8
-  ## otherwise. Same depth attachment as LoadRenderTexture.
+  ## Internal (lights): render texture whose color is R16_UNORM
+  ## when supported as color target + sampler (the shadow map
+  ## stores depth in the red channel only). 16 bits are not a
+  ## luxury: a spot shadow is perspective depth, and with
+  ## near/far 0.25/30 almost the whole 3-10 m band collapses
+  ## into a handful of R8 levels, which showed up as striped
+  ## acne lines in the flashlight cone on the Galaxy A17.
+  ## Falls back to R8, then RGBA8. Same depth attachment as
+  ## LoadRenderTexture.
   let usage = GPU_TEXTUREUSAGE_COLOR_TARGET.uint32 or
               GPU_TEXTUREUSAGE_SAMPLER.uint32
-  let r8 = gpuTextureSupportsFormat(device,
-             GPU_TEXTUREFORMAT_R8_UNORM, GPU_TEXTURETYPE_2D,
-             usage.GPUTextureUsageFlags)
   result.id = nextTexId
   inc nextTexId
-  result.texture = makeTexture(width, height, usage,
-    format = if r8: GPU_TEXTUREFORMAT_R8_UNORM
-             else: GPU_TEXTUREFORMAT_R8G8B8A8_UNORM)
-  if result.texture.internalTex == nil and r8:
-    # Advertised but creation failed: fall back to RGBA8.
-    result.texture = makeTexture(width, height, usage)
+  for format in [GPU_TEXTUREFORMAT_R16_UNORM,
+                 GPU_TEXTUREFORMAT_R8_UNORM,
+                 GPU_TEXTUREFORMAT_R8G8B8A8_UNORM]:
+    if not gpuTextureSupportsFormat(device, format,
+        GPU_TEXTURETYPE_2D, usage.GPUTextureUsageFlags):
+      continue
+    result.texture = makeTexture(width, height, usage,
+                                 format = format)
+    if result.texture.internalTex != nil: break
   let depth = createGpuTexture(width, height, depthFormat,
     GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET.uint32)
   result.internalDepthTex = cast[pointer](depth)

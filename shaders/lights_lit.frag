@@ -164,5 +164,9 @@ void main() {
                  pow32(max(dot(n, halfDir), 0.0)) * 0.25 * diff;
     }
 
-    outColor = vec4(albedo * light, alpha);
+    // 1/255 hash dither: dark spot cones band into visible
+    // contour lines on an 8-bit swapchain without it.
+    float dither = fract(sin(dot(gl_FragCoord.xy,
+        vec2(12.9898, 78.233))) * 43758.5453) / 255.0;
+    outColor = vec4(albedo * light + dither, alpha);
 }

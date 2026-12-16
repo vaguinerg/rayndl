@@ -88,13 +88,15 @@
 ##   shadows on Mali before. PCF taps are clamped inside the
 ##   light's atlas quadrant so shadows never bleed between
 ##   shadow lights.
-## - Formats: the shadow atlas is one R8 render texture
-##   (depth in the red channel; RGBA8 fallback where R8 is
-##   not a color target + sampler) — filterable on Mali,
-##   unlike depth textures with comparison sampling, and a
-##   quarter of the write/read bytes of RGBA8. 8-bit depth is
-##   enough because near/far are kept tight, and a normal
-##   offset plus slope bias hide the quantization. The shadow
+## - Formats: the shadow atlas is one R16 render texture
+##   (depth in the red channel; R8/RGBA8 fallback) —
+##   filterable on Mali, unlike depth textures with
+##   comparison sampling, and half the write/read bytes of
+##   RGBA8. 16-bit depth matters: spot shadows are
+##   perspective depth, and in R8 the 3-10 m band of a
+##   flashlight collapses into a few levels — striped acne
+##   lines in the cone (seen on the Galaxy A17). Spot near
+##   is 0.25 for the same reason. The shadow
 ##   depth attachment is stored with DONT_CARE: never sampled.
 ## - Tile-based GPU: all shadow quadrants render in ONE pass
 ##   over the atlas (viewport + scissor per quadrant), cleared
@@ -305,7 +307,7 @@ proc shadowClipPlanes(lt: Light): tuple[near, far: float32] =
   if lt.kind == lkDirectional:
     (shadowArea * 0.25'f32, shadowArea * 2.75'f32)
   else:
-    (0.1'f32, max(lt.range, 1.0'f32))
+    (0.25'f32, max(lt.range, 1.0'f32)) # near as far out as a hand-held light allows: perspective depth precision lives at near
 
 proc shadowViewProj(lt: Light): array[16, float32] =
   ## Shadow view-projection in rayndl's clip convention
@@ -705,7 +707,7 @@ proc lightsBeginLitPass*(camera: Camera3D) =
                       0, 0))
   SetShaderValue(litShader, locShadowParams,
                  vec4(1.0'f32 / (shadowSize * 2).float32,
-                      0.004'f32, 0, 0))
+                      0.0008'f32, 0, 0))
   BeginMode3D(camera)
   BeginShaderMode(litShader)
 

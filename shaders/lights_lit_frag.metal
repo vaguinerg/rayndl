@@ -125,5 +125,9 @@ fragment float4 main0(FSIn in [[stage_in]],
         light += col * att * shadow *
                  pow32(max(dot(n, halfDir), 0.0h)) * 0.25h * diff;
     }
-    return float4(float3(albedo * light), float(alpha));
+    // 1/255 hash dither against cone banding (see GLSL).
+    float dither = fract(sin(dot(in.pos.xy,
+        float2(12.9898, 78.233))) * 43758.5453) / 255.0;
+    return float4(float3(albedo * light) + dither,
+                  float(alpha));
 }
