@@ -50,18 +50,21 @@ type
     abSubtract, abDivide
 
   AsepritePropertyKind* = enum
-    apkBool, apkInt, apkFloat, apkString, apkPoint, apkSize,
-    apkRect, apkVector, apkMap
+    apkNull, apkBool, apkInt, apkUInt, apkFloat, apkString,
+    apkPoint, apkSize, apkRect, apkVector, apkMap, apkUuid
 
   AsepriteProperty* = object
     ## One user-data property value (Aseprite 1.3 property
-    ## maps). Integers of every width land in `intValue`,
-    ## fixed/float/double in `floatValue`.
+    ## maps). Signed integers land in `intValue`, unsigned
+    ## 64-bit in `uintValue` (no overflow), fixed/float/
+    ## double in `floatValue`.
     case kind*: AsepritePropertyKind
+    of apkNull: discard
     of apkBool: boolValue*: bool
     of apkInt: intValue*: int64
+    of apkUInt: uintValue*: uint64
     of apkFloat: floatValue*: float64
-    of apkString: stringValue*: string
+    of apkString, apkUuid: stringValue*: string
     of apkPoint, apkSize: pointValue*: tuple[x, y: int]
     of apkRect: rectValue*: Rectangle
     of apkVector: vectorValue*: seq[AsepriteProperty]
@@ -72,6 +75,10 @@ type
     color*: Color
     hasColor*: bool
     properties*: Table[string, AsepriteProperty]
+      ## user properties (extension id 0)
+    extensionProperties*:
+      Table[int, Table[string, AsepriteProperty]]
+      ## property maps owned by extensions, by extension id
 
   AsepriteTag* = object
     name*: string
@@ -90,7 +97,8 @@ type
     hasPivot*: bool
     userData*: AsepriteUserData
 
-  AsepriteLayerKind* = enum alkImage, alkGroup, alkTilemap
+  AsepriteLayerKind* = enum alkImage, alkGroup, alkTilemap,
+    alkUnknown
 
   AsepriteLayer* = object
     name*: string
@@ -98,9 +106,11 @@ type
     parent*: int        ## layer index, -1 = root
     childLevel*: int
     visible*, background*, reference*, editable*: bool
+    locked*, preferLinkedCels*, collapsed*: bool
     opacity*: float32   ## 0..1
     blendMode*: AsepriteBlendMode
     tilesetIndex*: int  ## tilemap layers, -1 otherwise
+    uuid*: string
     userData*: AsepriteUserData
 
   AsepriteTileset* = object
@@ -109,7 +119,11 @@ type
     tileWidth*, tileHeight*: int
     tileCount*: int
     baseIndex*: int
+    flags*: int
+    externalFileId*: int  ## -1 = internal tileset
+    externalTilesetId*: int
     userData*: AsepriteUserData
+    tileUserData*: seq[AsepriteUserData]  ## one per tile
     internalPixels: seq[uint8]  ## RGBA8, tileWidth x
                                 ## tileHeight*tileCount
 
@@ -120,6 +134,12 @@ type
     offset*: Vector2    ## trim offset in sprite coordinates
     sourceWidth*, sourceHeight*: int
     rotated*: bool      ## packed export rotated 90 degrees
+
+  AsepriteExternalFile* = object
+    id*: int
+    kind*: int  ## 0 palette, 1 tileset, 2 extension,
+                ## 3 tile management
+    name*: string
 
   AsepriteData = ref object
     width, height: int
@@ -138,6 +158,9 @@ type
     palette: seq[Color]
     paletteNames: seq[string]
     tilesets: seq[AsepriteTileset]
+    externalFiles: seq[AsepriteExternalFile]
+    groupBlending: bool
+    colorProfileFlags: int
     userData: AsepriteUserData
     pageImages: seq[Image]
     pages: seq[Texture2D]
@@ -221,37 +244,84 @@ proc str(r: var Reader): string =
   r.pos += n
 proc fixed(r: var Reader): float32 = r.i32().float32 / 65536.0'f32
 
+proc mzUncompress(dest: ptr uint8, destLen: ptr culong,
+                  source: ptr uint8, sourceLen: culong): cint
+  {.importc: "mz_uncompress", cdecl.}
+
+proc decompressExact(comp: seq[uint8],
+                     expected: int): seq[uint8] =
+  ## Zlib-decompress into exactly `expected` bytes. Bounded:
+  ## a zip bomb cannot allocate past the declared size.
+  if expected < 0: fail("negative decompressed size")
+  result = newSeq[uint8](expected)
+  if expected == 0:
+    if comp.len > 0: fail("compressed data for empty image")
+    return
+  if comp.len == 0: fail("missing compressed data")
+  var destLen = expected.culong
+  let status = mzUncompress(addr result[0], addr destLen,
+                            unsafeAddr comp[0], comp.len.culong)
+  if status != 0 or destLen.int != expected:
+    fail("compressed data size mismatch")
+
 # ------------------------------------------------------- blending
-# W3C compositing: alpha out = as + ab(1-as), colour out =
-# [as(1-ab)Cs + as*ab*B(Cb,Cs) + (1-as)ab*Cb] / alpha out.
-# Normal (B = Cs) reduces to plain source-over.
+# Integer pipeline matching Aseprite's own compositing
+# (behaviour studied from its documentation and issue
+# tracker; formulas are the standard PDF/W3C blend math):
+# opacity = mulUn8(cel, layer); Normal is source-over;
+# a non-normal mode over a backdrop merges Normal(src)
+# toward Normal(blended) by the backdrop alpha (the
+# current "new blend"); over transparency the mode has
+# no effect. Indexed sprites copy the palette entry
+# verbatim (native flatten semantics).
 
-type Rgba = tuple[r, g, b, a: float32]
+type Px = array[4, uint8]
 
-proc lum(c: Rgba): float32 =
-  0.3'f32 * c.r + 0.59'f32 * c.g + 0.11'f32 * c.b
-proc sat(c: Rgba): float32 =
-  max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b))
-proc clipColor(c: Rgba): Rgba =
-  let l = lum(c)
-  let n = min(c.r, min(c.g, c.b))
-  let x = max(c.r, max(c.g, c.b))
-  result = c
+proc mulUn8(a, b: int): int =
+  let t = a * b + 128
+  ((t shr 8) + t) shr 8
+proc divUn8(a, b: int): int = (a * 255 + b div 2) div b
+
+proc normalPx(b, s: Px, opacity: int): Px =
+  let sa = mulUn8(s[3].int, opacity)
+  if b[3] == 0:
+    return [s[0], s[1], s[2], uint8(sa)]
+  if sa == 0:
+    return b
+  let ra = sa + b[3].int - mulUn8(b[3].int, sa)
+  for i in 0 .. 2:
+    result[i] = uint8(b[i].int +
+      (s[i].int - b[i].int) * sa div ra)
+  result[3] = uint8(ra)
+
+proc mergePx(b, s: Px, t: int): Px =
+  for i in 0 .. 3:
+    result[i] = uint8(b[i].int + mulUn8(s[i].int - b[i].int, t))
+  if result[3] == 0:
+    result[0] = 0; result[1] = 0; result[2] = 0
+
+proc lumD(r, g, b: float64): float64 =
+  0.3 * r + 0.59 * g + 0.11 * b
+proc satD(r, g, b: float64): float64 =
+  max(r, max(g, b)) - min(r, min(g, b))
+proc clipColorD(c: var array[3, float64]) =
+  let l = lumD(c[0], c[1], c[2])
+  let n = min(c[0], min(c[1], c[2]))
+  let x = max(c[0], max(c[1], c[2]))
   if n < 0:
     let f = l / (l - n)
-    result.r = l + (c.r - l) * f
-    result.g = l + (c.g - l) * f
-    result.b = l + (c.b - l) * f
+    for i in 0 .. 2: c[i] = l + (c[i] - l) * f
   if x > 1:
     let f = (1 - l) / (x - l)
-    result.r = l + (c.r - l) * f
-    result.g = l + (c.g - l) * f
-    result.b = l + (c.b - l) * f
-proc setLum(c: Rgba, l: float32): Rgba =
-  let d = l - lum(c)
-  clipColor((c.r + d, c.g + d, c.b + d, c.a))
-proc setSat(c: Rgba, s: float32): Rgba =
-  var ch = [c.r, c.g, c.b]
+    for i in 0 .. 2: c[i] = l + (c[i] - l) * f
+proc setLumD(c: array[3, float64], l: float64):
+    array[3, float64] =
+  let d = l - lumD(c[0], c[1], c[2])
+  result = [c[0] + d, c[1] + d, c[2] + d]
+  clipColorD(result)
+proc setSatD(c: array[3, float64], s: float64):
+    array[3, float64] =
+  var ch = c
   var idx = [0, 1, 2]
   idx.sort(proc(a, b: int): int = cmp(ch[a], ch[b]))
   let lo = idx[0]; let mid = idx[1]; let hi = idx[2]
@@ -261,75 +331,91 @@ proc setSat(c: Rgba, s: float32): Rgba =
   else:
     ch[mid] = 0; ch[hi] = 0
   ch[lo] = 0
-  (ch[0], ch[1], ch[2], c.a)
+  ch
 
-proc blendChannel(mode: AsepriteBlendMode, cb, cs: float32): float32 =
+proc blendChannelInt(mode: AsepriteBlendMode,
+                     b, s: int): int =
   case mode
-  of abNormal: cs
-  of abMultiply: cb * cs
-  of abScreen: cb + cs - cb * cs
+  of abNormal: s
+  of abMultiply: mulUn8(b, s)
+  of abScreen: b + s - mulUn8(b, s)
   of abOverlay:
-    if cb <= 0.5: 2 * cb * cs
-    else: 1 - 2 * (1 - cb) * (1 - cs)
-  of abDarken: min(cb, cs)
-  of abLighten: max(cb, cs)
+    if b < 128: mulUn8(b, 2 * s)
+    else: b + (2 * s - 255) - mulUn8(b, 2 * s - 255)
+  of abDarken: min(b, s)
+  of abLighten: max(b, s)
   of abColorDodge:
-    if cs >= 1: 1.0'f32 else: min(1.0'f32, cb / (1 - cs))
+    if b == 0: 0
+    elif b >= 255 - s: 255
+    else: divUn8(b, 255 - s)
   of abColorBurn:
-    if cs <= 0: 0.0'f32 else: 1 - min(1.0'f32, (1 - cb) / cs)
+    if b == 255: 255
+    elif 255 - b >= s: 0
+    else: 255 - divUn8(255 - b, s)
   of abHardLight:
-    if cs <= 0.5: 2 * cb * cs
-    else: 1 - 2 * (1 - cb) * (1 - cs)
+    if s < 128: mulUn8(b, 2 * s)
+    else: b + (2 * s - 255) - mulUn8(b, 2 * s - 255)
   of abSoftLight:
-    if cs <= 0.5: cb - (1 - 2 * cs) * cb * (1 - cb)
+    let cb = b.float64 / 255
+    let cs = s.float64 / 255
+    var v: float64
+    if cs <= 0.5:
+      v = cb - (1 - 2 * cs) * cb * (1 - cb)
     else:
       let d = if cb <= 0.25: ((16 * cb - 12) * cb + 4) * cb
               else: sqrt(cb)
-      cb + (2 * cs - 1) * (d - cb)
-  of abDifference: abs(cb - cs)
-  of abExclusion: cb + cs - 2 * cb * cs
-  of abAddition: min(1.0'f32, cb + cs)
-  of abSubtract: max(0.0'f32, cb - cs)
+      v = cb + (2 * cs - 1) * (d - cb)
+    int(v * 255 + 0.5)
+  of abDifference: abs(b - s)
+  of abExclusion: b + s - 2 * mulUn8(b, s)
+  of abAddition: min(255, b + s)
+  of abSubtract: max(0, b - s)
   of abDivide:
-    if cs <= 0: 1.0'f32 else: min(1.0'f32, cb / cs)
-  else: cs
+    if b == 0: 0
+    elif b >= s: 255
+    else: divUn8(b, s)
+  else: s
 
-proc blendPixel(dst: var seq[uint8], di: int, src: Rgba,
-                mode: AsepriteBlendMode, opacity: float32) =
-  let sa = clamp(src.a * opacity, 0, 1)
-  if sa <= 0: return
-  let ba = dst[di + 3].float32 / 255
-  let cb: Rgba = (dst[di].float32 / 255, dst[di + 1].float32 / 255,
-                  dst[di + 2].float32 / 255, ba)
-  var blended: Rgba
-  case mode
-  of abHue: blended = setLum(setSat(src, sat(cb)), lum(cb))
-  of abSaturation: blended = setLum(setSat(cb, sat(src)), lum(cb))
-  of abColor: blended = setLum(src, lum(cb))
-  of abLuminosity: blended = setLum(cb, lum(src))
+proc blendedPx(mode: AsepriteBlendMode, b, s: Px): Px =
+  result[3] = s[3]
+  if mode in [abHue, abSaturation, abColor, abLuminosity]:
+    let bc = [b[0].float64 / 255, b[1].float64 / 255,
+              b[2].float64 / 255]
+    let sc = [s[0].float64 / 255, s[1].float64 / 255,
+              s[2].float64 / 255]
+    var v: array[3, float64]
+    case mode
+    of abHue:
+      v = setLumD(setSatD(sc, satD(bc[0], bc[1], bc[2])),
+                  lumD(bc[0], bc[1], bc[2]))
+    of abSaturation:
+      v = setLumD(setSatD(bc, satD(sc[0], sc[1], sc[2])),
+                  lumD(bc[0], bc[1], bc[2]))
+    of abColor:
+      v = setLumD(sc, lumD(bc[0], bc[1], bc[2]))
+    else:
+      v = setLumD(bc, lumD(sc[0], sc[1], sc[2]))
+    for i in 0 .. 2:
+      result[i] = uint8(clamp(int(v[i] * 255), 0, 255))
   else:
-    blended = (blendChannel(mode, cb.r, src.r),
-               blendChannel(mode, cb.g, src.g),
-               blendChannel(mode, cb.b, src.b), sa)
-  let oa = sa + ba * (1 - sa)
-  if oa <= 0:
-    dst[di + 3] = 0
-    return
-  # Aseprite compositing: blended colour replaces the source
-  # colour, then normal alpha compositing; non-normal modes
-  # additionally merge toward the blend by backdrop alpha
-  # (the "new blend" behaviour of current Aseprite).
-  proc comp(bc, sc, bl: float32): uint8 =
-    var v = bc + (bl - bc) * sa / oa
-    if mode != abNormal and ba > 0:
-      let normal = bc + (sc - bc) * sa / oa
-      v = normal + (v - normal) * ba
-      v = v + (bc + (bl - bc) * sa / oa - v) * ba * sa
-    uint8(clamp(v, 0, 1) * 255 + 0.5)
-  dst[di] = comp(cb.r, src.r, blended.r)
-  dst[di + 1] = comp(cb.g, src.g, blended.g)
-  dst[di + 2] = comp(cb.b, src.b, blended.b)
-  dst[di + 3] = uint8(oa * 255 + 0.5)
+    for i in 0 .. 2:
+      result[i] = uint8(clamp(
+        blendChannelInt(mode, b[i].int, s[i].int), 0, 255))
+
+proc blendPixel(dst: var seq[uint8], di: int, src: Px,
+                mode: AsepriteBlendMode, opacity: int) =
+  let backdrop: Px = [dst[di], dst[di + 1], dst[di + 2],
+                      dst[di + 3]]
+  var outPx: Px
+  if mode == abNormal or backdrop[3] == 0:
+    outPx = normalPx(backdrop, src, opacity)
+  else:
+    outPx = mergePx(normalPx(backdrop, src, opacity),
+                    normalPx(backdrop,
+                             blendedPx(mode, backdrop, src),
+                             opacity),
+                    backdrop[3].int)
+  for i in 0 .. 3: dst[di + i] = outPx[i]
 
 # ------------------------------------------------- binary parser
 
@@ -344,7 +430,7 @@ type
     linkFrame: int
     tiles: seq[uint32]
     tileIdMask, tileFlipX, tileFlipY, tileFlipD: uint32
-    preciseX, preciseY: float32
+    preciseX, preciseY, preciseW, preciseH: float32
     hasPrecise: bool
     userData: AsepriteUserData
     order: int
@@ -357,16 +443,18 @@ type
 proc readProperty(r: var Reader, depth: int): AsepriteProperty
 proc readPropertyMap(r: var Reader, depth: int):
     Table[string, AsepriteProperty] =
-  if depth > 16: fail("property maps nested too deep")
+  if depth > 128: fail("property maps nested too deep")
   let count = r.u32().int
   if count > 100000: fail("property count out of range")
   for _ in 0 ..< count:
     let name = r.str()
     result[name] = r.readProperty(depth)
 
-proc readProperty(r: var Reader, depth: int): AsepriteProperty =
-  let kind = r.u16()
+proc readPropertyValue(r: var Reader, kind: int,
+                       depth: int): AsepriteProperty =
+  if depth > 128: fail("property values nested too deep")
   case kind
+  of 0x0000: AsepriteProperty(kind: apkNull)
   of 0x0001: AsepriteProperty(kind: apkBool, boolValue: r.u8() != 0)
   of 0x0002: AsepriteProperty(kind: apkInt,
                intValue: int64(cast[int8](r.u8().uint8)))
@@ -382,8 +470,8 @@ proc readProperty(r: var Reader, depth: int): AsepriteProperty =
       intValue: cast[int64](lo or (hi shl 32)))
   of 0x0009:
     let lo = r.u32().uint64; let hi = r.u32().uint64
-    AsepriteProperty(kind: apkInt,
-      intValue: int64(lo or (hi shl 32)))
+    AsepriteProperty(kind: apkUInt,
+      uintValue: lo or (hi shl 32))
   of 0x000A: AsepriteProperty(kind: apkFloat,
                floatValue: r.fixed().float64)
   of 0x000B: AsepriteProperty(kind: apkFloat,
@@ -414,14 +502,7 @@ proc readProperty(r: var Reader, depth: int): AsepriteProperty =
       if elemKind == 0:
         values.add r.readProperty(depth + 1)
       else:
-        var fake = Reader(data: r.data, pos: r.pos, limit: r.limit)
-        # Re-read through a synthetic type prefix.
-        var buf = @[uint8(elemKind and 0xFF),
-                    uint8(elemKind shr 8)]
-        buf.add r.data[r.pos ..< r.limit]
-        fake = Reader(data: buf, pos: 0, limit: buf.len)
-        values.add fake.readProperty(depth + 1)
-        r.pos += fake.pos - 2
+        values.add r.readPropertyValue(elemKind, depth + 1)
     AsepriteProperty(kind: apkVector, vectorValue: values)
   of 0x0012:
     AsepriteProperty(kind: apkMap,
@@ -431,9 +512,12 @@ proc readProperty(r: var Reader, depth: int): AsepriteProperty =
     for i in 0 ..< 16:
       text.add toHex(r.u8(), 2).toLowerAscii()
       if i in [3, 5, 7, 9]: text.add "-"
-    AsepriteProperty(kind: apkString, stringValue: text)
+    AsepriteProperty(kind: apkUuid, stringValue: text)
   else:
     fail("unknown property type " & $kind)
+
+proc readProperty(r: var Reader, depth: int): AsepriteProperty =
+  r.readPropertyValue(r.u16(), depth)
 
 proc readUserData(r: var Reader): AsepriteUserData =
   let flags = r.u32()
@@ -443,13 +527,25 @@ proc readUserData(r: var Reader): AsepriteUserData =
                          b: r.u8().uint8, a: r.u8().uint8)
     result.hasColor = true
   if (flags and 4) != 0:
-    discard r.u32()  # total size of the maps that follow
-    let maps = r.u32().int
-    if maps > 10000: fail("property map count out of range")
-    for _ in 0 ..< maps:
-      discard r.u32()  # extension id, 0 = user properties
-      for k, v in r.readPropertyMap(0):
-        result.properties[k] = v
+    # A property error (e.g. a future unknown type, whose
+    # size is unknowable) drops only the properties; text
+    # and colour survive, as in Aseprite's decoder.
+    try:
+      let mapsSize = r.u32().int
+      if mapsSize < 8 or r.pos - 4 + mapsSize > r.limit:
+        fail("property maps size out of range")
+      let maps = r.u32().int
+      if maps > 10000: fail("property map count out of range")
+      for _ in 0 ..< maps:
+        let extensionId = cast[int32](r.u32()).int
+        let map = r.readPropertyMap(0)
+        if extensionId == 0:
+          for k, v in map: result.properties[k] = v
+        else:
+          result.extensionProperties[extensionId] = map
+    except ValueError:
+      result.properties.clear()
+      result.extensionProperties.clear()
 
 type ParseTarget = enum
   ptNone, ptSprite, ptLayer, ptCel, ptTag, ptSlice, ptTileset
@@ -467,7 +563,10 @@ proc parseBinary(data: seq[uint8]): AsepriteData =
   result.height = r.u16()
   result.colorDepth = r.u16()
   if result.width <= 0 or result.height <= 0 or
-     result.width > 65535 or result.height > 65535:
+     result.width > 65535 or result.height > 65535 or
+     result.width * result.height > 268435456 or
+     frameCount <= 0 or
+     result.width * result.height * frameCount > 536870912:
     fail("sprite size out of range")
   if result.colorDepth notin [8, 16, 32]:
     fail("unsupported color depth " & $result.colorDepth)
@@ -476,11 +575,13 @@ proc parseBinary(data: seq[uint8]): AsepriteData =
   r.skip(8)
   result.transparentIndex = r.u8()
   r.skip(3)
-  discard r.u16()  # number of colors
+  var headerColors = r.u16()
+  if headerColors == 0: headerColors = 256
   result.pixelWidth = r.u8()
   result.pixelHeight = r.u8()
-  if result.pixelWidth == 0: result.pixelWidth = 1
-  if result.pixelHeight == 0: result.pixelHeight = 1
+  if result.pixelWidth == 0 or result.pixelHeight == 0:
+    result.pixelWidth = 1; result.pixelHeight = 1
+  result.groupBlending = (headerFlags and 2) != 0
   result.gridX = r.i16(); result.gridY = r.i16()
   result.gridWidth = r.u16(); result.gridHeight = r.u16()
   r.skip(84)
@@ -488,9 +589,14 @@ proc parseBinary(data: seq[uint8]): AsepriteData =
   let bytesPerPixel = result.colorDepth div 8
 
   var rawFrames: seq[RawFrame]
-  var palette: seq[Color]
+  var palette: seq[Color]       ## new palette chunk 0x2019
   var paletteNames: seq[string]
-  var externalFiles: seq[string]
+  var oldPalette: seq[Color]    ## deprecated 0x0004/0x0011,
+                                ## ignored when 0x2019 exists
+  var externalFiles: seq[AsepriteExternalFile]
+  var defaultPalette: seq[Color]
+  for _ in 0 ..< headerColors:
+    defaultPalette.add Color(a: 255)
 
   for frameIndex in 0 ..< frameCount:
     let frameStart = r.pos
@@ -509,6 +615,9 @@ proc parseBinary(data: seq[uint8]): AsepriteData =
     var target = ptNone
     var targetIndex = -1
     var pendingTags: seq[int]
+    var pendingTileset = -1  ## tileset awaiting user data
+    var pendingTileData = -1 ## tiles left awaiting user data
+    var sliceKeyStart = -1
     var celOrder = 0
     for _ in 0 ..< chunkCount:
       if r.pos + 6 > frameEnd: fail("chunk header out of range")
@@ -519,17 +628,25 @@ proc parseBinary(data: seq[uint8]): AsepriteData =
         fail("chunk size out of range")
       let chunkEnd = chunkStart + chunkSize
       var cr = Reader(data: data, pos: r.pos, limit: chunkEnd)
+      if chunkType != 0x2020:
+        # Tile/tag user data must follow directly.
+        pendingTileset = -1; pendingTileData = -1
+        pendingTags.setLen(0)
       case chunkType
       of 0x2004:  # layer
         let flags = cr.u16()
         let kind = cr.u16()
         var layer = AsepriteLayer(
           kind: if kind == 1: alkGroup
-                elif kind == 2: alkTilemap else: alkImage,
+                elif kind == 2: alkTilemap
+                elif kind == 0: alkImage else: alkUnknown,
           childLevel: cr.u16(),
           visible: (flags and 1) != 0,
           editable: (flags and 2) != 0,
+          locked: (flags and 4) != 0,
           background: (flags and 8) != 0,
+          preferLinkedCels: (flags and 16) != 0,
+          collapsed: (flags and 32) != 0,
           reference: (flags and 64) != 0,
           tilesetIndex: -1, parent: -1)
         discard cr.u16(); discard cr.u16()  # default w/h
@@ -545,7 +662,9 @@ proc parseBinary(data: seq[uint8]): AsepriteData =
         if layer.kind == alkTilemap and cr.pos + 4 <= chunkEnd:
           layer.tilesetIndex = cr.u32().int
         if (headerFlags and 4) != 0 and cr.pos + 16 <= chunkEnd:
-          cr.skip(16)  # layer UUID
+          for i in 0 ..< 16:
+            layer.uuid.add toHex(cr.u8(), 2).toLowerAscii()
+            if i in [3, 5, 7, 9]: layer.uuid.add "-"
         if layer.kind == alkGroup and (headerFlags and 2) == 0:
           layer.blendMode = abNormal
           layer.opacity = 1.0'f32
@@ -553,7 +672,8 @@ proc parseBinary(data: seq[uint8]): AsepriteData =
         if layer.childLevel > 0:
           for i in countdown(result.layers.len - 1, 0):
             if result.layers[i].childLevel ==
-               layer.childLevel - 1:
+               layer.childLevel - 1 and
+               result.layers[i].kind == alkGroup:
               layer.parent = i
               break
         result.layers.add layer
@@ -578,9 +698,7 @@ proc parseBinary(data: seq[uint8]): AsepriteData =
             cel.pixels = cr.bytes(rawLen)
           else:
             let comp = cr.bytes(chunkEnd - cr.pos)
-            cel.pixels = DecompressData(comp)
-            if cel.pixels.len != rawLen:
-              fail("compressed cel size mismatch")
+            cel.pixels = decompressExact(comp, rawLen)
         of 1:
           cel.linkFrame = cr.u16()
         of 3:  # tilemap
@@ -593,10 +711,10 @@ proc parseBinary(data: seq[uint8]): AsepriteData =
           cel.tileFlipY = cr.u32()
           cel.tileFlipD = cr.u32()
           cr.skip(10)
+          if cel.w * cel.h > 268435456:
+            fail("tilemap cel size out of range")
           let comp = cr.bytes(chunkEnd - cr.pos)
-          let rawTiles = DecompressData(comp)
-          if rawTiles.len != cel.w * cel.h * 4:
-            fail("tilemap cel size mismatch")
+          let rawTiles = decompressExact(comp, cel.w * cel.h * 4)
           cel.tiles = newSeq[uint32](cel.w * cel.h)
           for i in 0 ..< cel.tiles.len:
             cel.tiles[i] = rawTiles[i * 4].uint32 or
@@ -610,32 +728,34 @@ proc parseBinary(data: seq[uint8]): AsepriteData =
       of 0x2006:  # cel extra
         let flags = cr.u32()
         let px = cr.fixed(); let py = cr.fixed()
-        discard cr.fixed(); discard cr.fixed()
-        if (flags and 1) != 0 and raw.cels.len > 0:
+        let pw = cr.fixed(); let ph = cr.fixed()
+        if (flags and 1) != 0 and pw != 0 and ph != 0 and
+           raw.cels.len > 0:
           raw.cels[^1].preciseX = px
           raw.cels[^1].preciseY = py
+          raw.cels[^1].preciseW = pw
+          raw.cels[^1].preciseH = ph
           raw.cels[^1].hasPrecise = true
-        target = ptNone
       of 0x2007:  # color profile
         result.colorProfileType = cr.u16()
-        discard cr.u16()
+        result.colorProfileFlags = cr.u16()
         result.colorProfileGamma = cr.fixed()
         cr.skip(8)
         if result.colorProfileType == 2 and cr.pos + 4 <= chunkEnd:
           let iccLen = cr.u32().int
           result.iccProfile = cr.bytes(iccLen)
-        target = ptNone
       of 0x2008:  # external files
         let count = cr.u32().int
         cr.skip(8)
+        if count > 100000: fail("external file count range")
         for _ in 0 ..< count:
           let id = cr.u32().int
-          discard cr.u8()
+          let kind = cr.u8()
           cr.skip(7)
           let name = cr.str()
-          while externalFiles.len <= id: externalFiles.add ""
-          externalFiles[id] = name
-        target = ptNone
+          externalFiles.add AsepriteExternalFile(
+            id: id, kind: kind, name: name)
+        result.externalFiles = externalFiles
       of 0x2018:  # tags
         let count = cr.u16()
         cr.skip(8)
@@ -666,17 +786,22 @@ proc parseBinary(data: seq[uint8]): AsepriteData =
         if size < 0 or size > 65536 or first < 0 or
            last < first or last >= 65536:
           fail("palette range out of range")
-        while palette.len < size:
-          palette.add Color(a: 255)
-          paletteNames.add ""
+        if last >= size: fail("palette range beyond size")
+        palette.setLen(size)
+        paletteNames.setLen(size)
         for i in first .. last:
           let flags = cr.u16()
           palette[i] = Color(r: cr.u8().uint8, g: cr.u8().uint8,
                              b: cr.u8().uint8, a: cr.u8().uint8)
-          if (flags and 1) != 0:
-            paletteNames[i] = cr.str()
-        target = ptNone
-      of 0x0004, 0x0011:  # old palettes
+          paletteNames[i] =
+            if (flags and 1) != 0: cr.str() else: ""
+        target = ptSprite  # sprite user data follows palette
+      of 0x0004, 0x0011:  # old palettes (spec: ignore when
+                          # the new palette chunk is present)
+        if palette.len > 0:
+          target = ptNone
+          r.pos = chunkEnd
+          continue
         let packets = cr.u16()
         var index = 0
         for _ in 0 ..< packets:
@@ -686,18 +811,48 @@ proc parseBinary(data: seq[uint8]): AsepriteData =
           for _ in 0 ..< count:
             var rr = cr.u8(); var gg = cr.u8(); var bb = cr.u8()
             if chunkType == 0x0011:
-              rr = rr * 255 div 63
-              gg = gg * 255 div 63
-              bb = bb * 255 div 63
-            while palette.len <= index:
-              palette.add Color(a: 255)
-              paletteNames.add ""
-            palette[index] = Color(r: rr.uint8, g: gg.uint8,
-                                   b: bb.uint8, a: 255)
+              rr = (rr shl 2) or (rr shr 4)
+              gg = (gg shl 2) or (gg shr 4)
+              bb = (bb shl 2) or (bb shr 4)
+            if index > 65535: fail("old palette index range")
+            while oldPalette.len <= index:
+              oldPalette.add Color(a: 255)
+            oldPalette[index] = Color(r: rr.uint8, g: gg.uint8,
+                                      b: bb.uint8, a: 255)
             inc index
-        target = ptNone
       of 0x2020:  # user data, belongs to the previous chunk
-        let ud = cr.readUserData()
+        var ud: AsepriteUserData
+        try:
+          ud = cr.readUserData()
+        except ValueError:
+          # Unknown future property type: its size is
+          # unknowable, so drop this user data chunk only;
+          # the sprite itself still loads.
+          target = ptNone
+          pendingTileset = -1; pendingTileData = -1
+          r.pos = chunkEnd
+          continue
+        if pendingTileData >= 0 and pendingTileset >= 0:
+          # After a tileset chunk: first user data is the
+          # tileset's, then one per tile (spec order).
+          if pendingTileData == result.tilesets[
+              pendingTileset].tileCount:
+            result.tilesets[pendingTileset].userData = ud
+          else:
+            let tileIndex = result.tilesets[
+              pendingTileset].tileCount - 1 - pendingTileData
+            while result.tilesets[pendingTileset]
+                .tileUserData.len <= tileIndex:
+              result.tilesets[pendingTileset].tileUserData
+                .add AsepriteUserData()
+            result.tilesets[pendingTileset]
+              .tileUserData[tileIndex] = ud
+          dec pendingTileData
+          if pendingTileData < 0:
+            pendingTileset = -1
+            target = ptNone
+          r.pos = chunkEnd
+          continue
         case target
         of ptLayer:
           if targetIndex in 0 ..< result.layers.len:
@@ -708,6 +863,10 @@ proc parseBinary(data: seq[uint8]): AsepriteData =
         of ptTag:
           if pendingTags.len > 0:
             result.tags[pendingTags[0]].userData = ud
+            if ud.hasColor:
+              # Spec: tag colour lives in the user data; the
+              # RGB in the tags chunk is deprecated.
+              result.tags[pendingTags[0]].color = ud.color
             pendingTags.delete(0)
             if pendingTags.len > 0:
               targetIndex = pendingTags[0]
@@ -715,8 +874,9 @@ proc parseBinary(data: seq[uint8]): AsepriteData =
               r.pos = chunkEnd
               continue
         of ptSlice:
-          if targetIndex in 0 ..< result.slices.len:
-            result.slices[targetIndex].userData = ud
+          # One user data for the whole slice, all its keys.
+          for i in max(sliceKeyStart, 0) ..< result.slices.len:
+            result.slices[i].userData = ud
         of ptTileset:
           if targetIndex in 0 ..< result.tilesets.len:
             result.tilesets[targetIndex].userData = ud
@@ -747,9 +907,13 @@ proc parseBinary(data: seq[uint8]): AsepriteData =
             slice.hasPivot = true
           result.slices.add slice
         target = ptSlice; targetIndex = result.slices.len - 1
+        sliceKeyStart = result.slices.len - keys
       of 0x2023:  # tileset
-        var ts = AsepriteTileset(id: cr.u32().int)
+        var ts = AsepriteTileset(id: cr.u32().int,
+                                 externalFileId: -1,
+                                 externalTilesetId: -1)
         let flags = cr.u32()
+        ts.flags = flags.int
         ts.tileCount = cr.u32().int
         ts.tileWidth = cr.u16()
         ts.tileHeight = cr.u16()
@@ -757,26 +921,33 @@ proc parseBinary(data: seq[uint8]): AsepriteData =
         cr.skip(14)
         ts.name = cr.str()
         if (flags and 1) != 0:
-          discard cr.u32(); discard cr.u32()  # external tileset
+          ts.externalFileId = cr.u32().int
+          ts.externalTilesetId = cr.u32().int
         if (flags and 2) != 0:
           let compLen = cr.u32().int
           let comp = cr.bytes(compLen)
-          ts.internalPixels = DecompressData(comp)
           let expect = ts.tileWidth * ts.tileHeight *
                        ts.tileCount * bytesPerPixel
-          if ts.internalPixels.len != expect:
-            fail("tileset image size mismatch")
+          if expect < 0 or expect > 1073741824:
+            fail("tileset image size out of range")
+          ts.internalPixels = decompressExact(comp, expect)
         result.tilesets.add ts
         target = ptTileset; targetIndex = result.tilesets.len - 1
+        pendingTileset = result.tilesets.len - 1
+        pendingTileData = ts.tileCount
       else:
         discard  # unknown chunk: skip by size
       r.pos = chunkEnd
-    raw.palette = palette
+    raw.palette = if palette.len > 0: palette
+                  elif oldPalette.len > 0: oldPalette
+                  else: defaultPalette
     raw.paletteNames = paletteNames
     rawFrames.add raw
     r.pos = frameEnd
 
-  result.palette = palette
+  result.palette = if palette.len > 0: palette
+                   elif oldPalette.len > 0: oldPalette
+                   else: defaultPalette
   result.paletteNames = paletteNames
 
   # Resolve linked cels (image from the same layer in an
@@ -819,53 +990,83 @@ proc parseBinary(data: seq[uint8]): AsepriteData =
 
 proc celPixel(data: AsepriteData, raw: RawFrame,
               pixels: seq[uint8], i: int,
-              background: bool): Rgba =
+              background: bool): tuple[px: Px, mask: bool] =
   case data.colorDepth
   of 32:
-    (pixels[i * 4].float32 / 255, pixels[i * 4 + 1].float32 / 255,
-     pixels[i * 4 + 2].float32 / 255,
-     pixels[i * 4 + 3].float32 / 255)
+    result.px = [pixels[i * 4], pixels[i * 4 + 1],
+                 pixels[i * 4 + 2], pixels[i * 4 + 3]]
   of 16:
-    let g = pixels[i * 2].float32 / 255
-    (g, g, g, pixels[i * 2 + 1].float32 / 255)
+    result.px = [pixels[i * 2], pixels[i * 2], pixels[i * 2],
+                 pixels[i * 2 + 1]]
   else:
     let index = pixels[i].int
     if index == data.transparentIndex and not background:
-      (0.0'f32, 0, 0, 0)
+      result.mask = true
     elif index < raw.palette.len:
       let c = raw.palette[index]
-      (c.r.float32 / 255, c.g.float32 / 255,
-       c.b.float32 / 255, c.a.float32 / 255)
+      result.px = [c.r, c.g, c.b, c.a]
     else:
-      (0.0'f32, 0, 0, 0)
+      result.mask = true
 
 proc drawCel(data: AsepriteData, raw: RawFrame,
              dst: var seq[uint8], cel: RawCel,
              layer: AsepriteLayer) =
-  let opacity = cel.opacity * layer.opacity
+  let layerOpacity = if layer.background: 255
+                     else: int(round(layer.opacity * 255))
+  let opacity = mulUn8(int(round(cel.opacity * 255)),
+                       layerOpacity)
   var blendMode = layer.blendMode
-  if data.colorDepth == 8:
-    blendMode = abNormal  # indexed: source copy, as Aseprite
-  elif data.colorDepth == 16 and blendMode in
+  if data.colorDepth == 16 and blendMode in
       [abHue, abSaturation, abColor, abLuminosity]:
-    blendMode = abNormal
-  if opacity <= 0: return
+    blendMode = abNormal  # grayscale blender table
+  if opacity <= 0 and data.colorDepth != 8: return
+  proc applyPixel(dst: var seq[uint8], di: int,
+                  src: tuple[px: Px, mask: bool]) =
+    if src.mask: return
+    if data.colorDepth == 8:
+      # Indexed native flatten: palette entry verbatim,
+      # blend mode and opacity ignored.
+      for i in 0 .. 3: dst[di + i] = src.px[i]
+    else:
+      blendPixel(dst, di, src.px, blendMode, opacity)
   let ox = if cel.hasPrecise: int(round(cel.preciseX)) else: cel.x
   let oy = if cel.hasPrecise: int(round(cel.preciseY)) else: cel.y
   if cel.kind == 3:
     # Tilemap cel: stamp tiles from the layer tileset.
-    if layer.tilesetIndex < 0 or
-       layer.tilesetIndex >= data.tilesets.len: return
-    let ts = data.tilesets[layer.tilesetIndex]
+    var ts: AsepriteTileset
+    var foundTileset = false
+    for candidate in data.tilesets:
+      if candidate.id == layer.tilesetIndex:
+        ts = candidate; foundTileset = true; break
+    if not foundTileset: return
     if ts.internalPixels.len == 0: return
     for ty in 0 ..< cel.h:
       for tx in 0 ..< cel.w:
         let value = cel.tiles[ty * cel.w + tx]
-        let tileId = (value and cel.tileIdMask).int
-        if tileId <= 0 or tileId >= ts.tileCount: continue
-        let flipX = (value and cel.tileFlipX) != 0
-        let flipY = (value and cel.tileFlipY) != 0
-        let flipD = (value and cel.tileFlipD) != 0
+        if value == 0xFFFFFFFF'u32: continue  # empty tile
+        var shift = 0
+        while shift < 32 and
+            (cel.tileIdMask and (1'u32 shl shift)) == 0:
+          inc shift
+        var tileId = int((value and cel.tileIdMask) shr shift)
+        if (ts.flags and 4) == 0:
+          inc tileId  # old format: tile 0 is a real tile,
+                      # empty is 0xffffffff (handled above)
+        if tileId <= 0: continue
+        let srcTile = if (ts.flags and 4) != 0: tileId
+                      else: tileId - 1
+        let tilePixels = ts.tileWidth * ts.tileHeight
+        if tilePixels <= 0 or srcTile < 0 or
+           (srcTile + 1) * tilePixels >
+             ts.internalPixels.len div
+               max(1, data.colorDepth div 8):
+          continue
+        let flipX = cel.tileFlipX != 0 and
+          (value and cel.tileFlipX) == cel.tileFlipX
+        let flipY = cel.tileFlipY != 0 and
+          (value and cel.tileFlipY) == cel.tileFlipY
+        let flipD = cel.tileFlipD != 0 and
+          (value and cel.tileFlipD) == cel.tileFlipD
         for py in 0 ..< ts.tileHeight:
           for px in 0 ..< ts.tileWidth:
             var sx = px; var sy = py
@@ -878,53 +1079,81 @@ proc drawCel(data: AsepriteData, raw: RawFrame,
             let dy = oy + ty * ts.tileHeight + py
             if dx < 0 or dy < 0 or dx >= data.width or
                dy >= data.height: continue
-            let si = tileId * ts.tileWidth * ts.tileHeight +
+            let si = srcTile * ts.tileWidth * ts.tileHeight +
                      sy * ts.tileWidth + sx
             let src = data.celPixel(raw, ts.internalPixels, si,
                                     layer.background)
-            blendPixel(dst, (dy * data.width + dx) * 4, src,
-                       blendMode, opacity)
+            applyPixel(dst, (dy * data.width + dx) * 4, src)
     return
-  for y in 0 ..< cel.h:
+  let destW = if cel.hasPrecise and cel.preciseW > 0:
+                max(1, int(round(cel.preciseW))) else: cel.w
+  let destH = if cel.hasPrecise and cel.preciseH > 0:
+                max(1, int(round(cel.preciseH))) else: cel.h
+  for y in 0 ..< destH:
     let dy = oy + y
     if dy < 0 or dy >= data.height: continue
-    for x in 0 ..< cel.w:
+    let sy = if destH == cel.h: y
+             else: min(cel.h - 1, y * cel.h div destH)
+    for x in 0 ..< destW:
       let dx = ox + x
       if dx < 0 or dx >= data.width: continue
-      let src = data.celPixel(raw, cel.pixels, y * cel.w + x,
+      let sx = if destW == cel.w: x
+               else: min(cel.w - 1, x * cel.w div destW)
+      let src = data.celPixel(raw, cel.pixels, sy * cel.w + sx,
                               layer.background)
-      blendPixel(dst, (dy * data.width + dx) * 4, src,
-                 blendMode, opacity)
+      applyPixel(dst, (dy * data.width + dx) * 4, src)
 
 proc composeLevel(data: AsepriteData, raw: RawFrame,
                   dst: var seq[uint8], parent: int) =
-  var children: seq[int]
-  for i, layer in data.layers:
-    if layer.parent == parent: children.add i
-  # Z-index shifts a cel in the stacking order.
-  children.sort(proc(a, b: int): int =
-    proc zOf(layerIndex: int): int =
-      for cel in raw.cels:
-        if cel.layer == layerIndex: return layerIndex + cel.z
-      layerIndex
-    cmp(zOf(a), zOf(b)))
-  for i in children:
-    let layer = data.layers[i]
-    if not layer.visible or layer.reference: continue
-    if layer.kind == alkGroup:
-      var temp = newSeq[uint8](data.width * data.height * 4)
-      data.composeLevel(raw, temp, i)
-      for p in 0 ..< data.width * data.height:
-        let src: Rgba = (temp[p * 4].float32 / 255,
-          temp[p * 4 + 1].float32 / 255,
-          temp[p * 4 + 2].float32 / 255,
-          temp[p * 4 + 3].float32 / 255)
-        blendPixel(dst, p * 4, src, layer.blendMode,
-                   layer.opacity)
+  ## Stacking order follows NOTE.5 of the spec: a cel sorts
+  ## by (layer index + z-index), ties broken by z-index,
+  ## globally across pass-through groups. A group with a
+  ## non-normal blend mode or opacity below 1 is isolated
+  ## (composed offscreen, then blended as one unit), exactly
+  ## like Aseprite; a normal opaque group is pass-through,
+  ## so its children blend against everything below.
+  type Item = object
+    key, z, layer: int
+    celIndex: int       ## -1 = isolated group unit
+    groupIndex: int
+  var items: seq[Item]
+  proc collect(parentIndex: int) =
+    for i, layer in data.layers:
+      if layer.parent != parentIndex: continue
+      if not layer.visible or layer.reference: continue
+      if layer.kind == alkGroup:
+        if data.colorDepth == 8 or not data.groupBlending:
+          collect(i)  # flattened: children blend below
+        else:
+          items.add Item(key: i, z: 0, layer: i,
+                         celIndex: -1, groupIndex: i)
+      else:
+        for ci, cel in raw.cels:
+          if cel.layer == i:
+            items.add Item(key: i + cel.z, z: cel.z, layer: i,
+                           celIndex: ci, groupIndex: -1)
+  collect(parent)
+  items.sort(proc(a, b: Item): int =
+    if a.key != b.key: cmp(a.key, b.key)
+    elif a.z != b.z: cmp(a.z, b.z)
+    else: cmp(a.layer, b.layer))
+  for item in items:
+    if item.celIndex >= 0:
+      data.drawCel(raw, dst, raw.cels[item.celIndex],
+                   data.layers[item.layer])
     else:
-      for cel in raw.cels:
-        if cel.layer == i:
-          data.drawCel(raw, dst, cel, layer)
+      let layer = data.layers[item.groupIndex]
+      var temp = newSeq[uint8](data.width * data.height * 4)
+      data.composeLevel(raw, temp, item.groupIndex)
+      var groupMode = layer.blendMode
+      if data.colorDepth == 16 and groupMode in
+          [abHue, abSaturation, abColor, abLuminosity]:
+        groupMode = abNormal
+      for p in 0 ..< data.width * data.height:
+        let src: Px = [temp[p * 4], temp[p * 4 + 1],
+                       temp[p * 4 + 2], temp[p * 4 + 3]]
+        blendPixel(dst, p * 4, src, groupMode,
+                   int(round(layer.opacity * 255)))
 
 proc composeFrame(data: AsepriteData, raw: RawFrame): seq[uint8] =
   result = newSeq[uint8](data.width * data.height * 4)
@@ -1033,13 +1262,56 @@ proc finishLoad(data: AsepriteData): Aseprite =
 # ---------------------------------------------------- JSON packed
 
 proc jsonInt(node: JsonNode, key: string, fallback = 0): int =
-  if node != nil and node.kind == JObject and key in node:
+  if node != nil and node.kind == JObject and key in node and
+     node[key].kind == JInt:
     node[key].getInt(fallback)
   else: fallback
 
+proc jsonArray(node: JsonNode, key: string): seq[JsonNode] =
+  ## Missing section = empty; present but not an array is
+  ## malformed (iterating it would raise a Defect).
+  if node == nil or node.kind != JObject or key notin node:
+    return @[]
+  if node[key].kind != JArray:
+    fail("packed JSON " & key & " is not an array")
+  for item in node[key]: result.add item
+
+proc jsonColor(text: string): tuple[color: Color, ok: bool] =
+  if text.len in [7, 9] and text[0] == '#':
+    try:
+      result.color = Color(
+        r: parseHexInt(text[1 .. 2]).uint8,
+        g: parseHexInt(text[3 .. 4]).uint8,
+        b: parseHexInt(text[5 .. 6]).uint8,
+        a: if text.len == 9: parseHexInt(text[7 .. 8]).uint8
+           else: 255)
+      result.ok = true
+    except ValueError:
+      discard
+
+proc jsonUserData(node: JsonNode): AsepriteUserData =
+  result.text = node{"data"}.getStr("")
+  let (color, ok) = jsonColor(node{"color"}.getStr(""))
+  if ok:
+    result.color = color
+    result.hasColor = true
+
 proc parseJsonPacked(jsonText: string,
                      sheet: Image): AsepriteData =
-  let root = parseJson(jsonText)
+  if jsonText.len > 67108864:
+    fail("packed JSON too large")
+  var depth = 0
+  for c in jsonText:
+    if c in {'[', '{'}:
+      inc depth
+      if depth > 512: fail("packed JSON nested too deep")
+    elif c in {']', '}'}:
+      dec depth
+  let text = if jsonText.startsWith("\xEF\xBB\xBF"):
+               jsonText[3 .. ^1] else: jsonText
+  let root = parseJson(text)
+  if root.kind != JObject:
+    fail("packed JSON root is not an object")
   result = AsepriteData(colorDepth: 32, pixelWidth: 1,
                         pixelHeight: 1)
   let framesNode = root{"frames"}
@@ -1050,25 +1322,40 @@ proc parseJsonPacked(jsonText: string,
   if framesNode.kind == JObject:
     var names: seq[string]
     for name in framesNode.keys: names.add name
-    # Natural order, not lexicographic: hash exports name
-    # frames "spritesheet 0.png" .. "spritesheet 15.png" and
-    # frameTags index them numerically, so "10" must come
-    # after "9", never after "1".
-    proc naturalCmp(a, b: string): int =
-      var i, j = 0
-      while i < a.len and j < b.len:
-        if a[i].isDigit and b[j].isDigit:
-          var x, y = 0
-          while i < a.len and a[i].isDigit:
-            x = x * 10 + (a[i].ord - '0'.ord); inc i
-          while j < b.len and b[j].isDigit:
-            y = y * 10 + (b[j].ord - '0'.ord); inc j
-          if x != y: return cmp(x, y)
-        else:
-          if a[i] != b[j]: return cmp(a[i], b[j])
-          inc i; inc j
-      cmp(a.len - i, b.len - j)
-    names.sort(naturalCmp)
+    # Aseprite writes hash keys in export order; preserve it.
+    # Only reorder when the trailing number of every name
+    # forms an exact permutation of 0..<n or 1..n (the
+    # default "{title} {frame}" naming), which makes the
+    # numeric order unambiguous even if a tool shuffled keys.
+    proc trailingNumber(name: string): int =
+      var i = name.len - 1
+      while i >= 0 and not name[i].isDigit: dec i
+      if i < 0: return -1
+      var j = i
+      while j >= 0 and name[j].isDigit: dec j
+      if i - j > 9: return -1
+      parseInt(name[j + 1 .. i])
+    var numbers: seq[int]
+    var seen = newSeq[bool](names.len + 1)
+    var permutation = names.len > 0
+    for name in names:
+      let n = trailingNumber(name)
+      numbers.add n
+      if n < 0 or n > names.len or seen[n]:
+        permutation = false
+      else:
+        seen[n] = true
+    if permutation and
+       not (seen[0] xor seen[names.len]):
+      permutation = false
+    if permutation:
+      var order: seq[int]
+      for i in 0 ..< names.len: order.add i
+      order.sort(proc(a, b: int): int = cmp(numbers[a],
+                                            numbers[b]))
+      var sorted: seq[string]
+      for i in order: sorted.add names[i]
+      names = sorted
     for name in names:
       entries.add (name, framesNode[name])
   elif framesNode.kind == JArray:
@@ -1077,8 +1364,16 @@ proc parseJsonPacked(jsonText: string,
   else:
     fail("packed JSON frames is not an object or array")
   if entries.len == 0: fail("packed JSON has no frames")
+  if entries.len > 100000: fail("packed JSON frame count")
+  if sheet.width <= 0 or sheet.height <= 0 or
+     sheet.width * sheet.height > 268435456:
+    fail("packed sheet size out of range")
   let sheetPixels = imageToRgba8(sheet)
+  if sheetPixels.len != sheet.width * sheet.height * 4:
+    fail("packed sheet image is not readable RGBA")
   for (name, node) in entries:
+    if node.kind != JObject:
+      fail("packed JSON frame entry is not an object")
     let frame = node{"frame"}
     let source = node{"spriteSourceSize"}
     let sourceSize = node{"sourceSize"}
@@ -1087,10 +1382,22 @@ proc parseJsonPacked(jsonText: string,
     let rotated = node{"rotated"}.getBool(false)
     let sw = jsonInt(sourceSize, "w", fw)
     let sh = jsonInt(sourceSize, "h", fh)
+    if frame == nil or fw <= 0 or fh <= 0 or sw <= 0 or
+       sh <= 0 or sw * sh > 268435456 or
+       fx < 0 or fy < 0 or
+       fx + (if rotated: fh else: fw) > sheet.width or
+       fy + (if rotated: fw else: fh) > sheet.height:
+      fail("packed JSON frame rect out of range: " & name)
+    if jsonInt(node, "duration", 100) < 0:
+      fail("packed JSON negative duration")
     if result.width == 0:
       result.width = sw; result.height = sh
+    elif sw != result.width or sh != result.height:
+      fail("packed JSON frames have varying sourceSize")
     var pixels = newSeq[uint8](sw * sh * 4)
     let ox = jsonInt(source, "x"); let oy = jsonInt(source, "y")
+    if ox < 0 or oy < 0 or ox + fw > sw or oy + fh > sh:
+      fail("packed JSON trim rect out of range: " & name)
     # Un-rotate and un-trim back into a full sprite frame so
     # the rest of the module sees one uniform model.
     let storedW = if rotated: fh else: fw
@@ -1108,50 +1415,110 @@ proc parseJsonPacked(jsonText: string,
                 4)
     result.framePixels.add pixels
     result.frames.add AsepriteFrameInfo(
-      duration: jsonInt(node, "duration", 100),
+      duration: max(jsonInt(node, "duration", 100), 1),
       sourceWidth: sw, sourceHeight: sh)
   let meta = root{"meta"}
-  if meta != nil:
-    for tagNode in (if meta{"frameTags"} == nil: newJArray() else: meta{"frameTags"}):
+  if meta != nil and meta.kind == JObject:
+    let metaSize = meta{"size"}
+    if metaSize != nil and
+       (jsonInt(metaSize, "w") != sheet.width or
+        jsonInt(metaSize, "h") != sheet.height):
+      fail("packed JSON meta size does not match the sheet")
+    for tagNode in jsonArray(meta, "frameTags"):
+      if tagNode.kind != JObject:
+        fail("packed JSON tag is not an object")
+      var repeat = 0
+      let repeatNode = tagNode{"repeat"}
+      if repeatNode != nil:
+        # Aseprite exports repeat as a string, only when > 0.
+        if repeatNode.kind == JString:
+          try: repeat = parseInt(repeatNode.getStr())
+          except ValueError:
+            fail("packed JSON tag repeat is not a number")
+        else:
+          repeat = repeatNode.getInt(0)
+        if repeat < 0 or repeat > 100000:
+          fail("packed JSON tag repeat out of range")
       var tag = AsepriteTag(
         name: tagNode{"name"}.getStr(""),
         fromFrame: jsonInt(tagNode, "from"),
         toFrame: jsonInt(tagNode, "to"),
-        repeat: jsonInt(tagNode, "repeat"))
+        repeat: repeat,
+        color: Color(a: 255),
+        userData: jsonUserData(tagNode))
       case tagNode{"direction"}.getStr("forward")
       of "reverse": tag.direction = adReverse
       of "pingpong": tag.direction = adPingPong
       of "pingpong_reverse": tag.direction = adPingPongReverse
       else: tag.direction = adForward
-      let colorText = tagNode{"color"}.getStr("")
-      if colorText.len == 9 and colorText[0] == '#':
-        try:
-          tag.color = Color(
-            r: parseHexInt(colorText[1 .. 2]).uint8,
-            g: parseHexInt(colorText[3 .. 4]).uint8,
-            b: parseHexInt(colorText[5 .. 6]).uint8,
-            a: parseHexInt(colorText[7 .. 8]).uint8)
-        except ValueError:
-          discard
+      if tag.userData.hasColor:
+        tag.color = tag.userData.color
       result.tags.add tag
-    for layerNode in (if meta{"layers"} == nil: newJArray() else: meta{"layers"}):
+    for tag in result.tags:
+      if tag.fromFrame < 0 or tag.toFrame < tag.fromFrame or
+         tag.toFrame >= result.frames.len or tag.repeat < 0:
+        fail("packed JSON tag range out of range: " & tag.name)
+    for layerNode in jsonArray(meta, "layers"):
+      if layerNode.kind != JObject:
+        fail("packed JSON layer is not an object")
+      # A group entry carries only a name (no opacity or
+      # blendMode); leaf layers carry both.
+      let isGroup = "opacity" notin layerNode and
+                    "blendMode" notin layerNode
       var layer = AsepriteLayer(
         name: layerNode{"name"}.getStr(""),
-        kind: alkImage, parent: -1, visible: true,
-        opacity: jsonInt(layerNode, "opacity", 255).float32 / 255,
-        tilesetIndex: -1)
+        kind: if isGroup: alkGroup else: alkImage,
+        parent: -1, visible: true,
+        opacity: clamp(jsonInt(layerNode, "opacity", 255),
+                       0, 255).float32 / 255,
+        tilesetIndex: -1,
+        userData: jsonUserData(layerNode))
       let blendName = layerNode{"blendMode"}.getStr("normal")
       for mode in AsepriteBlendMode:
         if ($mode).toLowerAscii()[2 .. ^1] ==
            blendName.toLowerAscii().replace("_", ""):
           layer.blendMode = mode
+      let groupName = layerNode{"group"}.getStr("")
+      if groupName.len > 0:
+        var parent = -1
+        for i, existing in result.layers:
+          if existing.name == groupName and
+             existing.kind == alkGroup:
+            parent = i; break
+        if parent < 0:
+          result.layers.add AsepriteLayer(name: groupName,
+            kind: alkGroup, parent: -1, visible: true,
+            opacity: 1, tilesetIndex: -1)
+          parent = result.layers.len - 1
+        layer.parent = parent
+        layer.childLevel = 1
       result.layers.add layer
-    for sliceNode in (if meta{"slices"} == nil: newJArray() else: meta{"slices"}):
+    for sliceNode in jsonArray(meta, "slices"):
+      if sliceNode.kind != JObject:
+        fail("packed JSON slice is not an object")
       let name = sliceNode{"name"}.getStr("")
-      for key in (if sliceNode{"keys"} == nil: newJArray() else: sliceNode{"keys"}):
+      for key in jsonArray(sliceNode, "keys"):
+        if key.kind != JObject or
+           jsonInt(key, "frame") < 0 or
+           jsonInt(key, "frame") >= result.frames.len:
+          fail("packed JSON slice key out of range")
         var slice = AsepriteSlice(name: name,
           frame: jsonInt(key, "frame"))
         let bounds = key{"bounds"}
+        let sliceData = sliceNode{"data"}.getStr("")
+        if sliceData.len > 0:
+          slice.userData.text = sliceData
+        let sliceColor = sliceNode{"color"}.getStr("")
+        if sliceColor.len == 9 and sliceColor[0] == '#':
+          try:
+            slice.userData.color = Color(
+              r: parseHexInt(sliceColor[1 .. 2]).uint8,
+              g: parseHexInt(sliceColor[3 .. 4]).uint8,
+              b: parseHexInt(sliceColor[5 .. 6]).uint8,
+              a: parseHexInt(sliceColor[7 .. 8]).uint8)
+            slice.userData.hasColor = true
+          except ValueError:
+            discard
         slice.bounds = rect(jsonInt(bounds, "x").float32,
           jsonInt(bounds, "y").float32,
           jsonInt(bounds, "w").float32,
@@ -1228,7 +1595,9 @@ proc LoadAseprite*(fileName: string): Aseprite =
     except CatchableError:
       discard
     let dir = fileName.parentDir()
-    if imageName.len > 0:
+    imageName = imageName.replace('\\', '/')
+    if imageName.len > 0 and not imageName.isAbsolute and
+       ".." notin imageName.split('/'):
       return LoadAseprite(fileName, dir / imageName)
     return LoadAseprite(fileName,
                         fileName.changeFileExt("png"))
@@ -1314,15 +1683,34 @@ proc HasAsepriteTag*(aseprite: Aseprite, name: string): bool =
   false
 proc GetAsepriteTagDuration*(tag: AsepriteTag,
                              aseprite: Aseprite): float32 =
-  ## One full play of a tag, in seconds
+  ## Duration of the tag's repeats in seconds; repeat 0
+  ## (forever) reports one full cycle.
   if aseprite.internalData == nil: return 0
   var ms = 0
-  for frame in tag.fromFrame .. tag.toFrame:
-    ms += GetAsepriteFrameDuration(aseprite, frame)
-  if tag.direction in [adPingPong, adPingPongReverse] and
-     tag.toFrame > tag.fromFrame:
-    for frame in tag.fromFrame + 1 ..< tag.toFrame:
-      ms += GetAsepriteFrameDuration(aseprite, frame)
+  # tagSequence is defined with the animation code below;
+  # recompute the same order here through frame ranges.
+  let lo = min(tag.fromFrame, tag.toFrame)
+  let hi = max(tag.fromFrame, tag.toFrame)
+  let legs = if tag.repeat == 0: 1 else: tag.repeat
+  case tag.direction
+  of adForward, adReverse:
+    for _ in 0 ..< legs:
+      for frame in lo .. hi:
+        ms += GetAsepriteFrameDuration(aseprite, frame)
+  of adPingPong, adPingPongReverse:
+    if tag.repeat == 0:
+      for frame in lo .. hi:
+        ms += GetAsepriteFrameDuration(aseprite, frame)
+      for frame in lo + 1 ..< hi:
+        ms += GetAsepriteFrameDuration(aseprite, frame)
+    else:
+      for leg in 0 ..< legs:
+        for frame in lo .. hi:
+          ms += GetAsepriteFrameDuration(aseprite, frame)
+        if leg > 0:
+          ms -= GetAsepriteFrameDuration(aseprite,
+            if (tag.direction == adPingPong) xor
+               (leg mod 2 == 1): lo else: hi)
   ms.float32 / 1000
 proc GetAsepriteLayerCount*(aseprite: Aseprite): int =
   ## Number of layers, groups included
@@ -1372,6 +1760,44 @@ proc GetAsepriteTileset*(aseprite: Aseprite,
      index notin 0 ..< aseprite.internalData.tilesets.len:
     AsepriteTileset()
   else: aseprite.internalData.tilesets[index]
+proc GetAsepriteColorDepth*(aseprite: Aseprite): int =
+  ## 32 RGBA, 16 grayscale, 8 indexed (packed JSON: 32)
+  if aseprite.internalData == nil: 0
+  else: aseprite.internalData.colorDepth
+proc GetAsepritePixelRatio*(aseprite: Aseprite):
+    tuple[width, height: int] =
+  ## Pixel aspect ratio from the header
+  if aseprite.internalData == nil: (1, 1)
+  else: (aseprite.internalData.pixelWidth,
+         aseprite.internalData.pixelHeight)
+proc GetAsepriteGrid*(aseprite: Aseprite): Rectangle =
+  ## Grid rectangle from the header (x, y, width, height)
+  if aseprite.internalData == nil: Rectangle()
+  else: rect(aseprite.internalData.gridX.float32,
+             aseprite.internalData.gridY.float32,
+             aseprite.internalData.gridWidth.float32,
+             aseprite.internalData.gridHeight.float32)
+proc GetAsepriteColorProfile*(aseprite: Aseprite):
+    tuple[kind: int, gamma: float32, iccProfile: seq[uint8]] =
+  ## Color profile chunk: kind 0 none, 1 sRGB, 2 ICC.
+  ## Parsed and exposed; not applied to composition.
+  if aseprite.internalData == nil: (0, 0.0'f32, @[])
+  else: (aseprite.internalData.colorProfileType,
+         aseprite.internalData.colorProfileGamma,
+         aseprite.internalData.iccProfile)
+proc GetAsepritePaletteNames*(aseprite: Aseprite): seq[string] =
+  ## Palette entry names (empty string when unnamed)
+  if aseprite.internalData == nil: @[]
+  else: aseprite.internalData.paletteNames
+proc GetAsepriteExternalFiles*(aseprite: Aseprite):
+    seq[AsepriteExternalFile] =
+  ## External file table (id, kind, name)
+  if aseprite.internalData == nil: @[]
+  else: aseprite.internalData.externalFiles
+proc GetAsepriteColorProfileFlags*(aseprite: Aseprite): int =
+  ## Color profile flags (1 = fixed gamma present)
+  if aseprite.internalData == nil: 0
+  else: aseprite.internalData.colorProfileFlags
 proc GetAsepriteFrameImage*(aseprite: Aseprite,
                             frame: int): Image =
   ## Composed RGBA8 image of one frame (CPU copy)
@@ -1492,31 +1918,51 @@ proc DrawAsepriteSlice*(aseprite: Aseprite,
 
 # ------------------------------------------------------- animation
 
-proc tagSequence(tag: AsepriteTag): seq[int] =
-  ## Frame order for one play of a tag, by direction.
+proc tagSequence(tag: AsepriteTag, repeats: int): seq[int] =
+  ## Frame order for a whole play of a tag. Spec repeat
+  ## semantics: for ping-pong, repeat 1 plays one direction,
+  ## repeat 2 plays there and back, and so on. `repeats` 0
+  ## means forever, returned as one seamless cycle.
   let lo = min(tag.fromFrame, tag.toFrame)
   let hi = max(tag.fromFrame, tag.toFrame)
+  proc traversal(forward: bool): seq[int] =
+    if forward:
+      for f in lo .. hi: result.add f
+    else:
+      for f in countdown(hi, lo): result.add f
   case tag.direction
-  of adForward:
-    for f in lo .. hi: result.add f
-  of adReverse:
-    for f in countdown(hi, lo): result.add f
-  of adPingPong:
-    for f in lo .. hi: result.add f
-    for f in countdown(hi - 1, lo + 1): result.add f
-  of adPingPongReverse:
-    for f in countdown(hi, lo): result.add f
-    for f in lo + 1 ..< hi: result.add f
+  of adForward, adReverse:
+    let one = traversal(tag.direction == adForward)
+    if repeats == 0:
+      result = one
+    else:
+      for _ in 0 ..< repeats: result.add one
+  of adPingPong, adPingPongReverse:
+    let firstForward = tag.direction == adPingPong
+    if repeats == 0:
+      result = traversal(firstForward)
+      let back = traversal(not firstForward)
+      for i in 1 ..< back.len - 1: result.add back[i]
+      if lo == hi: result = @[lo]
+    else:
+      for r in 0 ..< repeats:
+        let leg = traversal(firstForward xor (r mod 2 == 1))
+        if r == 0:
+          result.add leg
+        else:
+          # Endpoint shared with the previous leg shows once.
+          for i in 1 ..< leg.len: result.add leg[i]
+
+proc effectiveRepeats(anim: AsepriteAnimation): int =
+  if anim.loop >= 0: anim.loop else: anim.tag.repeat
 
 proc restartAnimation(anim: var AsepriteAnimation) =
-  let sequence = tagSequence(anim.tag)
+  let repeats = effectiveRepeats(anim)
+  let sequence = tagSequence(anim.tag, repeats)
   anim.internalStep = 0
   anim.timer = 0
   anim.finished = false
-  let repeats = if anim.loop >= 0: anim.loop
-                else: anim.tag.repeat
-  anim.internalRepeatsLeft =
-    if repeats == 0: -1 else: repeats
+  anim.internalRepeatsLeft = if repeats == 0: -1 else: 1
   if sequence.len > 0:
     anim.frame = sequence[0]
 
@@ -1559,7 +2005,8 @@ proc UpdateAsepriteAnimation*(anim: var AsepriteAnimation,
   ## count. Deterministic: same dt sequence, same frames.
   if anim.paused or anim.finished: return
   if not IsAsepriteValid(anim.sprite): return
-  let sequence = tagSequence(anim.tag)
+  let sequence = tagSequence(anim.tag,
+                             effectiveRepeats(anim))
   if sequence.len == 0: return
   anim.timer += dt * anim.speed
   var guard = 0
@@ -1597,7 +2044,7 @@ proc IsAsepriteAnimationFinished*(anim: AsepriteAnimation): bool =
 proc SetAsepriteAnimationFrame*(anim: var AsepriteAnimation,
                                 frame: int) =
   ## Jump to an absolute frame inside the tag
-  let sequence = tagSequence(anim.tag)
+  let sequence = tagSequence(anim.tag, effectiveRepeats(anim))
   for i, f in sequence:
     if f == frame:
       anim.internalStep = i

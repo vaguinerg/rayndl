@@ -54,11 +54,18 @@ Aseprite model: all **19 blend modes** (normal, multiply,
 screen, overlay, darken, lighten, color dodge, color burn,
 hard light, soft light, difference, exclusion, hue,
 saturation, color, luminosity, addition, subtract, divide),
-cel × layer × group opacity, group blend modes applied to the
-group as a whole, z-index stacking, linked cels, precise cel
-positions, reference layers excluded, the transparent index
-honoured except on background layers, and tilemap cels stamped
-from their tileset with flip flags.
+cel × layer opacity, groups composed separately first when
+the file's group-blending flag is set (flattened in old files
+without it), z-index stacking by
+(layer + z-index) with the spec tie-break, linked cels,
+precise cel positions and sizes, reference layers excluded,
+the transparent index honoured except on background layers,
+and tilemap cels stamped from their tileset (resolved by ID)
+with flip flags. The arithmetic is Aseprite's own integer
+pipeline: a non-normal mode over a backdrop merges normal
+toward blended by the backdrop alpha, and over transparency
+the mode has no effect. Indexed sprites use native flatten
+semantics: the topmost non-mask palette entry wins verbatim.
 
 Composed frames are then **trimmed** of transparent borders and
 **shelf-packed into atlas pages** of at most 4096×4096 — never
@@ -82,8 +89,10 @@ PlayAsepriteAnimation(anim, "idle")
 - All four tag directions: forward, reverse, ping-pong and
   ping-pong reverse. The last frame is always shown for its
   full duration.
-- Tag **repeat counts are honoured**: `repeat = 0` in the file
-  loops forever, `repeat = N` plays N times, then
+- Tag **repeat counts are honoured** with spec semantics:
+  `repeat = 0` loops forever; for ping-pong, `repeat = 1`
+  plays one direction and `repeat = 2` plays there and back.
+  When the repeats end,
   `IsAsepriteAnimationFinished` is true and the animation
   stays on its last frame. `anim.loop` overrides per instance
   (-1 = tag, 0 = forever, >0 = that many plays).
@@ -126,15 +135,22 @@ GetAsepritePalette(hero)                   # seq[Color]
 GetAsepriteSliceCount / GetAsepriteSlice
 GetAsepriteUserData(hero)                  # text, color,
                                            # property maps
-GetAsepriteTilesetCount / GetAsepriteTileset
+GetAsepriteTilesetCount / GetAsepriteTileset  # + per-tile data
+GetAsepriteColorDepth / GetAsepritePixelRatio / GetAsepriteGrid
+GetAsepriteColorProfile / GetAsepritePaletteNames
+GetAsepriteExternalFiles
 GetAsepriteTexture(hero, page)             # atlas page
 GetAsepriteFrameImage(hero, frame)         # composed CPU copy
 ```
 
-User data hangs off the sprite, layers, cels, tags, slices and
-tilesets. Property maps (Aseprite 1.3) parse into
-`Table[string, AsepriteProperty]` with bool, int, float,
-string, point, size, rect, vector and nested map values.
+User data hangs off the sprite, layers, cels, tags, slices,
+tilesets and individual tiles. Property maps (Aseprite 1.3)
+parse into `Table[string, AsepriteProperty]` with bool, int,
+uint64, float, string, point, size, rect, vector and nested
+map values (up to the spec's 128 levels); extension-owned
+maps are preserved separately in `extensionProperties`. A
+future unknown property type drops only that user-data chunk,
+never the sprite.
 
 ## Ownership
 
@@ -142,6 +158,16 @@ string, point, size, rect, vector and nested map values.
 to draw from. `UnloadAseprite(hero)` frees the atlas textures
 and zeroes the handle, and is safe to call twice or on an
 invalid sprite. Animations hold their own handle copy.
+
+## Robustness
+
+The parser is fuzz-tested in the test suite: every truncation
+of a reference file, thousands of seeded mutations and random
+garbage inputs all return a valid sprite or a clean invalid
+one — never a crash. Decompression is bounded to the declared
+image size, so a zip bomb cannot allocate past it. JSON input
+is validated the same way: out-of-sheet rects, negative sizes
+and out-of-range tags are rejected, not trusted.
 
 ## Limitations, honestly
 
