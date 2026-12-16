@@ -1377,6 +1377,19 @@ proc drawMeshInternal(meshIn: Mesh, material: Material,
     mesh.vaoId > 0 and not mesh.internalDynamic and
     meshCacheEntry(mesh).colorsOpaque and
     (not useTex or tex.internalOpaque)
+  # Backface culling is the raylib default for opaque solid
+  # meshes (DrawModel/DrawMesh/instanced, static and CPU paths);
+  # rlDisableBackfaceCulling turns it off. Proven-opaque only:
+  # translucent draws keep both sides, as do wires/points.
+  # Material has no double-sided flag in rayndl (raylib has
+  # none either), so rlDisableBackfaceCulling is the escape
+  # hatch for open/double-sided content.
+  let meshCullMode =
+    if mode == dmSolid and baseColor.a == 255 and
+       meshCacheEntry(mesh).colorsOpaque and
+       (not useTex or tex.internalOpaque):
+      currentCullMode()
+    else: 0
   # Static GPU path: solid, no VR, uploaded mesh. Default
   # material, fragment-only custom shader (embedded passthrough
   # variant) and custom shaders with a variant for this
@@ -1450,7 +1463,7 @@ proc drawMeshInternal(meshIn: Mesh, material: Material,
           sampler: if useTex: tex.internalSampler else: nil,
           depthTest: true, depthWrite: true,
           noBlend: opaqueNoBlend,
-          cullMode: if opaqueNoBlend and lightsOpaquePass: 2 else: 0,
+          cullMode: meshCullMode,
           scissor: if scissorStack.len > 0: scissorStack[^1]
                    else: [-1, -1, -1, -1],
           shader: materialShader,
@@ -1576,7 +1589,7 @@ proc drawMeshInternal(meshIn: Mesh, material: Material,
     texKind: if useTex: tkColor else: tkNone,
     tex: if useTex: tex.internalTex else: nil,
     sampler: if useTex: tex.internalSampler else: nil,
-    depthTest: true, depthWrite: true,
+    depthTest: true, depthWrite: true, cullMode: meshCullMode,
     scissor: if scissorStack.len > 0: scissorStack[^1]
              else: [-1, -1, -1, -1],
     shader: materialShader, useShaderOverride: materialShader != nil,

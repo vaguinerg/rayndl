@@ -407,6 +407,11 @@ var
   shaderStack*: seq[CustomShader]
   lightsOpaquePass*: bool ## inside lights shadow/lit pass: proven-
                           ## opaque draws may cull + skip blending
+  backfaceCullingEnabled* = true ## raylib default: opaque 3D draws
+                          ## (DrawModel/DrawMesh/primitives) cull back
+                          ## faces; rlDisableBackfaceCulling turns it
+                          ## off (rlgl keeps this in sync)
+  cullFaceMode* = 2       ## 1 = front, 2 = back (rlSetCullFace)
   viewportOverrideOn*: bool ## internal (lights shadow atlas):
                             ## force this viewport on every draw
   viewportOverride*: array[4, int] ## x, y, w, h in target pixels
@@ -528,6 +533,11 @@ var
   screenshotToImage*: bool
   logFile: File
   appTitle = "rayndl"
+
+proc currentCullMode*(): int {.inline.} =
+  ## Pipeline cull mode for an opaque 3D draw right now:
+  ## 0 = none (disabled), 1 = front, 2 = back.
+  if backfaceCullingEnabled: cullFaceMode else: 0
 
 # ---------------------------------------------------------- id registry
 proc samplerFor*(filter, wrap: int): pointer # forward (below)

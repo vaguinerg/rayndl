@@ -692,6 +692,8 @@ proc resetState() =
                                         readonly: bool]](),
     attribDefaults: initTable[int, array[4, float32]](),
     statePointers: initTable[int, pointer]())
+  backfaceCullingEnabled = true
+  cullFaceMode = 2
   S.defaultLocs = newSeq[int](RL_MAX_SHADER_LOCATIONS)
   for i in 0 ..< S.defaultLocs.len: S.defaultLocs[i] = -1
   S.defaultLocs[RL_SHADER_LOC_VERTEX_POSITION.ord] = 0
@@ -961,9 +963,7 @@ proc emitState(prim: PrimKind, texId: uint32): BatchState =
   result.depthTest = S.depthTest
   result.depthWrite = S.depthWrite
   result.blendFactors = currentBlendFactors()
-  result.cullMode = if not S.cullEnabled: 0
-                    elif S.cullFace == RL_CULL_FACE_FRONT.ord: 1
-                    else: 2
+  result.cullMode = currentCullMode()
   result.colorMask = S.colorMask
   # Scissor: rlgl's own (GL coords) wins; otherwise BeginScissorMode.
   if S.scissorEnabled:
@@ -1633,19 +1633,23 @@ proc rlDisableDepthMask*() =
   if S.depthWrite: stateChangeFlush(); S.depthWrite = false
 
 proc rlEnableBackfaceCulling*() =
-  ## Enable backface culling.
+  ## Enable backface culling (the default, as in raylib; applies
+  ## to DrawModel/DrawMesh/opaque 3D primitives and rlgl draws).
   ensureInit()
   if not S.cullEnabled: stateChangeFlush(); S.cullEnabled = true
+  backfaceCullingEnabled = true
 proc rlDisableBackfaceCulling*() =
-  ## Disable backface culling.
+  ## Disable backface culling (double-sided/open content).
   ensureInit()
   if S.cullEnabled: stateChangeFlush(); S.cullEnabled = false
+  backfaceCullingEnabled = false
 proc rlSetCullFace*(mode: int) =
   ## Set face culling mode (RL_CULL_FACE_FRONT/BACK).
   ensureInit()
   if S.cullFace != mode:
     stateChangeFlush()
     S.cullFace = mode
+  cullFaceMode = if mode == RL_CULL_FACE_FRONT.ord: 1 else: 2
 proc rlColorMask*(r, g, b, a: bool) =
   ## Color mask control.
   ensureInit()

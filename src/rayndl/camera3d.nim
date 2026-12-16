@@ -15,17 +15,18 @@ proc shade(color: Color, f: float32): Color =
         b: uint8(min(color.b.float32 * f, 255)), a: color.a)
 
 proc triBegin(color: Color, cullBack = true) =
-  ## Inside the lights shadow/lit passes, an opaque primitive
-  ## (alpha 255, normal alpha blending) culls back faces and
-  ## skips blending: pixel-identical at alpha 1, and it keeps
-  ## the Mali forward pixel kill working. Outside those
-  ## passes nothing changes. Open user triangles pass
-  ## cullBack = false: their winding is the caller's, so they
-  ## stay double-sided (still no-blend).
-  if lightsOpaquePass and color.a == 255 and blendMode == 0:
+  ## Opaque primitives (alpha 255, normal alpha blending) cull
+  ## back faces by default, like raylib; rlDisableBackfaceCulling
+  ## turns that off. Inside the lights shadow/lit passes they
+  ## also skip blending: pixel-identical at alpha 1, and it keeps
+  ## the Mali forward pixel kill working. Open user triangles
+  ## pass cullBack = false: their winding is the caller's, so
+  ## they stay double-sided.
+  if color.a == 255 and blendMode == 0:
+    runBeforeBatchHook() # batchBeginEx does not run it (rlgl order)
     batchBeginEx(BatchState(prim: pkTri, depthTest: true,
-      depthWrite: true, noBlend: true,
-      cullMode: if cullBack: 2 else: 0,
+      depthWrite: true, noBlend: lightsOpaquePass,
+      cullMode: if cullBack: currentCullMode() else: 0,
       scissor: if scissorStack.len > 0: scissorStack[^1]
                else: [-1, -1, -1, -1]))
   else:
