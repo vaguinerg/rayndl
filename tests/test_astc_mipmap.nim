@@ -179,7 +179,7 @@ if not IsWindowReady():
   quit(if failures == 0: 0 else: 1)
 
 proc screenPixel(x, y: int): Color =
-  let img = LoadImageFromScreen()
+  let img = GetScreenshotImage()
   if img.width == 0: return BLANK
   GetImageColor(img, x * img.width div 320, y * img.height div 240)
 
@@ -188,6 +188,7 @@ proc drawFrames(draw: proc()) =
     BeginDrawing()
     ClearBackground(BLACK)
     draw()
+    discard LoadImageFromScreen()
     EndDrawing()
 
 # ASTC upload (raw when supported, CPU fallback otherwise).

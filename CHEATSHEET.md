@@ -477,7 +477,7 @@ The raylib/rlgl/raymath API (880 functions) mirrors [raylib](https://github.com/
 | `LoadImageAnimFromMemory(fileType: string, fileData: openArray[uint8], frames: var int): Image` | Animated GIF: frames appended vertically in data (frame i at byte offset i*width*height*4), `frames` receives the frame count. |
 | `LoadImageFromMemory(fileType: string, fileData: openArray[uint8]): Image` | fileType is the extension (".png", "png", ".hdr", ".astc", ".ktx", ...); decoding itself sniffs the content, as stb_image does (compressed containers by magi... |
 | `LoadImageFromTexture(texture: Texture2D): Image` | Downloads the texture's base level. |
-| `LoadImageFromScreen(): Image` | Load image from screen buffer and (screenshot) |
+| `LoadImageFromScreen(): Image` | Inside the frame: requests capture at EndDrawing, read it with GetScreenshotImage() after EndDrawing. |
 | `IsImageValid(image: Image): bool` | Check if an image is valid (data and parameters) |
 | `UnloadImage(image: var Image)` | Unload image from CPU memory (RAM) |
 | `ExportImage(image: Image, fileName: string): bool` | Extension decides the format: .png .bmp .tga .jpg .hdr, plus .astc/.ktx for pre-compressed blocks (see ExportImageToMemory) |
@@ -2340,7 +2340,7 @@ AsepriteAnimation = object
 
 ### `ConfigFlags` (18)
 
-`FLAG_VSYNC_HINT = 0x00000040`, `FLAG_FULLSCREEN_MODE = 0x00000002`, `FLAG_WINDOW_RESIZABLE = 0x00000004`, `FLAG_WINDOW_UNDECORATED = 0x00000008`, `FLAG_WINDOW_HIDDEN = 0x00000080`, `FLAG_WINDOW_MINIMIZED = 0x00000200`, `FLAG_WINDOW_MAXIMIZED = 0x00000400`, `FLAG_WINDOW_UNFOCUSED = 0x00000800`, `FLAG_WINDOW_TOPMOST = 0x00001000`, `FLAG_WINDOW_ALWAYS_RUN = 0x00000100`, `FLAG_WINDOW_TRANSPARENT = 0x00000010`, `FLAG_WINDOW_HIGHDPI = 0x00002000`, `FLAG_WINDOW_MOUSE_PASSTHROUGH = 0x00004000`, `FLAG_BORDERLESS_WINDOWED_MODE = 0x00008000`, `FLAG_MSAA_4X_HINT = 0x00000020`, `FLAG_INTERLACED_HINT = 0x00010000`, `FLAG_OPAQUE_NO_BLEND_HINT = 0x00040000`, `FLAG_DIRECT_SWAPCHAIN_HINT = 0x00020000`
+`FLAG_VSYNC_HINT = 0x00000040`, `FLAG_FULLSCREEN_MODE = 0x00000002`, `FLAG_WINDOW_RESIZABLE = 0x00000004`, `FLAG_WINDOW_UNDECORATED = 0x00000008`, `FLAG_WINDOW_HIDDEN = 0x00000080`, `FLAG_WINDOW_MINIMIZED = 0x00000200`, `FLAG_WINDOW_MAXIMIZED = 0x00000400`, `FLAG_WINDOW_UNFOCUSED = 0x00000800`, `FLAG_WINDOW_TOPMOST = 0x00001000`, `FLAG_WINDOW_ALWAYS_RUN = 0x00000100`, `FLAG_WINDOW_TRANSPARENT = 0x00000010`, `FLAG_WINDOW_HIGHDPI = 0x00002000`, `FLAG_WINDOW_MOUSE_PASSTHROUGH = 0x00004000`, `FLAG_BORDERLESS_WINDOWED_MODE = 0x00008000`, `FLAG_MSAA_4X_HINT = 0x00000020`, `FLAG_INTERLACED_HINT = 0x00010000`, `FLAG_OPAQUE_NO_BLEND_HINT = 0x00040000`, `FLAG_OFFSCREEN_HINT = 0x00020000`
 
 ### `KeyboardKey` (110)
 

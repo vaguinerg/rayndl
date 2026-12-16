@@ -40,9 +40,11 @@
 ##   immediate geometry and VR. DrawCmd.slim selects the stream;
 ##   merging only happens within one format/state, so drawing
 ##   order (transparency, HUD layering) is preserved exactly.
-## - The screen is rendered to an offscreen texture and then blitted
-##   to the swapchain: one blit per frame, in exchange for reliable
-##   TakeScreenshot/LoadImageFromScreen on any driver.
+## - The screen renders directly into the swapchain (mandatory,
+##   no offscreen + fullscreen blit). MSAA, in-frame screenshots
+##   and in-frame screen blits divert to a lazily allocated
+##   offscreen texture; FLAG_OFFSCREEN_HINT opts out entirely
+##   for outside-frame pixel readback.
 ## - MSAA 4x when FLAG_MSAA_4X_HINT is set and the format supports it
 ##   (resolving into the offscreen texture); MAILBOX present when
 ##   supported, otherwise VSYNC.
@@ -369,6 +371,7 @@ var
   depthTex: GPUTexture
   depthClearedTargets: seq[pointer]
   directFrame: bool ## screen segments target the swapchain directly
+  forceOffscreenFrame: bool ## screenshot/blit diverted this frame
   # Render scale (opt-in extension, window.nim SetRenderScale /
   # SetDynamicRenderScale): BeginMode3D on the screen target
   # redirects the 3D scene into a reduced-size target; EndMode3D
@@ -1676,10 +1679,17 @@ proc markCurSegmentDepthDontCare*() =
     segments[^1].depthDontCare = true
 
 proc screenTexture*(): pointer =
-  ## The offscreen screen texture (nil before the first frame).
+  ## The offscreen screen texture (nil until a frame needs it:
+  ## MSAA, FLAG_OFFSCREEN_HINT, or an in-frame screenshot/blit).
   ## Queued rlgl actions that target the screen resolve it at
   ## execution time through this hook.
   cast[pointer](offscreenTex)
+
+proc requestOffscreenFrame*() =
+  ## Divert the current frame to the offscreen path (in-frame
+  ## screenshot or rlBlitFramebuffer involving the screen): the
+  ## frame renders offscreen and blits, exactly like MSAA.
+  forceOffscreenFrame = true
 
 proc screenDepthTexture*(): pointer = cast[pointer](depthTex)
 
@@ -2142,7 +2152,7 @@ proc endScaledScene*() =
   ## EndMode3D hook: composite the reduced scene onto the screen
   ## target with a linear-filtered fullscreen quad, premultiplied
   ## alpha blending (ONE, ONE_MINUS_SRC_ALPHA), no depth. This is
-  ## a fullscreen pass even with FLAG_DIRECT_SWAPCHAIN_HINT (the
+  ## a fullscreen pass even rendering direct (the
   ## direct path is reintroduced as scene -> swapchain quad), but
   ## it samples the reduced target, and the 3D shading itself ran
   ## at scale^2 pixels. With MSAA the scene resolves first and
@@ -2318,14 +2328,11 @@ proc thickLine2d*(a, b: Vector2, thick: float32, col: Color) =
   quad2d(a + n, b + n, b - n, a - n, col)
 
 # ------------------------------------------------------------------- frame
-proc ensureScreenTextures() =
-  if offscreenTex != nil and offscreenW == swapW.int and
-     offscreenH == swapH.int:
-    return
-  if offscreenTex != nil: releaseGPUTexture(device, offscreenTex)
-  if msaaTex != nil: releaseGPUTexture(device, msaaTex); msaaTex = nil
-  if depthTex != nil: releaseGPUTexture(device, depthTex)
-  offscreenW = swapW.int; offscreenH = swapH.int
+proc ensureOffscreen() =
+  ## The offscreen screen texture, allocated lazily: only MSAA,
+  ## FLAG_OFFSCREEN_HINT and diverted screenshot/blit frames
+  ## need it. Direct frames never pay its VRAM or traffic.
+  if offscreenTex != nil: return
   # Storage usage lets rlgl blit/compute touch the screen texture;
   # some swapchain formats (sRGB) do not support it, so probe first.
   var offUsage = GPU_TEXTUREUSAGE_COLOR_TARGET.uint32 or
@@ -2340,9 +2347,20 @@ proc ensureScreenTextures() =
     offUsage = storageUsage
   offscreenTex = createGpuTexture(offscreenW, offscreenH, swapFormat,
                                   offUsage)
+
+proc ensureScreenTextures() =
+  if depthTex != nil and offscreenW == swapW.int and
+     offscreenH == swapH.int:
+    return
+  if offscreenTex != nil:
+    releaseGPUTexture(device, offscreenTex); offscreenTex = nil
+  if msaaTex != nil: releaseGPUTexture(device, msaaTex); msaaTex = nil
+  if depthTex != nil: releaseGPUTexture(device, depthTex)
+  offscreenW = swapW.int; offscreenH = swapH.int
   if sampleCount != GPU_SAMPLECOUNT_1:
     msaaTex = createGpuTexture(offscreenW, offscreenH, swapFormat,
       GPU_TEXTUREUSAGE_COLOR_TARGET.uint32, sampleCount)
+    ensureOffscreen() # MSAA resolves into it
   depthTex = createGpuTexture(offscreenW, offscreenH, depthFormat,
     GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET.uint32, sampleCount)
   logMsg(fmt"swapchain {swapW}x{swapH}")
@@ -2369,13 +2387,17 @@ proc beginFrame*() =
   discard getWindowSize(sdlWindow, w, h)
   if w > 0: screenW = w.int; screenH = h.int
   ensureScreenTextures()
-  # Direct-to-swapchain when possible: the offscreen + fullscreen
-  # blit path costs a full-frame read+write in GPU memory every
-  # frame (very visible on tile-based mobile GPUs). MSAA still
-  # resolves into the offscreen; screenshots download from the
-  # swapchain texture in endFrame.
+  # Direct-to-swapchain is the mandatory default: the offscreen
+  # + fullscreen blit path costs a full-frame read+write in GPU
+  # memory every frame (very visible on tile-based mobile
+  # GPUs). MSAA (decided at InitWindow, never alternating)
+  # resolves into the offscreen instead; in-frame screenshots
+  # and screen blits divert that one frame in endFrame.
+  # FLAG_OFFSCREEN_HINT opts out for outside-frame readback.
+  forceOffscreenFrame = false
   directFrame = msaaTex == nil and
-    (configFlags and FLAG_DIRECT_SWAPCHAIN_HINT.ord.uint32) != 0
+    (configFlags and FLAG_OFFSCREEN_HINT.ord.uint32) == 0
+  if not directFrame: ensureOffscreen()
   frameDirectSwapchain = directFrame
   let screenTarget = Target(tex: cast[pointer](
       if msaaTex != nil: msaaTex
@@ -2541,10 +2563,13 @@ proc endFrame*() =
       else:
         final.add seg
     segments = final
-  if directFrame and (screenshotPath.len > 0 or screenshotToImage):
-    # Screenshot download cannot read the swapchain texture;
-    # execution is deferred, so retarget screen segments to the
-    # offscreen and blit as before for this frame only.
+  if directFrame and (screenshotPath.len > 0 or screenshotToImage or
+                      forceOffscreenFrame):
+    # Screenshot download / screen blit cannot touch the
+    # swapchain texture; execution is deferred, so retarget
+    # screen segments to the offscreen and blit for this frame
+    # only.
+    ensureOffscreen()
     directFrame = false
     for seg in segments.mitems:
       if seg.isScreen and seg.action == nil:
@@ -3030,7 +3055,12 @@ proc endFrame*() =
   depthClearedTargets.setLen(0)
 
 proc captureScreenImage*(): Image =
-  ## Outside the frame: downloads the last presented frame's offscreen.
+  ## Outside the frame: downloads the last presented frame's
+  ## offscreen. With direct-to-swapchain rendering (the default)
+  ## there is no offscreen copy of a normal frame, so this
+  ## returns an empty image unless FLAG_OFFSCREEN_HINT or MSAA
+  ## kept the offscreen path; capture inside the frame instead
+  ## (LoadImageFromScreen + GetScreenshotImage).
   if offscreenTex == nil: return Image()
   var pixels = downloadPixels(offscreenTex, offscreenW, offscreenH)
   if swapFormat == GPU_TEXTUREFORMAT_B8G8R8A8_UNORM or

@@ -19,7 +19,7 @@
 ## version reset the Android GUI on a Galaxy A17, likely GPU
 ## memory/watchdog). No MSAA (it forced a full-screen multisample
 ## offscreen + resolve on mobile); fixed flags:
-## FLAG_DIRECT_SWAPCHAIN_HINT, FLAG_OPAQUE_NO_BLEND_HINT.
+## FLAG_OPAQUE_NO_BLEND_HINT (direct swapchain is the default).
 ##
 ## Scene changes and a 5-second heartbeat are written with
 ## TraceLog, which rayndl also appends to its log.txt (on Android:
@@ -580,8 +580,7 @@ proc run() =
   # No MSAA: on mobile it forces a full-screen multisample
   # offscreen + resolve (large GPU memory, and it disables the
   # direct-swapchain path).
-  SetConfigFlags(FLAG_DIRECT_SWAPCHAIN_HINT.ord.uint32 or
-                 FLAG_OPAQUE_NO_BLEND_HINT.ord.uint32)
+  SetConfigFlags(FLAG_OPAQUE_NO_BLEND_HINT)
   InitWindow(1280, 720, "rayndl tech demo")
   var d = Demo(sceneSeconds: 15.0'f32)
   let secs = getEnv("RAYNDL_TECH_DEMO_SCENE_SECONDS")

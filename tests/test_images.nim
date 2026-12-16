@@ -481,7 +481,7 @@ if not IsWindowReady():
   quit(if failures == 0: 0 else: 1)
 
 proc screenPixel(x, y: int): Color =
-  let img = LoadImageFromScreen()
+  let img = GetScreenshotImage()
   if img.width == 0: return BLANK
   let sx = x * img.width div 320
   let sy = y * img.height div 240
@@ -492,6 +492,7 @@ proc drawFrames(draw: proc()) =
     BeginDrawing()
     ClearBackground(BLACK)
     draw()
+    discard LoadImageFromScreen()
     EndDrawing()
 
 # grayscale image -> texture (converted to RGBA on upload)

@@ -604,8 +604,9 @@ for frame in 0 ..< 3:
   DrawModel(cubeModel, vec3(0, 0, 0), 1, WHITE)
   DrawBoundingBox(GetModelBoundingBox(cubeModel), BLACK)
   EndMode3D()
+  discard LoadImageFromScreen()
   EndDrawing()
-var img = LoadImageFromScreen()
+var img = GetScreenshotImage()
 var center = pixelAt(img, 400, 225)
 check(center.r.int > 100 and center.g.int < 100 and center.b.int < 100,
       "DrawModel red cube center: " & $center)
@@ -621,8 +622,9 @@ for frame in 0 ..< 3:
               vec3(2, 2, 2), WHITE)
   DrawModelWires(glbModel, vec3(0, 0, 0), 2, BLACK)
   EndMode3D()
+  discard LoadImageFromScreen()
   EndDrawing()
-img = LoadImageFromScreen()
+img = GetScreenshotImage()
 center = pixelAt(img, 400, 225)
 check(center.g.int > 80 and center.r.int < 120,
       "DrawModel GLB green quad center: " & $center)
@@ -641,8 +643,9 @@ for frame in 0 ..< 3:
   DrawCylinderWiresEx(vec3(-2.5, -2, 0), vec3(-2.5, -1.2, 0),
                       0.4, 0.4, 10, DARKGRAY)
   EndMode3D()
+  discard LoadImageFromScreen()
   EndDrawing()
-img = LoadImageFromScreen()
+img = GetScreenshotImage()
 center = pixelAt(img, 400, 225)
 check(center.g.int > 150 and center.r.int < 80,
       "DrawBillboard green center: " & $center)
@@ -663,8 +666,9 @@ for frame in 0 ..< 3:
   DrawMesh(GenMeshSphere(0.7, 12, 16), blueMat,
            Matrix(m0: 1, m5: 1, m10: 1, m13: 1.8, m15: 1))
   EndMode3D()
+  discard LoadImageFromScreen()
   EndDrawing()
-img = LoadImageFromScreen()
+img = GetScreenshotImage()
 let leftCube = pixelAt(img, 400 - 150, 225)
 let rightCube = pixelAt(img, 400 + 150, 225)
 check(leftCube.b.int > 80 and rightCube.b.int > 80,
@@ -702,8 +706,9 @@ proc drawMeshCenter(mesh: Mesh, material: Material): Color =
     DrawMesh(mesh, material,
              Matrix(m0: 1, m5: 1, m10: 1, m15: 1))
     EndMode3D()
+    discard LoadImageFromScreen()
     EndDrawing()
-  pixelAt(LoadImageFromScreen(), 400, 225)
+  pixelAt(GetScreenshotImage(), 400, 225)
 let whiteMat = LoadMaterialDefault()
 # Normal +Z: lit = 0.45 + 0.55 * 0.399 = 0.669.
 var idxQuad = quadMesh(true, true, true, true)
@@ -757,8 +762,9 @@ for frame in 0 ..< 3:
   BeginMode3D(camera)
   DrawMesh(uvQuad, uvMat, Matrix(m0: 1, m5: 1, m10: 1, m15: 1))
   EndMode3D()
+  discard LoadImageFromScreen()
   EndDrawing()
-img = LoadImageFromScreen()
+img = GetScreenshotImage()
 let uvLeft = pixelAt(img, 340, 225)
 let uvRight = pixelAt(img, 460, 225)
 check(uvLeft.r.int > 120 and uvLeft.g.int < 60 and
@@ -807,8 +813,9 @@ for frame in 0 ..< 3:
   DrawMesh(hugePlane, whiteMat,
            Matrix(m0: 0.3, m6: 0.3, m9: -0.3, m15: 1))
   EndMode3D()
+  discard LoadImageFromScreen()
   EndDrawing()
-center = pixelAt(LoadImageFromScreen(), 400, 225)
+center = pixelAt(GetScreenshotImage(), 400, 225)
 check(abs(center.r.int - 171) < 25 and
       abs(center.g.int - 171) < 25 and abs(center.b.int - 171) < 25,
       "static uint32-index plane center: " & $center)
@@ -828,8 +835,9 @@ proc frameOf(body: proc() {.closure.}): Image =
     BeginMode3D(camera)
     body()
     EndMode3D()
+    discard LoadImageFromScreen()
     EndDrawing()
-  LoadImageFromScreen()
+  GetScreenshotImage()
 
 # 1000 instances of a cube: one draw call, only the instance
 # matrices upload (1000 * 64 = 64000 bytes, vs 1000 * 36 verts *

@@ -36,22 +36,24 @@ memory bandwidth, not shading, is usually the bottleneck. Two
 optimizations came out of profiling on a Galaxy A17 (Mali-G68,
 2340x1080), where a simple 3D maze scene went from ~100 to ~200 FPS:
 
-- **Hybrid blit (`FLAG_DIRECT_SWAPCHAIN_HINT`)**: by default rayndl
-  renders to an offscreen texture and blits it to the swapchain every
-  frame (~20-30 MB/frame of traffic at 2340x1080), which keeps
-  screenshots and pixel readback working at any time. With the flag
-  set (and MSAA off), the scene renders **directly to the swapchain**
-  and the blit disappears. Trade-off: `TakeScreenshot` /
-  `LoadImageFromScreen` called *outside* the frame no longer see the
-  last frame (the offscreen texture stays empty); screenshots taken
-  *inside* the frame still work — that frame is retargeted to the
-  offscreen path automatically. Recommended for Android/mobile games,
-  which rarely read the screen back outside the frame:
-
-  ```nim
-  SetConfigFlags(FLAG_FULLSCREEN_MODE.ord.uint32 or
-                 FLAG_DIRECT_SWAPCHAIN_HINT.ord.uint32)
-  ```
+- **Direct swapchain (mandatory)**: the screen renders straight
+  into the swapchain — no offscreen texture and no fullscreen
+  blit, which at 2340x1080 would cost ~20-30 MB/frame of GPU
+  memory traffic. The offscreen texture is allocated lazily,
+  only for the frames that need it, and three cases divert
+  automatically: MSAA (`FLAG_MSAA_4X_HINT`, decided at
+  `InitWindow`, never alternating per frame) resolves through
+  the offscreen; an in-frame `TakeScreenshot` /
+  `LoadImageFromScreen` retargets that one frame; and an
+  in-frame `rlBlitFramebuffer` involving the screen (FBO 0)
+  does the same. The one trade-off: pixel readback *outside*
+  the frame (`LoadImageFromScreen` after `EndDrawing`,
+  `rlReadScreenPixels`) has no readable copy of the frame —
+  capture inside the frame instead
+  (`discard LoadImageFromScreen()` before `EndDrawing`, then
+  `GetScreenshotImage()`), or set the opt-out
+  `FLAG_OFFSCREEN_HINT` to keep the old offscreen + blit path
+  every frame.
 
 - **Screen depth is never stored**: the screen depth buffer uses
   `STOREOP_DONT_CARE` on the last screen segment of the frame. Screen
@@ -202,13 +204,12 @@ optimizations came out of profiling on a Galaxy A17 (Mali-G68,
   includes vsync/target-FPS waiting, so the scale only rises
   when frames finish early). Trade-offs: scene sharpness, and
   one fullscreen composite pass — with
-  `FLAG_DIRECT_SWAPCHAIN_HINT` the composite quad reintroduces
-  a fullscreen pass into the swapchain (sampling the reduced
-  target); with MSAA the scene renders MSAA at the reduced size,
-  resolves, and composites into the MSAA screen target. Render
-  textures (shadow maps) and VR are not scaled. Screenshots are
-  the full-resolution composited image (inside the frame, or
-  outside it without the direct-swapchain flag). Translucent 3D
+  the composite quad reintroduces a fullscreen pass into the
+  swapchain (sampling the reduced target); with MSAA the scene
+  renders MSAA at the reduced size, resolves, and composites
+  into the MSAA screen target. Render textures (shadow maps)
+  and VR are not scaled. Screenshots taken inside the frame are
+  the full-resolution composited image. Translucent 3D
   content composites premultiplied — exact for one layer over
   the backdrop, approximate for stacked translucency — and depth
   resets between separate `BeginMode3D` blocks of a frame.
@@ -321,9 +322,11 @@ Backend details:
   depth buffer** in 3D mode.
 - MSAA 4x when `FLAG_MSAA_4X_HINT` is requested and the format supports
   it; MAILBOX present mode when supported, otherwise VSYNC.
-- The screen is rendered to an offscreen texture and blitted to the
-  swapchain (one blit per frame) so `TakeScreenshot` and
-  `LoadImageFromScreen` work reliably on any driver.
+- The screen renders directly into the swapchain (no offscreen,
+  no fullscreen blit). MSAA, in-frame screenshots and in-frame
+  screen blits divert to a lazily allocated offscreen texture
+  automatically; `FLAG_OFFSCREEN_HINT` restores the offscreen
+  path for outside-frame pixel readback.
 
 ## Platforms
 

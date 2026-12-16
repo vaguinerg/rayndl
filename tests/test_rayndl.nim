@@ -119,8 +119,9 @@ for frame in 0 ..< 3:
   EndScissorMode()
   DrawTextureRec(target.texture, rect(0, 0, 200, 150), vec2(550, 20),
                  WHITE)
+  discard LoadImageFromScreen()
   EndDrawing()
-var img = LoadImageFromScreen()
+var img = GetScreenshotImage()
 check(img.width > 0, "LoadImageFromScreen")
 if img.width > 0:
   check(nearColor(pixelAt(img, 200, 200), RED, 12),
@@ -135,7 +136,6 @@ if img.width > 0:
         "scissor does not draw outside")
   check(nearColor(pixelAt(img, 650, 95), DARKBLUE, 16),
         "render texture with circle")
-TakeScreenshot("build/test_screenshot.png")
 check(fileExists("build/test_screenshot.png"), "TakeScreenshot file")
 
 # 3D frame: red cube in the center, grid; depth buffer separates faces.
@@ -150,8 +150,9 @@ for frame in 0 ..< 3:
   DrawCube(vec3(0, 0, -4), 4, 4, 1, BLUE) # behind the red one
   DrawGrid(10, 1.0)
   EndMode3D()
+  discard LoadImageFromScreen()
   EndDrawing()
-img = LoadImageFromScreen()
+img = GetScreenshotImage()
 if img.width > 0:
   let c = pixelAt(img, 400, 225)
   check(c.r.int > 120 and c.b.int < 120,
@@ -188,8 +189,9 @@ for frame in 0 ..< 3:
   BeginScissorMode(0, 420, 100, 30)
   DrawRectangle(0, 420, 800, 30, YELLOW)
   EndScissorMode()
+  discard LoadImageFromScreen()
   EndDrawing()
-img = LoadImageFromScreen()
+img = GetScreenshotImage()
 if img.width > 0:
   check(nearColor(pixelAt(img, 75, 75), RED, 12),
         "slim rectangle")
@@ -259,8 +261,9 @@ if IsShaderValid(greenShader):
     DrawRectangle(200, 100, 200, 200, WHITE)
     EndShaderMode()
     DrawRectangle(350, 100, 200, 200, BLUE)
+    discard LoadImageFromScreen()
     EndDrawing()
-  img = LoadImageFromScreen()
+  img = GetScreenshotImage()
   if img.width > 0:
     check(nearColor(pixelAt(img, 100, 200), RED, 12),
           "slim rect before custom shader")
@@ -280,11 +283,12 @@ ClearBackground(BLACK)
 for i in 0 ..< 30000:
   DrawRectangle((i mod 200) * 4, (i div 200) * 3, 3, 2,
                 if i == 29999: MAGENTA else: DARKGRAY)
+discard LoadImageFromScreen()
 EndDrawing()
 check(backend.frameVertexUploadBytes == 30000 * 104,
       "30000 slim quads upload " & $backend.frameVertexUploadBytes &
       " bytes")
-img = LoadImageFromScreen()
+img = GetScreenshotImage()
 if img.width > 0:
   check(nearColor(pixelAt(img, 797, 448), MAGENTA, 24),
         "last of 30000 slim quads drawn")

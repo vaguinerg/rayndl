@@ -179,8 +179,9 @@ for frame in 0 ..< 3:
   DrawSplineBezierQuadratic([vec2(10, 10), vec2(10, 10)], 4, BLACK)
   DrawSplineBezierCubic([vec2(10, 10), vec2(10, 10), vec2(10, 10)], 4,
                         BLACK)
+  discard LoadImageFromScreen()
   EndDrawing()
-var img = LoadImageFromScreen()
+var img = GetScreenshotImage()
 check(img.width > 0, "LoadImageFromScreen")
 if img.width > 0:
   check(nearColor(pixelAt(img, 200, 20), BLUE, 12),
@@ -208,8 +209,9 @@ for frame in 0 ..< 3:
   DrawCircle(100, 250, 30, WHITE)
   SetShapesTexture(Texture2D(id: 0), rect(0, 0, 0, 0))
   DrawRectangle(250, 100, 100, 100, WHITE)
+  discard LoadImageFromScreen()
   EndDrawing()
-img = LoadImageFromScreen()
+img = GetScreenshotImage()
 if img.width > 0:
   check(nearColor(pixelAt(img, 100, 150), GREEN, 12),
         "rectangle tinted by shapes texture")

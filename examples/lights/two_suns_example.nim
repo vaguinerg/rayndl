@@ -8,7 +8,6 @@ import std/math
 import rayndl
 
 proc run() =
-  SetConfigFlags(FLAG_DIRECT_SWAPCHAIN_HINT)
   InitWindow(1280, 720, "rayndl [lights] two suns")
   # No FPS cap: the HUD shows what the device can do.
 

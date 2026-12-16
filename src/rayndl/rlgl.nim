@@ -2798,6 +2798,11 @@ proc rlBlitFramebuffer*(srcX, srcY, srcWidth, srcHeight, dstX, dstY,
         logMsg("rlgl: depth blit needs depth attachments and " &
                "unscaled rects")
   if inFrame:
+    if srcId == 0 or dstId == 0:
+      # Screen blit: divert this frame to the offscreen path so
+      # screenTexture() is the real screen content, not a stale
+      # texture the direct swapchain path never wrote.
+      requestOffscreenFrame()
     queueGpuAction(blit)
   else:
     let c = acquireGPUCommandBuffer(device)

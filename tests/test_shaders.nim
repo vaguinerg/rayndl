@@ -88,8 +88,9 @@ proc runFrame(body: proc() {.closure.}): Image =
   for frame in 0 ..< 2:
     BeginDrawing()
     body()
+    discard LoadImageFromScreen()
     EndDrawing()
-  LoadImageFromScreen()
+  GetScreenshotImage()
 
 proc solidTexture(c: Color): Texture2D =
   var img = Image(width: 64, height: 64, mipmaps: 1,

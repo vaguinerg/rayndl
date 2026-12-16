@@ -356,7 +356,9 @@ proc WaitTime*(seconds: float64) =
 
 proc TakeScreenshot*(fileName: string) =
   ## Takes a screenshot of current screen (saved as PNG).
-  ## Inside the frame: captured at EndDrawing. Outside: last frame.
+  ## Call inside the frame: captured at EndDrawing (that frame
+  ## diverts to the offscreen path automatically). Outside the
+  ## frame it only works with FLAG_OFFSCREEN_HINT or MSAA.
   ## Recorded as an ACTION_TAKE_SCREENSHOT automation event while
   ## recording.
   recordAutomationEvent(ACTION_TAKE_SCREENSHOT)
@@ -368,6 +370,10 @@ proc TakeScreenshot*(fileName: string) =
       discard savePng(fileName, img.data, img.width, img.height, false)
 
 proc LoadImageFromScreen*(): Image =
+  ## Inside the frame: requests capture at EndDrawing, read it
+  ## with GetScreenshotImage() after EndDrawing. Outside the
+  ## frame: only with FLAG_OFFSCREEN_HINT or MSAA (direct-to-
+  ## swapchain rendering keeps no readable copy of the frame).
   if inFrame:
     screenshotToImage = true
     Image() # filled at EndDrawing via GetScreenshotImage (extra)
@@ -481,14 +487,14 @@ proc SetRenderScale*(scale: float32) =
   ## filtering; 2D/HUD drawn outside BeginMode3D stays at full
   ## resolution. Shading cost drops with scale^2 (0.5 = quarter
   ## pixels) at the cost of scene sharpness and one fullscreen
-  ## composite pass — including with FLAG_DIRECT_SWAPCHAIN_HINT,
-  ## where the composite quad replaces the direct-to-swapchain
-  ## path for the scene. With MSAA the scene renders MSAA at the
+  ## composite pass — the composite quad replaces the direct-to-
+  ## swapchain path for the scene. With MSAA the scene renders
+  ## MSAA at the
   ## reduced size, resolves, and composites into the MSAA screen
   ## target. Render textures (shadow maps) and VR are not scaled.
   ## Screenshots (TakeScreenshot/LoadImageFromScreen inside the
-  ## frame, or outside it without the direct-swapchain flag) are
-  ## the full-resolution composited image, HUD included.
+  ## frame) are the full-resolution composited image, HUD
+  ## included.
   ## Translucent 3D content composites premultiplied, which is
   ## exact for a single layer over the backdrop and approximate
   ## for stacked translucency; depth resets between separate

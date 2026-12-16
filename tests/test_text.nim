@@ -222,8 +222,9 @@ for frame in 0 ..< 3:
   DrawTextCodepoints(defaultFont, LoadCodepoints("Ag09"),
                      vec2(20, 20), 64, 2, BLACK)
   DrawTextCodepoint(defaultFont, 'X'.ord, vec2(20, 110), 48, BLACK)
+  discard LoadImageFromScreen()
   EndDrawing()
-let img = LoadImageFromScreen()
+let img = GetScreenshotImage()
 check(img.width > 0, "LoadImageFromScreen")
 if img.width > 0:
   proc darkPixels(x0, y0, x1, y1: int): int =

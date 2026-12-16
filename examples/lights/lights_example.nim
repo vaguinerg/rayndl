@@ -7,7 +7,6 @@ import std/math
 import rayndl
 
 proc run() =
-  SetConfigFlags(FLAG_DIRECT_SWAPCHAIN_HINT)
   InitWindow(1280, 720, "rayndl [lights] DrawCube test")
   SetTargetFPS(60)
 

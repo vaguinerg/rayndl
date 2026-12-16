@@ -41,8 +41,9 @@ proc render(scene: proc()): Image =
     BeginDrawing()
     ClearBackground(RAYWHITE)
     scene()
+    discard LoadImageFromScreen()
     EndDrawing()
-  LoadImageFromScreen()
+  GetScreenshotImage()
 
 proc resetState() =
   rlDisableScissorTest()
@@ -350,8 +351,9 @@ for frame in 0 ..< 2:
   rlBlitFramebuffer(0, 0, 100, 100, 0, 0, 100, 100,
                     RL_COLOR_BUFFER_BIT)
   rlBindFramebuffer(RL_READ_FRAMEBUFFER.uint32, 0)
+  discard LoadImageFromScreen()
   EndDrawing()
-img = LoadImageFromScreen()
+img = GetScreenshotImage()
 check(near(pixelAt(img, 50, 225), PureRed),
       "framebuffer blit top half red")
 check(near(pixelAt(img, 50, 275), Color(r: 0, g: 200, b: 0, a: 255)),

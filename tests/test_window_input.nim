@@ -365,8 +365,9 @@ var gpuFont = LoadFontFromImage(makeXnaFontImage(), MAGENTA, 65)
 BeginDrawing()
 ClearBackground(WHITE)
 DrawTextEx(gpuFont, "A", vec2(10, 10), 5, 0, WHITE)
+discard LoadImageFromScreen()
 EndDrawing()
-var screen = LoadImageFromScreen()
+var screen = GetScreenshotImage()
 proc screenPixel(img: Image, x, y: int): Color =
   let sx = x * img.width div 800
   let sy = y * img.height div 450
@@ -381,9 +382,10 @@ UnloadFont(gpuFont)
 # Custom frame control: SwapScreenBuffer + PollInputEvents.
 BeginDrawing()
 ClearBackground(GREEN)
+discard LoadImageFromScreen()
 SwapScreenBuffer()
 PollInputEvents()
-screen = LoadImageFromScreen()
+screen = GetScreenshotImage()
 check(screen.width > 0 and screenPixel(screen, 400, 225).g > 150 and
       screenPixel(screen, 400, 225).r < 80,
       "SwapScreenBuffer presents the frame")

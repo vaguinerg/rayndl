@@ -123,11 +123,16 @@ type ConfigFlags* = enum
     ## BLEND_ALPHA, material/tint/vertex-color/texture alpha all 1)
     ## use a pipeline with blending disabled. Anything unproven
     ## keeps the normal blended pipeline. See README Performance.
-  FLAG_DIRECT_SWAPCHAIN_HINT = 0x00020000 ## rayndl extra: render
-    ## straight into the swapchain (no offscreen + fullscreen blit;
-    ## much cheaper on tile-based mobile GPUs). Trade-off:
-    ## LoadImageFromScreen/TakeScreenshot outside the frame cannot
-    ## read the last frame; capture inside the frame instead.
+  FLAG_OFFSCREEN_HINT = 0x00020000 ## rayndl extra: opt out of
+    ## the default direct-to-swapchain rendering. By default the
+    ## screen renders straight into the swapchain (no offscreen +
+    ## fullscreen blit; much cheaper on tile-based mobile GPUs),
+    ## MSAA and in-frame screenshots/blits divert automatically,
+    ## and LoadImageFromScreen/TakeScreenshot must be called
+    ## inside the frame. Set this flag only if the app needs
+    ## pixel readback outside the frame (rlReadScreenPixels,
+    ## LoadImageFromScreen after EndDrawing): the screen then
+    ## renders to an offscreen texture blitted every frame.
 
 type KeyboardKey* = enum
   KEY_NULL = 0

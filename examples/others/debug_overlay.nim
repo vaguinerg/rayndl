@@ -17,7 +17,6 @@ import std/[math, os, strutils]
 import rayndl
 
 proc run() =
-  SetConfigFlags(FLAG_DIRECT_SWAPCHAIN_HINT)
   InitWindow(1280, 720, "rayndl [debug] example - debug overlay")
   SetTargetFPS(60)
 

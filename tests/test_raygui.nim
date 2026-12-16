@@ -242,7 +242,8 @@ for f in 0 ..< 3:
     discard GuiGroupBox(rect(50, 340, 200, 50), "Group")
     discard GuiLine(rect(600, 200, 150, 20), "Line")
     discard GuiDummyRec(rect(600, 240, 100, 24), "Dummy")
-var img = LoadImageFromScreen()
+    discard LoadImageFromScreen()
+var img = GetScreenshotImage()
 check(img.width > 0, "LoadImageFromScreen")
 if img.width > 0:
   check(nearColor(pixelAt(img, 340, 60),
