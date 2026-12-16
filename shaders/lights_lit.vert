@@ -1,9 +1,8 @@
 #version 450
-// Full precision everywhere, declared explicitly: on Mali
-// (Galaxy A17) RelaxedPrecision/mediump would run in fp16 and
-// break world positions, shadow matrices and depth bias,
-// while SwiftShader on desktop always computes fp32 and would
-// hide the bug. No mediump/lowp in this module, on purpose.
+// Selective precision: world position and shadow clip stay
+// highp (fp16 there breaks positions/shadow bias on Mali,
+// Galaxy A17; SwiftShader fp32 would hide it); color, uv and
+// normal are mediump (bounded values, fp16 is plenty).
 precision highp float;
 precision highp int;
 // rayndl lights module: lit vertex shader (see src/rayndl/lights.nim).
@@ -23,11 +22,11 @@ layout(location = 10) in vec4 instanceCol1;
 layout(location = 11) in vec4 instanceCol2;
 layout(location = 12) in vec4 instanceCol3;
 #endif
-layout(location = 0) out vec4 fragColor;
-layout(location = 1) out vec2 fragTexCoord;
+layout(location = 0) out mediump vec4 fragColor;
+layout(location = 1) out mediump vec2 fragTexCoord;
 layout(location = 2) out highp vec3 fragWorldPos;
-layout(location = 3) out highp vec3 fragNormal;
-layout(location = 4) out highp vec4 fragLightClip;
+layout(location = 3) out mediump vec3 fragNormal;
+layout(location = 4) out highp vec3 fragLightClip;
 // SDL_GPU: vertex uniforms live in descriptor set 1 (Vulkan).
 // mvp/matModel/matNormal are auto-fed by rayndl on mesh draws.
 layout(set = 1, binding = 0) uniform VertexUniforms {
@@ -57,5 +56,6 @@ void main() {
     // Sample the shadow map slightly off the surface along the
     // normal: cheap, robust acne protection on mobile GPUs.
     vec3 shadowPos = world.xyz + fragNormal * u.shadowOffset.x;
-    fragLightClip = u.lightViewProj * vec4(shadowPos, 1.0);
+    // Ortho sun projection: w is always 1, pass xyz only.
+    fragLightClip = (u.lightViewProj * vec4(shadowPos, 1.0)).xyz;
 }

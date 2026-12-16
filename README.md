@@ -607,12 +607,12 @@ OUTPUT_APK=rayndl-lights.apk android/build.sh`.
 Built Android-first (Galaxy A17 / Mali-G68): SPIR-V embedded as
 escaped strings (nothing compiles on the device; regenerated
 with the glslc bundled in NDK r27c, shaderc v2022.3),
-explicit
-`highp` precision everywhere (Mali really runs
-mediump/RelaxedPrecision in fp16, which breaks world positions
-and shadow depth; desktop SwiftShader always computes fp32 and
-would hide that), `textureLod(..., 0)` shadow taps, one RGBA8
-shadow target cleared and cycled every frame, and models drawn
+selective precision (world position and shadow clip `highp` —
+Mali really runs mediump/RelaxedPrecision in fp16, which
+breaks those; color/normal/light accumulation `mediump` for
+the doubled fp16 throughput; desktop SwiftShader always
+computes fp32 and would hide precision bugs), `textureLod(..., 0)` shadow taps, one R8 shadow target (RGBA8 fallback) cleared and cycled
+every frame, its depth stored DONT_CARE, and models drawn
 from the persistent static GPU buffers. Vulkan
 (Linux/Android/Windows) runs the embedded SPIR-V (plain
 SPIR-V 1.0; the SSBO is a BufferBlock there, and rayndl's

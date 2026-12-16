@@ -14,8 +14,25 @@ proc shade(color: Color, f: float32): Color =
         g: uint8(min(color.g.float32 * f, 255)),
         b: uint8(min(color.b.float32 * f, 255)), a: color.a)
 
-proc tri3d(a, b, c: Vector3, color: Color) =
-  batchBegin(pkTri, depth = true)
+proc triBegin(color: Color, cullBack = true) =
+  ## Inside the lights shadow/lit passes, an opaque primitive
+  ## (alpha 255, normal alpha blending) culls back faces and
+  ## skips blending: pixel-identical at alpha 1, and it keeps
+  ## the Mali forward pixel kill working. Outside those
+  ## passes nothing changes. Open user triangles pass
+  ## cullBack = false: their winding is the caller's, so they
+  ## stay double-sided (still no-blend).
+  if lightsOpaquePass and color.a == 255 and blendMode == 0:
+    batchBeginEx(BatchState(prim: pkTri, depthTest: true,
+      depthWrite: true, noBlend: true,
+      cullMode: if cullBack: 2 else: 0,
+      scissor: if scissorStack.len > 0: scissorStack[^1]
+               else: [-1, -1, -1, -1]))
+  else:
+    batchBegin(pkTri, depth = true)
+
+proc tri3d(a, b, c: Vector3, color: Color, cullBack = true) =
+  triBegin(color, cullBack)
   # Face normal as vertexNormal, so custom lighting shaders
   # (basic_lighting's DrawCube/DrawPlane) shade these primitives.
   let n = normalize(cross(b - a, c - a))
@@ -27,7 +44,7 @@ proc tri3dN(a, b, c: Vector3, color: Color, n: Vector3) =
   ## tri3d with an explicit normal, for faces whose winding
   ## (chosen for visibility/culling) points the cross-product
   ## normal the wrong way for lighting.
-  batchBegin(pkTri, depth = true)
+  triBegin(color)
   vert3d(a, color, vec2(0, 0), n); vert3d(b, color, vec2(0, 0), n)
   vert3d(c, color, vec2(0, 0), n)
 proc quad3dN(a, b, c, d: Vector3, color: Color, n: Vector3) =
@@ -73,10 +90,11 @@ proc DrawCircle3D*(center: Vector3, radius: float32,
     line3d(prev, p, color)
     prev = p
 proc DrawTriangle3D*(v1, v2, v3: Vector3, color: Color) =
-  tri3d(v1, v2, v3, color)
+  tri3d(v1, v2, v3, color, cullBack = false)
 proc DrawTriangleStrip3D*(points: openArray[Vector3], color: Color) =
   for i in 0 ..< points.len - 2:
-    tri3d(points[i], points[i + 1], points[i + 2], color)
+    tri3d(points[i], points[i + 1], points[i + 2], color,
+          cullBack = false)
 
 proc cubeCorners(position, size: Vector3): array[8, Vector3] =
   let hx = size.x / 2; let hy = size.y / 2; let hz = size.z / 2
@@ -206,13 +224,15 @@ proc DrawCylinderWires*(position: Vector3, radiusTop, radiusBottom,
 proc DrawPlane*(centerPos: Vector3, size: Vector2, color: Color) =
   let hx = size.x / 2
   let hz = size.y / 2
-  # Explicit up normal: this winding's cross product points
-  # down, which zeroed the sun diffuse (and pushed the shadow
-  # normal offset into the ground) in lighting shaders.
+  # Winding front-face-up (cross product +Y), matching raylib:
+  # the previous order pointed down, which zeroed the sun
+  # diffuse in lighting shaders and, once the lights passes
+  # started culling back faces, culled the ground entirely.
+  # Explicit up normal kept for clarity.
   quad3dN(vec3(centerPos.x - hx, centerPos.y, centerPos.z - hz),
-          vec3(centerPos.x + hx, centerPos.y, centerPos.z - hz),
-          vec3(centerPos.x + hx, centerPos.y, centerPos.z + hz),
           vec3(centerPos.x - hx, centerPos.y, centerPos.z + hz),
+          vec3(centerPos.x + hx, centerPos.y, centerPos.z + hz),
+          vec3(centerPos.x + hx, centerPos.y, centerPos.z - hz),
           color, vec3(0, 1, 0))
 proc DrawRay*(ray: Ray, color: Color) =
   line3d(ray.position, ray.position + ray.direction * 10, color)
@@ -339,7 +359,7 @@ proc GetScreenToWorldRay*(position: Vector2, camera: Camera3D): Ray =
 proc tri3dC(a, b, c: Vector3, ca, cb, cc: Color,
             na: Vector3 = vec3(0, 1, 0), nb: Vector3 = vec3(0, 1, 0),
             nc: Vector3 = vec3(0, 1, 0)) =
-  batchBegin(pkTri, depth = true)
+  triBegin(ca)
   vert3d(a, ca, vec2(0, 0), na); vert3d(b, cb, vec2(0, 0), nb)
   vert3d(c, cc, vec2(0, 0), nc)
 

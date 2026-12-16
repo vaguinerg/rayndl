@@ -28,11 +28,11 @@ struct RayndlUniforms {
 };
 struct VSOut {
     float4 pos [[position]];
-    float4 color;
-    float2 uv;
+    half4 color;
+    half2 uv;
     float3 worldPos;
-    float3 normal;
-    float4 lightClip;
+    half3 normal;
+    float3 lightClip;
     float pointSize [[point_size]];
 };
 vertex VSOut main0(VSIn in [[stage_in]],
@@ -49,14 +49,16 @@ vertex VSOut main0(VSIn in [[stage_in]],
     float3 n = (u.matNormal * float4(in.normal.xyz, 0.0)).xyz;
 #endif
     float nl = length(n);
-    out.normal = nl > 1e-6 ? n / nl : float3(0.0, 1.0, 0.0);
+    float3 nn = nl > 1e-6 ? n / nl : float3(0.0, 1.0, 0.0);
+    out.normal = half3(nn);
     out.worldPos = world.xyz;
-    out.color = in.color;
-    out.uv = in.uv;
+    out.color = half4(in.color);
+    out.uv = half2(in.uv);
     // Sample the shadow map slightly off the surface along the
     // normal: cheap, robust acne protection on mobile GPUs.
-    float3 shadowPos = world.xyz + out.normal * u.shadowOffset.x;
-    out.lightClip = u.lightViewProj * float4(shadowPos, 1.0);
+    float3 shadowPos = world.xyz + nn * u.shadowOffset.x;
+    // Ortho sun projection: w is always 1, pass xyz only.
+    out.lightClip = (u.lightViewProj * float4(shadowPos, 1.0)).xyz;
     out.pointSize = 1.0;
     return out;
 }

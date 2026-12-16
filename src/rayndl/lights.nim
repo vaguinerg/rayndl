@@ -44,19 +44,15 @@
 ## Android first — SwiftShader (desktop) vs Mali-G68 (Galaxy A17)
 ## differences this module is built around:
 ##
-## - Precision: SwiftShader always computes fp32, so precision
-##   bugs are invisible on desktop. On Mali, GLSL ES mediump /
-##   SPIR-V RelaxedPrecision really runs in fp16, which breaks
-##   world positions, shadow matrices and depth bias (banding,
-##   swimming shadows, acne) while being fine for colors. The
-##   rayndl transpiler strips `precision` statements and never
-##   emits RelaxedPrecision (verified by inspecting the SPIR-V
-##   of every embedded shader: zero occurrences), and these
-##   shaders declare `precision highp float/int` explicitly plus
-##   highp on the world-position/normal/light-clip varyings, so
-##   nothing here can silently drop to fp16 on the phone. The
-##   small cost is accepted: correctness first, and the fragment
-##   work is a handful of lights.
+## - Precision, selective: SwiftShader always computes fp32,
+##   so precision bugs are invisible on desktop. On Mali,
+##   mediump / RelaxedPrecision really runs in fp16, which
+##   breaks world positions, shadow matrices and depth bias
+##   (banding, swimming shadows, acne) while being fine for
+##   bounded values. So world position and shadow clip stay
+##   highp, and color/uv/normal/light accumulation are mediump
+##   (roughly double ALU and interpolation throughput on Mali).
+##   Nothing unbounded can silently drop to fp16.
 ## - No runtime shader compilation on the device and no glslc
 ##   needed to build a game: every shader is precompiled
 ##   SPIR-V embedded as escaped strings (sources in
@@ -68,15 +64,23 @@
 ## - Divergent sampling: shadow taps use textureLod(..., 0);
 ##   implicit derivatives inside divergent control flow broke
 ##   shadows on Mali before.
-## - Formats: the shadow map is one RGBA8 render texture (depth
-##   in the red channel) — universally supported and filterable
-##   on Mali as color target + sampler, unlike depth textures
-##   with comparison sampling. 8-bit depth is enough because the
-##   ortho near/far range is kept tight around the shadow area,
-##   and a normal offset plus slope bias hide the quantization.
+## - Formats: the shadow map is one R8 render texture (depth
+##   in the red channel; RGBA8 fallback where R8 is not a
+##   color target + sampler) — filterable on Mali, unlike depth
+##   textures with comparison sampling, and a quarter of the
+##   write/read bytes of RGBA8. 8-bit depth is enough because
+##   the ortho near/far range is kept tight around the shadow
+##   area, and a normal offset plus slope bias hide the
+##   quantization. The shadow depth attachment is stored with
+##   DONT_CARE: it is never sampled.
 ## - Tile-based GPU: one small shadow target, cleared for real
 ##   every frame so SDL_GPU cycles it instead of load/storing a
 ##   stale attachment; one shadow pass total, not one per light.
+##   The SSBO upload is queued before the shadow pass and the
+##   backend folds clear-only/empty segments, so a lit frame
+##   is two render passes, not four. Proven-opaque draws in
+##   the shadow/lit passes cull back faces and skip blending,
+##   which keeps the Mali forward pixel kill working.
 ## - Clip/flip: rayndl's projection is Vulkan-style (clip z in
 ##   [0, w]) and render targets sample flipped, so the shadow
 ##   lookup flips v. The same SPIR-V runs on desktop and phone,
@@ -266,7 +270,7 @@ proc InitLights*(shadowMapSize: int = 1024) =
     depthShader,
     if metal: lightsDepthInstancedVertMsl
     else: lightsDepthInstancedVertSpirv, instanced = true)
-  shadowTarget = LoadRenderTexture(shadowSize, shadowSize)
+  shadowTarget = loadShadowRenderTexture(shadowSize, shadowSize)
   SetTextureFilter(shadowTarget.texture, TEXTURE_FILTER_BILINEAR)
   SetTextureWrap(shadowTarget.texture, TEXTURE_WRAP_CLAMP)
   SetShaderValueTexture(litShader,
@@ -383,8 +387,21 @@ proc lightsRestoreState*() =
   blendMode = savedBlendMode
   scissorStack = savedScissorStack
 
+var uploadDoneForLitPass = false
+proc uploadPointLights() # forward (below)
+
+proc lightsUploadPointLights*() =
+  ## Internal: DrawWithLights helper. Queues the SSBO upload
+  ## before the shadow pass, so no copy pass breaks the lit
+  ## render pass (uploading between shadow and lit used to
+  ## split the screen into extra load/store passes).
+  if ready:
+    uploadPointLights()
+    uploadDoneForLitPass = true
+
 proc lightsBeginShadowPass*() =
   ## Internal: DrawWithLights helper.
+  lightsOpaquePass = true
   savedNear = rlGetCullDistanceNear()
   savedFar = rlGetCullDistanceFar()
   let eye = shadowCenter - sunDirection * shadowDistance()
@@ -392,6 +409,7 @@ proc lightsBeginShadowPass*() =
                      up: sunUp(), fovy: shadowArea * 2,
                      projection: CAMERA_ORTHOGRAPHIC.ord)
   BeginTextureMode(shadowTarget)
+  markCurSegmentDepthDontCare() # shadow depth is never sampled
   ClearBackground(WHITE) # far depth = 1 everywhere; also cycles
   rlSetClipPlanes((shadowArea * 0.25'f32).float64,
                   (shadowArea * 2.75'f32).float64)
@@ -400,6 +418,7 @@ proc lightsBeginShadowPass*() =
 
 proc lightsEndShadowPass*() =
   ## Internal: DrawWithLights helper.
+  lightsOpaquePass = false
   EndShaderMode()
   EndMode3D()
   rlSetClipPlanes(savedNear, savedFar)
@@ -443,12 +462,14 @@ proc uploadPointLights() =
         "point lights will not show")
     return
   # std430 layout: per light vec4 pos (xyz, range) + vec4
-  # color (rgb * intensity, 1) = 32 bytes, no padding.
+  # color (rgb * intensity, 1/range) = 32 bytes, no padding.
+  # 1/range is precomputed so the fragment shader never divides.
   var data = newSeq[array[8, float32]](max(pointLights.len, 1))
   for i, p in pointLights:
     let c = toVec4(p.color, p.intensity)
     data[i] = [p.position.x, p.position.y, p.position.z, p.range,
-               c.x, c.y, c.z, 1.0'f32]
+               c.x, c.y, c.z,
+               if p.range > 0: 1.0'f32 / p.range else: 0.0'f32]
   let buf = lightBuffer
   let bytes = data.len * 32
   proc doUpload(cmdBuf: GPUCommandBuffer) =
@@ -501,7 +522,11 @@ proc lightsBeginLitPass*(camera: Camera3D) =
   SetShaderValue(litShader, locViewPos,
                  vec4(camera.position.x, camera.position.y,
                       camera.position.z, 1))
-  uploadPointLights()
+  if uploadDoneForLitPass:
+    uploadDoneForLitPass = false
+  else:
+    uploadPointLights()
+  lightsOpaquePass = true
   # Bind the SSBO for this pass only; lightsEndLitPass
   # restores whatever binding 2 held before (usually none),
   # so the buffer cannot leak into later scenes/draws.
@@ -531,6 +556,7 @@ proc lightsEndLitPass*() =
   ## unbinds the point-light SSBO (recorded draws already
   ## captured the buffer pointer, so this only affects what
   ## comes after: later scenes must not inherit binding 2).
+  lightsOpaquePass = false
   if ready:
     EndShaderMode()
     if hadStorageBinding:
@@ -546,6 +572,7 @@ template DrawWithLights*(camera: Camera3D, body: untyped) =
   ## DrawMeshInstanced) in the body; it replaces
   ## BeginMode3D/EndMode3D for this block.
   lightsSaveState()
+  lightsUploadPointLights()
   if lightsShadowPassActive():
     lightsBeginShadowPass()
     body

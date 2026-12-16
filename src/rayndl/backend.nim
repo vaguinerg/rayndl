@@ -297,6 +297,8 @@ type
     clearColor*: Color
     doClear*: bool
     clearDepth*: bool ## explicit depth clear (see requestClear)
+    depthDontCare*: bool ## depth never sampled after this segment
+                         ## (lights shadow target): STORE_DONT_CARE
     isScreen*: bool
     cmds*: seq[DrawCmd]
     action*: GpuAction           ## non-nil: run instead of drawing
@@ -403,6 +405,8 @@ var
     [0x0302, 0x0303, 0x0302, 0x0303, 0x8006, 0x8006]
   activeShader*: CustomShader
   shaderStack*: seq[CustomShader]
+  lightsOpaquePass*: bool ## inside lights shadow/lit pass: proven-
+                          ## opaque draws may cull + skip blending
   # Every live user shader by its public id, so Material.shaderId
   # (models.nim) can activate the material's shader on DrawMesh /
   # DrawModel like raylib's material.shader. customshaders.nim
@@ -1651,6 +1655,13 @@ proc queueGpuAction*(action: GpuAction) =
   runBeforeBatchHook()
   segments.add Segment(action: action, isScreen: curTarget().isScreen)
 
+proc markCurSegmentDepthDontCare*() =
+  ## The current segment's depth is never sampled afterwards
+  ## (lights shadow map: only its color is read), so endFrame
+  ## stores it with DONT_CARE instead of writing it to memory.
+  if segments.len > 0 and segments[^1].action == nil:
+    segments[^1].depthDontCare = true
+
 proc screenTexture*(): pointer =
   ## The offscreen screen texture (nil before the first frame).
   ## Queued rlgl actions that target the screen resolve it at
@@ -2443,6 +2454,78 @@ proc endFrame*() =
   runBeforeBatchHook() # flush pending rlgl vertices into the frame
   flushVrPending()
   applyClearQuads()
+  # Prune/merge segments: an empty segment still costs a full
+  # render pass (load+store of color and depth on tile GPUs),
+  # and a clear-only segment can fold its clear into the next
+  # segment on the same target (nothing touched that target in
+  # between, by construction). Consecutive segments on the same
+  # target merge into one pass. This is what turned a lit frame
+  # from 4 passes (clear, shadow, empty, lit) into 2.
+  block:
+    var kept: seq[Segment]
+    for seg in segments:
+      if seg.action != nil:
+        kept.add seg
+        continue
+      var hasDraws = false
+      for cmd in seg.cmds:
+        if cmd.count > 0: hasDraws = true; break
+      if not hasDraws and not seg.doClear:
+        continue # empty segment: no pass at all
+      if not hasDraws and seg.doClear:
+        # Defer the clear to the next segment on this target if
+        # one exists later in the frame; keep it standalone only
+        # when nothing else draws there (clear is the result).
+        kept.add seg
+        continue
+      kept.add seg
+    # Transfer clear-only segments into the next same-target
+    # segment with draws, then drop the clear-only segment.
+    var merged: seq[Segment]
+    for i, seg in kept:
+      var hasDraws = false
+      for cmd in seg.cmds:
+        if cmd.count > 0: hasDraws = true; break
+      if seg.action == nil and not hasDraws and seg.doClear:
+        var targetIdx = -1
+        for j in i + 1 ..< kept.len:
+          if kept[j].action == nil and
+             kept[j].targetTex == seg.targetTex:
+            targetIdx = j
+            break
+        if targetIdx >= 0:
+          if not kept[targetIdx].doClear:
+            kept[targetIdx].doClear = true
+            kept[targetIdx].clearColor = seg.clearColor
+            kept[targetIdx].clearDepth =
+              kept[targetIdx].clearDepth or seg.clearDepth
+          continue # clear folded into the later pass
+      merged.add seg
+    # Merge consecutive same-target segments into one pass.
+    var final: seq[Segment]
+    for seg in merged:
+      if final.len > 0 and seg.action == nil and
+         final[^1].action == nil and
+         final[^1].targetTex == seg.targetTex and
+         final[^1].targetDepth == seg.targetDepth and
+         final[^1].targetFormat == seg.targetFormat and
+         final[^1].targetSamples == seg.targetSamples and
+         final[^1].targetLayer == seg.targetLayer and
+         final[^1].targetMip == seg.targetMip and
+         final[^1].isScreen == seg.isScreen:
+        if seg.doClear:
+          # Clear after earlier draws: earlier draws are erased.
+          final[^1].cmds = seg.cmds
+          final[^1].doClear = true
+          final[^1].clearColor = seg.clearColor
+          final[^1].clearDepth = seg.clearDepth
+        else:
+          final[^1].cmds.add seg.cmds
+        final[^1].depthDontCare =
+          final[^1].depthDontCare and seg.depthDontCare
+      else:
+        final.add seg
+    segments = final
   if directFrame and (screenshotPath.len > 0 or screenshotToImage):
     # Screenshot download cannot read the swapchain texture;
     # execution is deferred, so retarget screen segments to the
@@ -2628,7 +2711,7 @@ proc endFrame*() =
               else: GPU_LOADOP_LOAD,
       # Screen depth is never sampled after the frame; storing it
       # writes the full depth buffer to memory on tile GPUs.
-      storeOp: if (seg.isScreen and
+      storeOp: if seg.depthDontCare or (seg.isScreen and
                    not segments[segIdx + 1 .. ^1].anyIt(
                      it.isScreen and it.action == nil)) or
                   (sceneDepthTex != nil and

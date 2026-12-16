@@ -354,6 +354,35 @@ proc LoadRenderTexture*(width, height: int): RenderTexture2D =
                     width, height, depthFormat, isDepth = true)
   registerFramebufferId(result.id, result.texture.id, result.depth.id)
 
+proc loadShadowRenderTexture*(width, height: int): RenderTexture2D =
+  ## Internal (lights): render texture whose color is R8_UNORM
+  ## when the device supports it as color target + sampler
+  ## (the shadow map stores depth in the red channel only, so
+  ## RGBA8 writes/reads 4x the bytes for nothing), RGBA8
+  ## otherwise. Same depth attachment as LoadRenderTexture.
+  let usage = GPU_TEXTUREUSAGE_COLOR_TARGET.uint32 or
+              GPU_TEXTUREUSAGE_SAMPLER.uint32
+  let r8 = gpuTextureSupportsFormat(device,
+             GPU_TEXTUREFORMAT_R8_UNORM, GPU_TEXTURETYPE_2D,
+             usage.GPUTextureUsageFlags)
+  result.id = nextTexId
+  inc nextTexId
+  result.texture = makeTexture(width, height, usage,
+    format = if r8: GPU_TEXTUREFORMAT_R8_UNORM
+             else: GPU_TEXTUREFORMAT_R8G8B8A8_UNORM)
+  if result.texture.internalTex == nil and r8:
+    # Advertised but creation failed: fall back to RGBA8.
+    result.texture = makeTexture(width, height, usage)
+  let depth = createGpuTexture(width, height, depthFormat,
+    GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET.uint32)
+  result.internalDepthTex = cast[pointer](depth)
+  result.depth = Texture2D(id: nextTexId, width: width, height: height,
+    mipmaps: 1, format: 0, internalTex: cast[pointer](depth))
+  inc nextTexId
+  registerTextureId(result.depth.id, result.depth.internalTex, nil,
+                    width, height, depthFormat, isDepth = true)
+  registerFramebufferId(result.id, result.texture.id, result.depth.id)
+
 proc UnloadRenderTexture*(target: RenderTexture2D) =
   unregisterFramebufferId(target.id)
   UnloadTexture(target.texture)

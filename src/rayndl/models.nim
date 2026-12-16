@@ -1363,10 +1363,16 @@ proc drawMeshInternal(meshIn: Mesh, material: Material,
   # off). With alpha 1, BLEND_ALPHA is src*1 + dst*0, so
   # disabling blend is pixel-identical and skips the destination
   # read on tile GPUs.
+  # Inside the lights shadow/lit passes the same proof applies
+  # without the flag and with the lit/depth shader active (its
+  # alpha is tex * vertex * colDiffuse, all proven 1 here), and
+  # the draw also culls back faces.
   let opaqueNoBlend =
-    (configFlags and FLAG_OPAQUE_NO_BLEND_HINT.ord.uint32) != 0 and
+    ((configFlags and FLAG_OPAQUE_NO_BLEND_HINT.ord.uint32) != 0 or
+     lightsOpaquePass) and
     mode == dmSolid and not instancedSemantics and
-    effectiveShader == nil and blendMode == BLEND_ALPHA.ord and
+    (effectiveShader == nil or lightsOpaquePass) and
+    blendMode == BLEND_ALPHA.ord and
     baseColor.a == 255 and not vrActive and
     mesh.vaoId > 0 and not mesh.internalDynamic and
     meshCacheEntry(mesh).colorsOpaque and
@@ -1444,6 +1450,7 @@ proc drawMeshInternal(meshIn: Mesh, material: Material,
           sampler: if useTex: tex.internalSampler else: nil,
           depthTest: true, depthWrite: true,
           noBlend: opaqueNoBlend,
+          cullMode: if opaqueNoBlend and lightsOpaquePass: 2 else: 0,
           scissor: if scissorStack.len > 0: scissorStack[^1]
                    else: [-1, -1, -1, -1],
           shader: materialShader,
