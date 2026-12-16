@@ -369,6 +369,7 @@ var
   offscreenW, offscreenH: int
   msaaTex: GPUTexture
   depthTex: GPUTexture
+  nilDepthLogged: bool ## one log line, not one per frame
   depthClearedTargets: seq[pointer]
   directFrame: bool ## screen segments target the swapchain directly
   forceOffscreenFrame: bool ## screenshot/blit diverted this frame
@@ -1104,7 +1105,12 @@ proc createGpuTexture*(w, h: int, format: GPUTextureFormat,
   var info = GPUTextureCreateInfo(type: GPU_TEXTURETYPE_2D, format: format,
     usage: usage, width: w.uint32, height: h.uint32, layerCountOrDepth: 1,
     numLevels: levels, sampleCount: samples)
-  createGPUTexture(device, addr info)
+  result = createGPUTexture(device, addr info)
+  if result == nil:
+    logMsg("GPU texture creation failed: " & $w & "x" & $h &
+      " format=" & $format.ord & " usage=" & $usage &
+      " samples=" & $samples.ord & " levels=" & $levels &
+      ": " & $getError())
 
 proc uploadPixels*(tex: GPUTexture, pixels: pointer, w, h, bpp: int) =
   let size = (w * h * bpp).uint32
@@ -2717,6 +2723,17 @@ proc endFrame*() =
       seg.action(cmdBuf) # queued rlgl GPU operation, in order
       continue
     if seg.targetTex == nil: continue
+    if seg.targetDepth == nil:
+      # SDL dereferences the depth texture without a null check
+      # (SIGSEGV at texture+8, seen on the A17 showcase): a
+      # failed depth-texture creation must degrade to a skipped
+      # pass with a log line, never crash the app. Screen depth
+      # is retried next frame by ensureScreenTextures.
+      if not nilDepthLogged:
+        nilDepthLogged = true
+        logMsg("render pass skipped: depth texture is nil " &
+          "(creation failed earlier; see texture log above)")
+      continue
     let isMsaaScreen = msaaTex != nil and
       seg.targetTex == cast[pointer](msaaTex)
     let isMsaaScene = sceneResolveTex != nil and
