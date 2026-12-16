@@ -943,6 +943,7 @@ MODULE_SECTIONS = [
     ("mobile", "mobile (rayndl extension)"),
     ("lights", "lights (rayndl extension)"),
     ("debugoverlay", "debugoverlay (rayndl extension)"),
+    ("aseprite", "aseprite (rayndl extension)"),
 ]
 # Exported names that are rayndl additions, not raylib API and not
 # part of an extra module. Everything else exported but unknown to
@@ -1347,6 +1348,13 @@ def main():
                   "time: SDL_GPU has no portable timestamp "
                   "query. See the debug overlay section of "
                   "the README.",
+        "aseprite": "rayndl extension (not raylib API): "
+                  "complete Aseprite sprites and animation - "
+                  "binary .aseprite and JSON+PNG packed into "
+                  "one model, all 19 blend modes, tags with "
+                  "repeat and four directions, slices, "
+                  "tilemaps, trimmed shelf-packed atlas. "
+                  "See ASEPRITE.md.",
         "mobile": "rayndl extension (not raylib API): on-screen "
                   "keyboard, accelerometer/gyroscope, orientation, "
                   "battery, safe area, keep-screen-awake and "

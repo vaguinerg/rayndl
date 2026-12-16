@@ -362,6 +362,7 @@ also importable individually as `rayndl/<module>`.
 | `reasings` | complete reasings easing functions (`Ease*`, Robert Penner equations) |
 | `mobile` | rayndl extension (not raylib API): virtual keyboard on demand, accelerometer/gyroscope, orientation, battery, safe area, keep-screen-awake, vibration — see the mobile section below |
 | `debugoverlay` | rayndl extension: one-call performance debug panel (`DrawDebugOverlay`) — frame-time history graph, CPU record/submit time, draw calls, triangles, uploads, live GPU resources; see the debug overlay section below |
+| `aseprite` | rayndl extension: complete Aseprite sprites and animation — binary `.aseprite` and JSON+PNG packed, all blend modes, tags with repeat, slices, tilemaps; see the aseprite section below |
 | `lights` | rayndl extension: **simplified** light and shadow implementation — ambient, one unified light type (point/spot/directional) in an SSBO, up to 4 shadow-casting lights; see the lights section below |
 | `backend` | internal SDL_GPU layer: device, batching, pipelines, frame |
 | `shaders` | embedded shader blobs (generated) |
@@ -574,6 +575,27 @@ Full documentation — API, presets, the complete `Light`
 object, multiple shadows and their limits, cost, how it
 works on Android/Mali, examples and honest limitations — is
 in **[LIGHTS.md](LIGHTS.md)**.
+
+## Aseprite extension
+
+`aseprite` loads Aseprite sprites and animates them by tag,
+complete and easy: a safe binary `.aseprite` parser (all 19
+blend modes, layers/groups, linked cels, slices, palettes,
+user data and property maps, tilemaps) and the JSON+PNG
+packed export, into one model with trimmed, shelf-packed
+atlas pages. Overloads pick the path; playback takes an
+explicit `dt` and honours tag repeat counts and all four
+directions.
+
+```nim
+let hero = LoadAseprite("hero.aseprite")
+var anim = NewAsepriteAnimation(hero, "run")
+UpdateAsepriteAnimation(anim, GetFrameTime())
+DrawAsepriteAnimation(anim, position)
+```
+
+Full documentation is in **[ASEPRITE.md](ASEPRITE.md)**.
+Example: `examples/aseprite/aseprite_example.nim`.
 
 ## Debug overlay extension
 
