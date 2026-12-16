@@ -23,6 +23,15 @@ proc tri3d(a, b, c: Vector3, color: Color) =
   vert3d(c, color, vec2(0, 0), n)
 proc quad3d(a, b, c, d: Vector3, color: Color) =
   tri3d(a, b, c, color); tri3d(a, c, d, color)
+proc tri3dN(a, b, c: Vector3, color: Color, n: Vector3) =
+  ## tri3d with an explicit normal, for faces whose winding
+  ## (chosen for visibility/culling) points the cross-product
+  ## normal the wrong way for lighting.
+  batchBegin(pkTri, depth = true)
+  vert3d(a, color, vec2(0, 0), n); vert3d(b, color, vec2(0, 0), n)
+  vert3d(c, color, vec2(0, 0), n)
+proc quad3dN(a, b, c, d: Vector3, color: Color, n: Vector3) =
+  tri3dN(a, b, c, color, n); tri3dN(a, c, d, color, n)
 proc line3d(a, b: Vector3, color: Color) =
   batchBegin(pkLine, depth = true)
   vert3d(a, color); vert3d(b, color)
@@ -197,10 +206,14 @@ proc DrawCylinderWires*(position: Vector3, radiusTop, radiusBottom,
 proc DrawPlane*(centerPos: Vector3, size: Vector2, color: Color) =
   let hx = size.x / 2
   let hz = size.y / 2
-  quad3d(vec3(centerPos.x - hx, centerPos.y, centerPos.z - hz),
-         vec3(centerPos.x + hx, centerPos.y, centerPos.z - hz),
-         vec3(centerPos.x + hx, centerPos.y, centerPos.z + hz),
-         vec3(centerPos.x - hx, centerPos.y, centerPos.z + hz), color)
+  # Explicit up normal: this winding's cross product points
+  # down, which zeroed the sun diffuse (and pushed the shadow
+  # normal offset into the ground) in lighting shaders.
+  quad3dN(vec3(centerPos.x - hx, centerPos.y, centerPos.z - hz),
+          vec3(centerPos.x + hx, centerPos.y, centerPos.z - hz),
+          vec3(centerPos.x + hx, centerPos.y, centerPos.z + hz),
+          vec3(centerPos.x - hx, centerPos.y, centerPos.z + hz),
+          color, vec3(0, 1, 0))
 proc DrawRay*(ray: Ray, color: Color) =
   line3d(ray.position, ray.position + ray.direction * 10, color)
 proc DrawGrid*(slices: int, spacing: float32) =
@@ -323,9 +336,12 @@ proc GetScreenToWorldRay*(position: Vector2, camera: Camera3D): Ray =
 # ------------------------------------------------- capsule / billboard / box
 # (raylib module: models; kept here with the other 3D primitives)
 
-proc tri3dC(a, b, c: Vector3, ca, cb, cc: Color) =
+proc tri3dC(a, b, c: Vector3, ca, cb, cc: Color,
+            na: Vector3 = vec3(0, 1, 0), nb: Vector3 = vec3(0, 1, 0),
+            nc: Vector3 = vec3(0, 1, 0)) =
   batchBegin(pkTri, depth = true)
-  vert3d(a, ca); vert3d(b, cb); vert3d(c, cc)
+  vert3d(a, ca, vec2(0, 0), na); vert3d(b, cb, vec2(0, 0), nb)
+  vert3d(c, cc, vec2(0, 0), nc)
 
 const LightDir3d = vec3(0.35, 0.85, 0.4) ## fixed CPU light (see models.nim)
 proc litColor(color: Color, normal: Vector3): Color =
@@ -372,14 +388,18 @@ proc DrawCapsule*(startPos, endPos: Vector3, radius: float32,
         # Winding flipped for the start cap so faces point outwards.
         if capAxis == axis:
           tri3dC(p00.pos, p01.pos, p10.pos, litColor(color, p00.normal),
-                 litColor(color, p01.normal), litColor(color, p10.normal))
+                 litColor(color, p01.normal), litColor(color, p10.normal),
+                 p00.normal, p01.normal, p10.normal)
           tri3dC(p01.pos, p11.pos, p10.pos, litColor(color, p01.normal),
-                 litColor(color, p11.normal), litColor(color, p10.normal))
+                 litColor(color, p11.normal), litColor(color, p10.normal),
+                 p01.normal, p11.normal, p10.normal)
         else:
           tri3dC(p00.pos, p10.pos, p01.pos, litColor(color, p00.normal),
-                 litColor(color, p10.normal), litColor(color, p01.normal))
+                 litColor(color, p10.normal), litColor(color, p01.normal),
+                 p00.normal, p10.normal, p01.normal)
           tri3dC(p01.pos, p10.pos, p11.pos, litColor(color, p01.normal),
-                 litColor(color, p10.normal), litColor(color, p11.normal))
+                 litColor(color, p10.normal), litColor(color, p11.normal),
+                 p01.normal, p10.normal, p11.normal)
   if not sphereCase:
     for j in 0 ..< s:
       let t0 = 2 * PI_F * j.float32 / s.float32
@@ -391,9 +411,9 @@ proc DrawCapsule*(startPos, endPos: Vector3, radius: float32,
       let b0 = endPos + n0 * radius
       let b1 = endPos + n1 * radius
       tri3dC(a0, a1, b0, litColor(color, n0), litColor(color, n1),
-             litColor(color, n0))
+             litColor(color, n0), n0, n1, n0)
       tri3dC(a1, b1, b0, litColor(color, n1), litColor(color, n1),
-             litColor(color, n0))
+             litColor(color, n0), n1, n1, n0)
 
 proc DrawCapsuleWires*(startPos, endPos: Vector3, radius: float32,
                        slices, rings: int, color: Color) =

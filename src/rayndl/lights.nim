@@ -35,7 +35,9 @@
 ##
 ## DrawWithLights draws its body twice (once from the sun into the
 ## shadow map, once lit from your camera), so keep the body to
-## drawing calls: DrawModel / DrawMesh / DrawMeshInstanced. It
+## drawing calls: DrawModel / DrawMesh / DrawMeshInstanced and
+## the immediate 3D primitives (DrawCube, DrawPlane, ...),
+## which carry face normals and light/shadow like meshes. It
 ## replaces BeginMode3D/EndMode3D for that block. Draw anything
 ## unlit (sky, light orbs, HUD) outside the block as usual.
 ##

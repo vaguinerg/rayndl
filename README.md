@@ -590,12 +590,16 @@ DrawWithLights(camera):            # shadow pass + lit pass
 
 `DrawWithLights` draws its body twice (once from the sun into the
 shadow map, once lit from your camera) and replaces
-`BeginMode3D`/`EndMode3D` for that block; keep the body to
-`DrawModel`/`DrawMesh`/`DrawMeshInstanced` calls. Tuning only if
+`BeginMode3D`/`EndMode3D` for that block; models
+(`DrawModel`/`DrawMesh`/`DrawMeshInstanced`) and immediate 3D
+primitives (`DrawCube`, `DrawPlane`, `DrawSphere`, ...) inside
+it are lit and cast shadows. Tuning only if
 needed: `SetShadowsEnabled(false)`, `SetShadowArea(halfExtent,
 center)` (smaller area = sharper shadows), `GetSunPosition(distance)`
 for drawing a visible sun orb. Example:
-`examples/lights/lights_example.nim` (twelve point lights),
+`examples/lights/lights_example.nim` (immediate `DrawCube`
+primitives, one orbiting sun with shadows and one orbiting
+point light, direct swapchain),
 also buildable as an APK with
 `EXAMPLE_MAIN=examples/lights/lights_example.nim
 OUTPUT_APK=rayndl-lights.apk android/build.sh`.
