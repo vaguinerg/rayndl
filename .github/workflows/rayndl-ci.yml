@@ -175,13 +175,13 @@ jobs:
       - name: Install SDK/NDK
         run: |
           sdkmanager "platforms;android-34" "build-tools;34.0.0" \
-            "ndk;30.0.16248370"
+            "ndk;27.2.12479018"
       - name: Build example APKs
         working-directory: rayndl
         env:
           SDL3_SRC: ${{ github.workspace }}/SDL3
           ANDROID_SDK_HOME: ${{ env.ANDROID_HOME }}
-          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/30.0.16248370
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
         run: |
           bash android/build.sh
           EXAMPLE_MAIN=examples/others/tech_demo.nim \
