@@ -2235,6 +2235,7 @@ proc reflectSpirv(code: string, fragment: bool): ReflectedStage =
   var typeKind = initTable[uint32, string]()
   var arrayLens = initTable[uint32, int]()
   var constInts = initTable[uint32, int]()
+  var bufferBlocks = initTable[uint32, bool]() # BufferBlock structs
   var i = 5
   while i < total:
     let w = word(i)
@@ -2267,6 +2268,13 @@ proc reflectSpirv(code: string, fragment: bool): ReflectedStage =
     of 71: # OpDecorate
       let target = word(i + 1)
       let decoration = int(word(i + 2))
+      if decoration == 3: # BufferBlock: SSBO in SPIR-V 1.0, where
+        bufferBlocks[target] = true # the variable's storage class
+        # is Uniform, not StorageBuffer (that class is SPIR-V 1.3+;
+        # glslc's default target here is 1.0). Missing this made
+        # SDL_CreateGPUShader count zero storage buffers for a
+        # shader that declares one: descriptor mismatch, and on
+        # Mali the block read back as zeros.
       if wc >= 4:
         case decoration
         of 33: bindings[target] = int(word(i + 3))   # Binding
@@ -2325,9 +2333,10 @@ proc reflectSpirv(code: string, fragment: bool): ReflectedStage =
       continue
     if set < 0: continue
     let pointee = pointerTypes.getOrDefault(ptrType, 0)
-    if storage == 12: # StorageBuffer
+    if storage == 12 or pointee in bufferBlocks:
+      # StorageBuffer (SPIR-V 1.3+) or BufferBlock (SPIR-V 1.0).
       result.storage.add StorageInfo(blockName: name, instance: name,
-        glBinding: binding, stage: stage)
+        glBinding: binding, stage: stage, readonly: true)
       continue
     if storage notin [0'u32, 2]: continue # UniformConstant/Uniform
     let kind = typeKind.getOrDefault(pointee, "")
@@ -2640,6 +2649,7 @@ proc buildStage(input: StageInput, fragment: bool,
     let reflected = reflectMsl(code, fragment)
     result.uniforms = reflected.uniforms
     result.samplers = reflected.samplers
+    result.storage = reflected.storage
     for (aname, loc) in reflected.attribs:
       result.attribs.add VaryingInfo(name: aname, glslType: "vec4")
       if loc >= 0 and loc < 13:

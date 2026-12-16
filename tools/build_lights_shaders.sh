@@ -2,8 +2,10 @@
 # Regenerates src/rayndl/lightsshaders.nim (embedded SPIR-V + MSL)
 # from shaders/lights_*.{vert,frag} and shaders/lights_*.metal.
 # The lit fragment shader IS embedded here, like the rest:
-# point lights live in a dynamic SSBO, so one precompiled
-# shader serves any light count and games need no glslc.
+# point lights live in a readonly SSBO it declares (std430,
+# set 2 binding 2, dynamic count), so one precompiled shader
+# serves every game and games need no glslc. Plain SPIR-V 1.0,
+# like every other rayndl shader.
 # Run this on a development machine after editing a lights
 # shader; the device never compiles GLSL (SDL compiles the
 # embedded MSL at runtime on macOS).
@@ -42,11 +44,8 @@ echo "glslc: $GLSLC"
     -o build/shaders/lights_depth_instanced_vert.spv
 "$GLSLC" -fshader-stage=frag shaders/lights_depth.frag \
     -o build/shaders/lights_depth_frag.spv
-# --target-env=vulkan1.1: SPIR-V 1.3 storage blocks reflect as
-# StorageBuffer; 1.0 emits BufferBlock+Uniform, which the
-# reflection does not recognize as storage.
-"$GLSLC" -fshader-stage=frag --target-env=vulkan1.1 \
-    shaders/lights_lit.frag -o build/shaders/lights_lit_frag.spv
+"$GLSLC" -fshader-stage=frag shaders/lights_lit.frag \
+    -o build/shaders/lights_lit_frag.spv
 
 python3 - <<'PYEOF'
 def resolve(src, defines):

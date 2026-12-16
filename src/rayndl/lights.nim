@@ -4,8 +4,9 @@
 ## This is a deliberately simplified implementation, kept small
 ## on purpose: ambient light, one directional
 ## "sun" with a shadow map, and point lights without shadows.
-## Point lights live in a dynamic SSBO: add as many as you
-## want at runtime, the buffer grows on demand. Lambert
+## Point lights live in a readonly SSBO (storage buffer,
+## std430, dynamic count), uploaded whole every lit pass.
+## Lambert
 ## diffuse plus a little Blinn specular, material
 ## diffuse texture respected. No PBR, no normal maps, no omni
 ## shadows, no deferred pass. Simplified by design: simple
@@ -78,8 +79,27 @@
 ##   [0, w]) and render targets sample flipped, so the shadow
 ##   lookup flips v. The same SPIR-V runs on desktop and phone,
 ##   so what the screenshot shows is what the A17 computes.
-## - Limits: two small uniform blocks and two fragment samplers,
-##   far below Mali minimums; no optional Vulkan features.
+## - Point-light SSBO, done the careful way (the first SSBO
+##   attempt read as zeros on the A17; the causes found and
+##   fixed, in order): SPIR-V 1.0 emits a buffer block as
+##   Uniform storage class + BufferBlock decoration, and
+##   rayndl's reflection only recognised the SPIR-V 1.3+
+##   StorageBuffer class, so SDL_CreateGPUShader was told
+##   zero storage buffers for a shader that declares one
+##   (fixed in customshaders.nim). The upload never
+##   overwrites a buffer a previous frame may still read:
+##   it is queued in the frame's own command buffer, right
+##   before the lit draws, with cycle=true. The buffer is
+##   bound only for the lit pass (fragment set 2, binding 2,
+##   after the two samplers, no gaps) and unbound the moment
+##   the pass ends, so it cannot leak into later scenes
+##   (that leak ate the floor in the tech demo). A missing
+##   bind logs loudly instead of silently reading a zeroed
+##   dummy. No upload at InitLights time: the first upload
+##   rides the first frame like every other.
+## - Limits: two small uniform blocks, two fragment
+##   samplers and one readonly storage buffer, far below
+##   Mali minimums; no optional Vulkan features.
 ##
 ## Models draw through the persistent static GPU buffers, exactly
 ## like the default material. Vulkan (Linux/Android/Windows) runs
@@ -89,14 +109,14 @@
 ## is not yet verified on a Mac. If the shaders fail to load,
 ## DrawWithLights falls back to plain unlit drawing with a log.
 ##
-## Point lights are dynamic. InitLights() is a plain function:
-## the lit shader is embedded precompiled, point lights live
-## in a storage buffer (SSBO) that grows on demand, and
-## AddPointLight never runs out of room. No macro, no glslc,
-## no capacity to declare. The cost is still per pixel: every
-## live light is tested by every lit pixel, so a scene with
-## hundreds of lights costs hundreds of tests per pixel —
-## add the lights you use, turn far ones off with range <= 0.
+## InitLights() is a plain function: the lit shader is
+## embedded precompiled and point lights live in its SSBO,
+## so the count is dynamic — no macro, no glslc, no capacity
+## to declare, AddPointLight whenever you want as many as
+## you want (GetMaxPointLights() = -1, unlimited; the buffer
+## grows by doubling when needed). The cost is per pixel:
+## every live light is tested by every lit pixel, so add
+## the lights you use and turn far ones off with range <= 0.
 ## The shadow map size is the optional argument:
 ## InitLights(2048) or InitLights(shadowMapSize = 2048).
 ##
@@ -108,7 +128,9 @@
 ## resolution (default 1024). GetSunPosition(distance) returns where the sun
 ## "is", for drawing a visible orb.
 
-import std/math
+import std/[math, tables]
+import sdl3 except Color, GamepadButton, GamepadAxis, Texture,
+  BlendMode, PixelFormat
 import ./types
 import ./coreutils
 import ./customshaders
@@ -116,7 +138,12 @@ import ./textures
 import ./window
 import ./camera3d
 import ./lightsshaders
-import ./rlgl
+import ./backend # blendMode / scissorStack save-restore
+
+const PointLightBinding = 2
+  ## GLSL layout(binding) of the point-light SSBO: fragment
+  ## set 2 is samplers first (texture0 = 0, shadowMap = 1),
+  ## then storage buffers, no gaps (SDL_GPU convention).
 
 type PointLight = object
   position: Vector3
@@ -138,14 +165,13 @@ var
   sunDirection = normalize(vec3(-0.45, -1, -0.3)) # way it shines
   sunColor = WHITE
   sunIntensity = 1.0'f32
-  pointLights: seq[PointLight]
-  # SSBO holding the point lights (32 bytes each: position+range,
-  # color*intensity). Grows on demand (doubling); retired buffers
-  # are released in CloseLights, never mid-frame.
-  pointBufferId: uint32
-  pointBufferCapacity = 0 # in lights
-  retiredBuffers: seq[uint32]
-  lightsDirty = true
+  pointLights: seq[PointLight] # dynamic count, SSBO-backed
+  lightBuffer: GPUBuffer       # the SSBO (nil until InitLights)
+  lightCapacity = 0            # lights the SSBO can hold
+  retiredBuffers: seq[GPUBuffer] # grown-out SSBOs, freed on close
+  ssboErrorLogged = false
+  savedStorageBinding: pointer # binding 2 before the lit pass
+  hadStorageBinding = false
   # Cached uniform locations (resolved once in InitLights).
   locAmbient, locSunDir, locSunColor, locViewPos: int
   locPointLightParams, locShadowParams: int
@@ -198,8 +224,7 @@ proc lightViewProj(): array[16, float32] =
   mulMat(proj, view)
 
 proc GetMaxPointLights*(): int =
-  ## Point lights are dynamic (SSBO, grows on demand): there is
-  ## no capacity. Returns -1, meaning unlimited.
+  ## Maximum point lights: -1, unlimited (dynamic SSBO).
   -1
 
 proc GetPointLightCount*(): int =
@@ -208,10 +233,10 @@ proc GetPointLightCount*(): int =
 
 proc InitLights*(shadowMapSize: int = 1024) =
   ## Set up the lights module. Call once after InitWindow.
-  ## Point lights are dynamic: AddPointLight as many as you
-  ## want, whenever you want; the SSBO grows on demand and no
-  ## capacity is declared anywhere. `shadowMapSize` is the
-  ## square shadow map resolution (default 1024).
+  ## AddPointLight as many as you want, whenever you want;
+  ## no capacity is declared anywhere (dynamic SSBO).
+  ## `shadowMapSize` is the square shadow map resolution
+  ## (default 1024).
   if ready: return
   shadowSize = clamp(shadowMapSize, 128, 4096)
   # Same shaders, two embedded forms: precompiled SPIR-V for
@@ -253,28 +278,30 @@ proc InitLights*(shadowMapSize: int = 1024) =
   locShadowParams = GetShaderLocation(litShader, "shadowParams")
   locLightViewProj = GetShaderLocation(litShader, "lightViewProj")
   locShadowOffset = GetShaderLocation(litShader, "shadowOffset")
-  # Point-light SSBO, born with room for 16 lights of zeros
-  # (range 0 = off), bound at binding 2: after the two fragment
-  # samplers, the SDL_GPU convention the shader declares.
-  pointBufferCapacity = 16
-  pointBufferId = rlLoadShaderBuffer(pointBufferCapacity * 32,
-                                     nil, 0)
-  rlBindShaderBuffer(pointBufferId, 2)
-  lightsDirty = true
+  # The point-light SSBO: created now, first uploaded inside
+  # the first frame (no init-time upload/submit combo).
+  lightCapacity = 64
+  var bufInfo = GPUBufferCreateInfo(
+    usage: GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ.uint32,
+    size: (lightCapacity * 32).uint32)
+  lightBuffer = createGPUBuffer(device, addr bufInfo)
+  if lightBuffer == nil:
+    TraceLog(LOG_ERROR, "InitLights: point-light SSBO creation " &
+      "failed: " & $getError() & "; point lights will not show")
+    ssboErrorLogged = true
   ready = true
 
 proc CloseLights*() =
   ## Release the lights module's GPU resources.
   if not ready: return
+  if lightBuffer != nil:
+    releaseGPUBuffer(device, lightBuffer); lightBuffer = nil
+  for b in retiredBuffers: releaseGPUBuffer(device, b)
+  retiredBuffers.setLen(0)
+  lightCapacity = 0
   UnloadRenderTexture(shadowTarget)
   UnloadShader(litShader)
   UnloadShader(depthShader)
-  rlBindShaderBuffer(0, 2)
-  if pointBufferId != 0: rlUnloadShaderBuffer(pointBufferId)
-  for id in retiredBuffers: rlUnloadShaderBuffer(id)
-  retiredBuffers.setLen(0)
-  pointBufferId = 0
-  pointBufferCapacity = 0
   pointLights.setLen(0)
   ready = false
 
@@ -301,11 +328,10 @@ proc GetSunPosition*(distance: float32 = 30): Vector3 =
 proc AddPointLight*(position: Vector3, color: Color,
                     intensity: float32, range: float32): int =
   ## Add a point light (no shadows). Returns its index for
-  ## SetPointLight. No capacity: the SSBO grows on demand.
-  ## Every live light costs per pixel, so add the ones you use.
+  ## SetPointLight. No cap: the SSBO grows as needed. Every
+  ## live light costs per pixel, so add the ones you use.
   pointLights.add PointLight(position: position, color: color,
                              intensity: intensity, range: range)
-  lightsDirty = true
   pointLights.len - 1
 
 proc SetPointLight*(index: int, position: Vector3, color: Color,
@@ -315,12 +341,10 @@ proc SetPointLight*(index: int, position: Vector3, color: Color,
   if index >= 0 and index < pointLights.len:
     pointLights[index] = PointLight(position: position, color: color,
                                     intensity: intensity, range: range)
-    lightsDirty = true
 
 proc ClearPointLights*() =
   ## Remove all point lights.
   pointLights.setLen(0)
-  lightsDirty = true
 
 proc SetShadowsEnabled*(enabled: bool) =
   ## Turn the sun's shadow pass on/off (default: on).
@@ -342,6 +366,20 @@ proc lightsShadowPassActive*(): bool =
   ready and shadowsEnabled
 
 var savedNear, savedFar: float64
+var savedBlendMode: int
+var savedScissorStack: seq[array[4, int]]
+
+proc lightsSaveState*() =
+  ## Internal: DrawWithLights helper. Snapshot the global
+  ## blend/scissor state so nothing the shadow or lit pass
+  ## (or the body) does to it leaks into later draws/scenes.
+  savedBlendMode = blendMode
+  savedScissorStack = scissorStack
+
+proc lightsRestoreState*() =
+  ## Internal: DrawWithLights helper.
+  blendMode = savedBlendMode
+  scissorStack = savedScissorStack
 
 proc lightsBeginShadowPass*() =
   ## Internal: DrawWithLights helper.
@@ -365,34 +403,85 @@ proc lightsEndShadowPass*() =
   rlSetClipPlanes(savedNear, savedFar)
   EndTextureMode()
 
+proc ensureLightCapacity() =
+  ## Grow the SSBO (doubling) when the live count passes its
+  ## capacity. The old buffer is retired, not released: a
+  ## previous frame may still be reading it on the GPU.
+  if pointLights.len <= lightCapacity and lightBuffer != nil:
+    return
+  var cap = max(lightCapacity, 64)
+  while cap < pointLights.len: cap *= 2
+  var bufInfo = GPUBufferCreateInfo(
+    usage: GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ.uint32,
+    size: (cap * 32).uint32)
+  let buf = createGPUBuffer(device, addr bufInfo)
+  if buf == nil:
+    if not ssboErrorLogged:
+      ssboErrorLogged = true
+      TraceLog(LOG_ERROR, "lights: point-light SSBO grow to " &
+        $cap & " failed: " & $getError())
+    return
+  if lightBuffer != nil: retiredBuffers.add lightBuffer
+  lightBuffer = buf
+  lightCapacity = cap
+
 proc uploadPointLights() =
-  ## Grow the SSBO if needed and upload the live lights. Called
-  ## from lightsBeginLitPass, i.e. inside the frame: the upload
-  ## queues as a segment before the lit draws, in drawing order.
-  if pointLights.len > pointBufferCapacity:
-    var capacity = max(pointBufferCapacity, 16)
-    while capacity < pointLights.len: capacity *= 2
-    let newId = rlLoadShaderBuffer(capacity * 32, nil, 0)
-    if newId == 0: return
-    if pointBufferId != 0: retiredBuffers.add pointBufferId
-    pointBufferId = newId
-    pointBufferCapacity = capacity
-    rlBindShaderBuffer(pointBufferId, 2)
-  if pointLights.len > 0:
-    var data = newSeq[float32](pointLights.len * 8)
-    for i, p in pointLights:
-      data[i * 8 + 0] = p.position.x
-      data[i * 8 + 1] = p.position.y
-      data[i * 8 + 2] = p.position.z
-      data[i * 8 + 3] = p.range
-      let c = toVec4(p.color, p.intensity)
-      data[i * 8 + 4] = c.x
-      data[i * 8 + 5] = c.y
-      data[i * 8 + 6] = c.z
-      data[i * 8 + 7] = 1
-    rlUpdateShaderBuffer(pointBufferId, addr data[0],
-                         data.len * 4, 0)
-  lightsDirty = false
+  ## Queue the SSBO upload in this frame's command buffer,
+  ## right before the lit draws are recorded, with
+  ## cycle=true: SDL gives the buffer fresh backing instead
+  ## of overwriting memory a previous frame may still read
+  ## (the old cycle=false upload was a hazard SwiftShader
+  ## hid and Mali did not). Whole buffer every lit pass:
+  ## simple, no dirty tracking, no copy between passes.
+  ensureLightCapacity()
+  if lightBuffer == nil:
+    if not ssboErrorLogged:
+      ssboErrorLogged = true
+      TraceLog(LOG_ERROR, "lights: no point-light SSBO; " &
+        "point lights will not show")
+    return
+  # std430 layout: per light vec4 pos (xyz, range) + vec4
+  # color (rgb * intensity, 1) = 32 bytes, no padding.
+  var data = newSeq[array[8, float32]](max(pointLights.len, 1))
+  for i, p in pointLights:
+    let c = toVec4(p.color, p.intensity)
+    data[i] = [p.position.x, p.position.y, p.position.z, p.range,
+               c.x, c.y, c.z, 1.0'f32]
+  let buf = lightBuffer
+  let bytes = data.len * 32
+  proc doUpload(cmdBuf: GPUCommandBuffer) =
+    var tbInfo = GPUTransferBufferCreateInfo(
+      usage: GPU_TRANSFERBUFFERUSAGE_UPLOAD, size: bytes.uint32)
+    let tb = createGPUTransferBuffer(device, addr tbInfo)
+    if tb == nil:
+      logMsg("ERROR: lights SSBO transfer buffer failed: " &
+        $getError())
+      return
+    let mapped = mapGPUTransferBuffer(device, tb, false)
+    if mapped == nil:
+      logMsg("ERROR: lights SSBO transfer map failed: " &
+        $getError())
+      releaseGPUTransferBuffer(device, tb)
+      return
+    copyMem(mapped, addr data[0], bytes)
+    unmapGPUTransferBuffer(device, tb)
+    let copy = beginGPUCopyPass(cmdBuf)
+    var src = GPUTransferBufferLocation(
+      transferBuffer: cast[ptr GPUTransferBuffer](tb))
+    var dst = GPUBufferRegion(
+      buffer: cast[ptr GPUBuffer](buf), offset: 0,
+      size: bytes.uint32)
+    uploadToGPUBuffer(copy, addr src, addr dst, true) # cycle
+    endGPUCopyPass(copy)
+    releaseGPUTransferBuffer(device, tb)
+  if inFrame:
+    queueGpuAction(doUpload)
+  else:
+    # Outside a frame (should not happen via DrawWithLights):
+    # still correct, just its own submission.
+    let c = acquireGPUCommandBuffer(device)
+    doUpload(c)
+    discard submitGPUCommandBuffer(c)
 
 proc lightsBeginLitPass*(camera: Camera3D) =
   ## Internal: DrawWithLights helper.
@@ -410,7 +499,18 @@ proc lightsBeginLitPass*(camera: Camera3D) =
   SetShaderValue(litShader, locViewPos,
                  vec4(camera.position.x, camera.position.y,
                       camera.position.z, 1))
-  if lightsDirty: uploadPointLights()
+  uploadPointLights()
+  # Bind the SSBO for this pass only; lightsEndLitPass
+  # restores whatever binding 2 held before (usually none),
+  # so the buffer cannot leak into later scenes/draws.
+  hadStorageBinding = PointLightBinding in boundStorageBuffers
+  savedStorageBinding =
+    boundStorageBuffers.getOrDefault(PointLightBinding)
+  if lightBuffer != nil:
+    boundStorageBuffers[PointLightBinding] =
+      cast[pointer](lightBuffer)
+  else:
+    boundStorageBuffers.del(PointLightBinding)
   SetShaderValue(litShader, locPointLightParams,
                  vec4(pointLights.len.float32, 0, 0, 0))
   SetShaderValue(litShader, locShadowParams,
@@ -425,8 +525,16 @@ proc lightsBeginLitPass*(camera: Camera3D) =
   BeginShaderMode(litShader)
 
 proc lightsEndLitPass*() =
-  ## Internal: DrawWithLights helper.
-  if ready: EndShaderMode()
+  ## Internal: DrawWithLights helper. Ends the lit pass and
+  ## unbinds the point-light SSBO (recorded draws already
+  ## captured the buffer pointer, so this only affects what
+  ## comes after: later scenes must not inherit binding 2).
+  if ready:
+    EndShaderMode()
+    if hadStorageBinding:
+      boundStorageBuffers[PointLightBinding] = savedStorageBinding
+    else:
+      boundStorageBuffers.del(PointLightBinding)
   EndMode3D()
 
 template DrawWithLights*(camera: Camera3D, body: untyped) =
@@ -435,6 +543,7 @@ template DrawWithLights*(camera: Camera3D, body: untyped) =
   ## Put only drawing calls (DrawModel/DrawMesh/
   ## DrawMeshInstanced) in the body; it replaces
   ## BeginMode3D/EndMode3D for this block.
+  lightsSaveState()
   if lightsShadowPassActive():
     lightsBeginShadowPass()
     body
@@ -442,3 +551,4 @@ template DrawWithLights*(camera: Camera3D, body: untyped) =
   lightsBeginLitPass(camera)
   body
   lightsEndLitPass()
+  lightsRestoreState()

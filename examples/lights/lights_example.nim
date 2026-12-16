@@ -2,9 +2,9 @@
 ##
 ## The lights module is a deliberately simplified implementation:
 ## ambient + one shadowed directional sun + point lights,
-## nothing more. Point lights are dynamic: they live in an
-## SSBO that grows on demand, so InitLights() takes no count
-## and no glslc is needed to build this example.
+## nothing more. Point lights live in a readonly SSBO
+## (dynamic count), so InitLights() takes no count and no
+## glslc is needed to build this example.
 ## One shadowed sun slowly orbiting (watch the yellow orb and
 ## the shadows falling away from it), twelve colored point
 ## lights in a ring, a checkered ground and a few models.
@@ -24,8 +24,7 @@ proc run() =
   InitWindow(1280, 720, "rayndl [lights] example - light and shadows")
   SetTargetFPS(60)
 
-  # Twelve point lights, added at runtime; the SSBO grows
-  # to fit however many are added.
+  # Twelve point lights, added at runtime (dynamic SSBO).
   const lampColors = [RED, ORANGE, GOLD, YELLOW, GREEN, LIME,
                       SKYBLUE, BLUE, VIOLET, PURPLE, PINK, MAGENTA]
   InitLights()

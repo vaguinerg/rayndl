@@ -4,7 +4,7 @@ using namespace metal;
 // shaders/lights_lit.frag (same uniforms, samplers and math;
 // see src/rayndl/lights.nim). Deliberately simple: ambient +
 // Lambert diffuse + a small Blinn specular, one shadowed
-// directional "sun" and point lights (dynamic storage buffer) without shadows.
+// directional "sun" and dynamic point lights (storage buffer) without shadows.
 struct FSIn {
     float4 pos [[position]];
     float4 color;
@@ -22,12 +22,9 @@ struct RayndlUniforms {
     float4 colDiffuse;   // material diffuse color * draw tint
     float4 shadowParams; // x: shadow texel size, y: depth bias
 };
-// Point lights in a storage buffer: SDL_GPU MSL order is
-// uniform buffers first, then storage buffers, so the uniform
-// block is [[buffer(0)]] and this is [[buffer(1)]].
 struct PointLight {
-    float4 position; // xyz: position, w: range (0 = off)
-    float4 color;    // rgb: color * intensity
+    float4 pos;   // xyz: position, w: range (0 = off)
+    float4 color; // rgb: color * intensity
 };
 fragment float4 main0(FSIn in [[stage_in]],
                       texture2d<float> texture0Tex [[texture(0)]],
@@ -78,9 +75,9 @@ fragment float4 main0(FSIn in [[stage_in]],
     // Point lights (no shadows, quadratic falloff to range).
     int lightCount = int(u.pointLightParams.x);
     for (int i = 0; i < lightCount; i++) {
-        float range = pointLights[i].position.w;
+        float range = pointLights[i].pos.w;
         if (range <= 0.0) continue;
-        float3 toLight = pointLights[i].position.xyz - in.worldPos;
+        float3 toLight = pointLights[i].pos.xyz - in.worldPos;
         float dist = length(toLight);
         float3 pl = toLight / max(dist, 1e-4);
         float att = clamp(1.0 - dist / range, 0.0, 1.0);

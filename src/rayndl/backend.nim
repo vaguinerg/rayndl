@@ -501,6 +501,7 @@ var
   dummyTex: GPUTexture ## 1x1 white, fills unbound custom-shader samplers
   dummyCubeTex: GPUTexture ## 1x1 white cube, for unbound samplerCube
   dummyStorageBuf: GPUBuffer ## zeroed SSBO for unbound storage blocks
+  dummyStorageWarned: bool ## dummy fallback is logged once, never silent
   nextTexId*: uint32 = 1
   screenshotPath*: string
   # Id registries bridging the raylib-level API and rlgl: in raylib
@@ -2763,6 +2764,11 @@ proc endFrame*() =
         if cmd.vertStorage.len > 0:
           var bufs = newSeq[GPUBuffer](cmd.vertStorage.len)
           for i, b in cmd.vertStorage:
+            if b == nil and not dummyStorageWarned:
+              dummyStorageWarned = true
+              logMsg("WARNING: vertex shader storage block has no " &
+                "buffer bound (rlBindShaderBuffer); binding zeroed " &
+                "dummy, the block will read as zeros")
             bufs[i] = cast[GPUBuffer](
               if b != nil: b else: cast[pointer](dummyStorageBuf))
           bindGPUVertexStorageBuffers(pass, 0, addr bufs[0],
@@ -2770,6 +2776,11 @@ proc endFrame*() =
         if cmd.fragStorage.len > 0:
           var bufs = newSeq[GPUBuffer](cmd.fragStorage.len)
           for i, b in cmd.fragStorage:
+            if b == nil and not dummyStorageWarned:
+              dummyStorageWarned = true
+              logMsg("WARNING: fragment shader storage block has " &
+                "no buffer bound (rlBindShaderBuffer); binding " &
+                "zeroed dummy, the block will read as zeros")
             bufs[i] = cast[GPUBuffer](
               if b != nil: b else: cast[pointer](dummyStorageBuf))
           bindGPUFragmentStorageBuffers(pass, 0, addr bufs[0],

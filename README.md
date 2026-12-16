@@ -362,7 +362,7 @@ also importable individually as `rayndl/<module>`.
 | `reasings` | complete reasings easing functions (`Ease*`, Robert Penner equations) |
 | `mobile` | rayndl extension (not raylib API): virtual keyboard on demand, accelerometer/gyroscope, orientation, battery, safe area, keep-screen-awake, vibration — see the mobile section below |
 | `debugoverlay` | rayndl extension: one-call performance debug panel (`DrawDebugOverlay`) — frame-time history graph, CPU record/submit time, draw calls, triangles, uploads, live GPU resources; see the debug overlay section below |
-| `lights` | rayndl extension: **simplified** light and shadow implementation — ambient, one shadowed directional sun, point lights with compile-time capacity; see the lights section below |
+| `lights` | rayndl extension: **simplified** light and shadow implementation — ambient, one shadowed directional sun, dynamic point lights in an SSBO; see the lights section below |
 | `backend` | internal SDL_GPU layer: device, batching, pipelines, frame |
 | `shaders` | embedded shader blobs (generated) |
 
@@ -557,19 +557,25 @@ omni shadows, no deferred pass. It does not try to be a full
 lighting system; it is the simple version that works correctly
 on a phone.
 
-Point lights are **dynamic**: they live in a storage buffer
-(SSBO) that grows on demand, so `InitLights()` takes no count
-and `AddPointLight` never runs out of room — add lights at
-runtime, move them with `SetPointLight`, turn one off with
+Point lights live in a readonly **SSBO** (storage buffer,
+std430, dynamic count), so `InitLights()` takes no count and
+nothing is declared anywhere — add lights at runtime, as many
+as you want, move them with `SetPointLight`, turn one off with
 `range <= 0`. `GetPointLightCount()` reports how many are
-registered; `GetMaxPointLights()` returns -1 (unlimited). The
+registered; `GetMaxPointLights()` returns -1 (unlimited; the
+buffer grows by doubling). The upload is queued in the frame's
+own command buffer right before the lit draws, with
+`cycle=true` so it never overwrites a buffer a previous frame
+may still read, and the buffer is bound only for the lit pass
+(fragment set 2, binding 2, after the two samplers) and
+unbound right after, so it cannot leak into later scenes. The
 shadow map size is the optional argument: `InitLights(2048)`.
 
 No macro and no build dependency: the lit shader is embedded
 precompiled, so compiling a game that uses `lights` needs no
 glslc anywhere. The cost is per pixel: every live light is
-tested by every lit pixel, so hundreds of lights cost
-hundreds of tests per pixel — add the lights you use.
+tested by every lit pixel, so N lights cost N tests per
+pixel — add the lights you use.
 
 ```nim
 InitLights()                       # no count: dynamic SSBO
@@ -604,10 +610,11 @@ and shadow depth; desktop SwiftShader always computes fp32 and
 would hide that), `textureLod(..., 0)` shadow taps, one RGBA8
 shadow target cleared and cycled every frame, and models drawn
 from the persistent static GPU buffers. Vulkan
-(Linux/Android/Windows) runs the embedded SPIR-V; Metal
-(macOS) runs the same shader as embedded MSL source with the
-point lights in a storage buffer, picked by driver (not yet
-verified on a Mac). If the shaders fail to load, it falls back
+(Linux/Android/Windows) runs the embedded SPIR-V (plain
+SPIR-V 1.0; the SSBO is a BufferBlock there, and rayndl's
+reflection counts it as a storage buffer); Metal (macOS) runs
+the same shader as embedded MSL source with the same SSBO,
+picked by driver (not yet verified on a Mac). If the shaders fail to load, it falls back
 to plain unlit drawing with a log.
 
 ## Debug overlay extension

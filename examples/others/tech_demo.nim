@@ -498,7 +498,7 @@ proc sceneLights(d: var Demo, t: float32) =
   ## never happens at startup).
   let n = d.ensureLitObjects(d.rampCount())
   if not d.lightsReady:
-    InitLights() # point lights are dynamic (SSBO)
+    InitLights() # point lights in a dynamic SSBO
     SetAmbientLight(WHITE, 0.22)
     SetShadowArea(24)
     d.lampA = AddPointLight(vec3(6, 3, 0), ORANGE, 1.6, 16)
