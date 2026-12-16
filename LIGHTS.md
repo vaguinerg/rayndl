@@ -151,6 +151,10 @@ proc SetLight(index: int, light: Light)
 proc RemoveLight(index: int)
 proc ClearLights()
 proc GetLightCount(): int
+proc GetActiveLightCount(): int
+proc GetCulledLightCount(): int
+proc SetLightCullingDistance(maxDistance: float32)
+proc SetLightFadeDistance(fadeDistance: float32)
 ```
 
 - `AddLight` returns a stable index. There is **no cap** and
@@ -165,9 +169,28 @@ proc GetLightCount(): int
   valid (removed slots are tombstones internally).
 - `ClearLights` removes all of them.
 - Turning a point/spot light off without removing it: give it
-  `range <= 0`. It is then rejected by the shader's early-out
-  for the cost of one buffer read.
+  `range <= 0`. It is not uploaded at all.
 - `GetLightCount` counts the currently registered lights.
+- **CPU light culling is automatic.** Each `DrawWithLights`
+  tests every local light's reach (sphere, or the spot cone's
+  bounding sphere) against the camera frustum and uploads
+  only the survivors to the SSBO — a culled light costs zero
+  per pixel, not one rejected shader iteration. Directional
+  and shadow-casting lights always upload (a caster outside
+  the camera can still shadow into view).
+  `GetActiveLightCount` / `GetCulledLightCount` report the
+  last pass, e.g. for a HUD. `SetLightCullingDistance(m)`
+  optionally also culls local lights whose reach starts
+  farther than `m` from the camera (0 = off, the default).
+- **Light LOD fade is opt-in.** `SetLightFadeDistance(m)`
+  fades local lights out (intensity and effective range
+  shrink together, starting at 60% of `m`) and culls them
+  beyond `m`, so distant torches stop costing per pixel
+  without popping. Directional/shadow lights are exempt.
+- In the shader, directional and local lights run in
+  separate loops (directionals lead the SSBO), shadow PCF
+  is skipped where the diffuse term is negligible, and the
+  specular term is gated the same way.
 
 ### Ambient light
 
@@ -216,10 +239,24 @@ so nothing leaks into later draws or scenes.
   chosen in registration order among the directional/spot
   lights with `shadows = true`. Extra shadow lights still
   shine; they just cast none (logged once).
-- All shadow maps live in one 2x2 **atlas**, rendered in a
-  single pass with viewport + scissor per quadrant. PCF taps
-  (3x3) are clamped inside each quadrant, so shadows never
-  bleed between lights.
+- All shadow maps live in one **atlas**, rendered in a
+  single pass with viewport + scissor per cell. The atlas
+  adapts: a single shadow light gets a single-cell atlas
+  (4x less clear/fill than 2x2), an atlas serving only
+  short-range spots (range <= 16) drops to 512 texels per
+  slot, and depth stays R16 (R8 reintroduces striped acne).
+  PCF is 4 rotated taps over the bilinear-filtered atlas,
+  clamped inside each cell, so shadows
+  never bleed between lights.
+- **Caster culling is automatic** in shadow passes:
+  `DrawModel`/`DrawMesh` and solid primitives outside a
+  shadow light's frustum are skipped for that light, even
+  when general frustum culling is off (it is restored after
+  the pass).
+- `SetShadowCacheEnabled(true)` (opt-in) reuses the atlas
+  while every shadow light is unchanged, skipping the
+  shadow passes entirely. Only safe with static casters;
+  call `InvalidateShadowCache()` when geometry moves.
 - **Directional** shadows are orthographic over a box:
   `SetShadowArea(halfExtent, center)` covers `halfExtent`
   meters to each side of `center` (default 16 m around the
@@ -248,19 +285,21 @@ proc CloseLights()
 proc SetShadowsEnabled(enabled: bool)
 proc SetShadowArea(halfExtent: float32,
                    center: Vector3 = vec3(0, 0, 0))
+proc SetShadowCacheEnabled(enabled: bool)
+proc InvalidateShadowCache()
 const MaxShadowLights = 4
 ```
 
 ## Cost
 
-- **Lights are per-pixel.** Every live light is tested by
-  every lit pixel. Early-outs make rejected lights cheap
-  (out-of-range and out-of-cone lights are dismissed after
-  one or two buffer reads, before any expensive math), so
-  the real cost is the lights that actually reach a pixel.
-  Dozens of lights are fine; hundreds of overlapping lights
-  are a fill-rate decision, not an API limit. Remove or
-  range-off lights that are far away.
+- **Lights are per-pixel, but only uploaded ones.** CPU
+  culling keeps off-frustum lights out of the SSBO entirely;
+  uploaded lights still test per pixel with early-outs
+  (out-of-range and out-of-cone dismissed after one or two
+  buffer reads). A light inside the frustum but behind a
+  wall still costs and still leaks (no occlusion); keep
+  ranges tight. Dozens of visible lights are fine; hundreds
+  of overlapping lights are a fill-rate decision.
 - **Shadow lights are the main knob.** Each one re-draws the
   `DrawWithLights` body once. Four shadow lights over a heavy
   scene cost roughly five scene draws. Prefer one shadowed

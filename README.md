@@ -560,7 +560,11 @@ on its `kind`, and any directional or spot light can cast
 shadows — up to `MaxShadowLights` (4) at once, sharing a 2x2
 shadow atlas. All lights live in one readonly **SSBO**
 (dynamic count) and one shader loop, so `InitLights()` takes
-no count and nothing is declared anywhere.
+no count and nothing is declared anywhere. Lights are culled
+on the CPU against the camera frustum and only survivors
+upload (culled lights cost zero per pixel), shadow casters
+are frustum-culled per shadow light, and the shadow atlas
+adapts to the active shadow lights.
 
 ```nim
 InitLights()                       # no count: dynamic SSBO

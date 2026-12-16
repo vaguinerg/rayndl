@@ -147,10 +147,16 @@
 ## embedded precompiled and lights live in its SSBO, so the
 ## count is dynamic — no macro, no glslc, no capacity to
 ## declare, AddLight whenever you want as many as you want
-## (the buffer grows by doubling when needed). The cost is per pixel: every live
-## light is tested by every lit pixel (early-outs make
-## out-of-range lights cheap), so add the lights you use and
-## turn far ones off with range <= 0 or RemoveLight. The
+## (the buffer grows by doubling when needed). Lights are
+## culled on the CPU against the camera frustum (reach
+## sphere / spot cone) and only survivors upload to the
+## SSBO, so off-screen lights cost zero per pixel;
+## directional and shadow-casting lights always upload.
+## GetActiveLightCount/GetCulledLightCount report the last
+## pass. Shadow casters are frustum-culled against each
+## shadow light automatically, the shadow atlas adapts to
+## the active shadow lights, and SetShadowCacheEnabled
+## can reuse a static shadow atlas. The
 ## shadow map size per light is the optional argument:
 ## InitLights(2048) or InitLights(shadowMapSize = 2048)
 ## (the atlas is twice that in each dimension).
@@ -172,6 +178,7 @@ import ./window
 import ./camera3d
 import ./lightsshaders
 import ./backend # blendMode / scissorStack / viewport override
+import ./culling # frustum planes for light/caster culling
 
 const LightBinding = 2
   ## GLSL layout(binding) of the light SSBO: fragment set 2
@@ -256,6 +263,25 @@ var
   # assignShadowSlots before upload/passes.
   slotLights: seq[int]
   lightSlots: seq[int]
+  # Tier-1 culling state: lights that survived the CPU
+  # frustum/distance/cone test for this DrawWithLights, in
+  # upload order (shadow lights first, stable slots). Only
+  # these are uploaded to the SSBO, so a culled light costs
+  # zero per pixel instead of one rejected loop iteration.
+  activeLights: seq[int]
+  activeFade: seq[float32] # per active light LOD scale 0..1
+  activeDirCount = 0       # directional lights lead the SSBO
+  culledLightCount = 0
+  lightCullingDistance = 0.0'f32 # 0 = no distance cap
+  lightFadeDistance = 0.0'f32    # 0 = no LOD fade
+  atlasSlotSize = 0   # texels per shadow slot (adaptive)
+  atlasDim = 0        # atlas texture dimension (square)
+  atlasCells = 2      # 1 = single slot fills atlas, 2 = 2x2
+  shadowCacheEnabled = false
+  shadowCacheValid = false
+  shadowCacheKey = ""
+  shadowPassSkipped = false
+  savedCullingEnabled = false
   # Cached uniform locations (resolved once in InitLights).
   locAmbient, locViewPos, locLightParams, locShadowParams: int
 
@@ -366,6 +392,51 @@ proc GetLightCount*(): int =
   for r in removed:
     if not r: inc result
 
+proc GetActiveLightCount*(): int =
+  ## Lights uploaded to the SSBO by the last DrawWithLights
+  ## (after CPU frustum/distance/cone culling). Compare with
+  ## GetLightCount to see the culling working.
+  activeLights.len
+
+proc GetCulledLightCount*(): int =
+  ## Live lights the last DrawWithLights culled on the CPU
+  ## (outside the camera frustum / beyond reach): they cost
+  ## zero per pixel. Directional and shadow-casting lights
+  ## are never culled.
+  culledLightCount
+
+proc SetLightCullingDistance*(maxDistance: float32) =
+  ## Optional distance cap for CPU light culling: local
+  ## lights whose reach sphere starts farther than
+  ## `maxDistance` from the camera are culled even inside
+  ## the frustum (a torch 40 m down a corridor). 0 (default)
+  ## disables the cap. Directional/shadow lights exempt.
+  lightCullingDistance = max(maxDistance, 0.0'f32)
+
+proc SetLightFadeDistance*(fadeDistance: float32) =
+  ## Light LOD: local lights without shadows fade out (and
+  ## their effective range shrinks) as their reach falls
+  ## behind `fadeDistance` meters from the camera, and are
+  ## culled entirely beyond it. The fade starts at 60% of
+  ## the distance so lights never pop. 0 (default) disables
+  ## the fade. Directional/shadow lights are exempt.
+  lightFadeDistance = max(fadeDistance, 0.0'f32)
+
+proc SetShadowCacheEnabled*(enabled: bool) =
+  ## Opt-in shadow cache: when every shadow-casting light is
+  ## unchanged since the last shadow pass (same position/
+  ## direction/range/area/atlas), the shadow passes are
+  ## skipped and the atlas is reused. Only safe when casters
+  ## are static too; call InvalidateShadowCache when scene
+  ## geometry moves. Default off.
+  shadowCacheEnabled = enabled
+  if not enabled: shadowCacheValid = false
+
+proc InvalidateShadowCache*() =
+  ## Force the next DrawWithLights to re-render shadow maps
+  ## (see SetShadowCacheEnabled).
+  shadowCacheValid = false
+
 proc AddLight*(light: Light): int =
   ## Add a unified light. Returns its index for SetLight /
   ## RemoveLight. No cap: the SSBO grows as needed. Every
@@ -430,8 +501,10 @@ proc InitLights*(shadowMapSize: int = 1024) =
     depthShader,
     if metal: lightsDepthInstancedVertMsl
     else: lightsDepthInstancedVertSpirv, instanced = true)
-  shadowTarget = loadShadowRenderTexture(shadowSize * 2,
-                                         shadowSize * 2)
+  atlasSlotSize = shadowSize
+  atlasCells = 2
+  atlasDim = shadowSize * 2
+  shadowTarget = loadShadowRenderTexture(atlasDim, atlasDim)
   SetTextureFilter(shadowTarget.texture, TEXTURE_FILTER_BILINEAR)
   SetTextureWrap(shadowTarget.texture, TEXTURE_WRAP_CLAMP)
   SetShaderValueTexture(litShader,
@@ -466,6 +539,11 @@ proc CloseLights*() =
   UnloadShader(depthShader)
   lights.setLen(0)
   removed.setLen(0)
+  activeLights.setLen(0)
+  culledLightCount = 0
+  atlasSlotSize = 0
+  atlasDim = 0
+  shadowCacheValid = false
   ready = false
 
 proc SetAmbientLight*(color: Color, intensity: float32) =
@@ -485,13 +563,149 @@ proc SetShadowArea*(halfExtent: float32,
   shadowArea = max(halfExtent, 0.5'f32)
   shadowCenter = center
 
+
+# ------------------------------------------------- Tier-1 culling
+# CPU light culling with a compacted SSBO, adaptive shadow
+# atlas and an opt-in shadow cache. The expensive mistake
+# this fixes: a rejected light used to stay in the shader
+# loop for every pixel (two SSBO vec4 reads + a highp dot),
+# so 20 torches cost ~50M tests/frame on the A17 even when
+# 19 were behind walls. Now culled lights are not uploaded
+# at all.
+
+proc lightBoundingSphere(lt: Light): BoundingSphere =
+  ## Conservative sphere of everything a local light can
+  ## touch. Spots use the cone's bounding sphere (tighter
+  ## than position+range for narrow cones).
+  if lt.kind == lkSpot:
+    let outer = clamp(lt.outerAngleDeg, 0.1'f32, 179.0'f32) *
+                PI.float32 / 180.0'f32
+    let h = lt.range * cos(outer)
+    let r = lt.range * sin(outer)
+    BoundingSphere(
+      center: lt.position + lt.direction * (h * 0.5'f32),
+      radius: sqrt(h * h * 0.25'f32 + r * r) + 0.25'f32)
+  else:
+    BoundingSphere(center: lt.position,
+                   radius: lt.range + 0.25'f32)
+
+proc prepareActiveLights(camera: Camera3D) =
+  ## Fill activeLights for this DrawWithLights, ordered for
+  ## the shader's split loops: directional lights first (no
+  ## distance test in their loop), then shadow-casting local
+  ## lights (never culled: a caster outside the camera can
+  ## still shadow into view), then local lights whose reach
+  ## intersects the camera frustum. Local lights also get a
+  ## LOD fade scale (SetLightFadeDistance); fully faded or
+  ## off/removed lights never upload.
+  activeLights.setLen(0)
+  activeFade.setLen(0)
+  activeDirCount = 0
+  culledLightCount = 0
+  let aspect = GetScreenWidth().float32 /
+               max(GetScreenHeight(), 1).float32
+  let vp = mulMat(projMatrix(camera, aspect),
+                  viewMatrix(camera))
+  let frustum = frustumFromViewProj(vp)
+  proc push(idx: int, fade: float32 = 1.0'f32) =
+    activeLights.add idx
+    activeFade.add fade
+  # Directional first: shadow-casting, then plain.
+  for idx in slotLights:
+    if lights[idx].kind == lkDirectional: push(idx)
+  for i, lt in lights:
+    if removed[i] or lt.kind != lkDirectional: continue
+    if i < lightSlots.len and lightSlots[i] >= 0: continue
+    push(i)
+  activeDirCount = activeLights.len
+  # Shadow-casting local lights (spots): never culled.
+  for idx in slotLights:
+    if lights[idx].kind != lkDirectional: push(idx)
+  # Plain local lights: frustum + distance + LOD fade.
+  for i, lt in lights:
+    if removed[i] or lt.kind == lkDirectional: continue
+    if i < lightSlots.len and lightSlots[i] >= 0: continue
+    if lt.range <= 0: continue # off: absent, not "culled"
+    let dist = (lt.position - camera.position).length
+    var fade = 1.0'f32
+    if lightFadeDistance > 0:
+      let dNear = max(dist - lt.range, 0.0'f32)
+      if dNear >= lightFadeDistance:
+        inc culledLightCount
+        continue
+      let start = lightFadeDistance * 0.6'f32
+      if dNear > start:
+        let u = (dNear - start) /
+                max(lightFadeDistance - start, 1e-4'f32)
+        fade = 1.0'f32 - u * u * (3.0'f32 - 2.0'f32 * u)
+        if fade < 0.02'f32:
+          inc culledLightCount
+          continue
+    if sphereInFrustum(frustum, lightBoundingSphere(lt)) and
+       (lightCullingDistance <= 0 or
+        dist - lt.range <= lightCullingDistance):
+      push(i, fade)
+    else:
+      inc culledLightCount
+
+proc ensureShadowAtlas() =
+  ## Adaptive atlas: one shadow light gets a single-cell
+  ## atlas (4x less clear/fill than the 2x2), and an atlas
+  ## serving only short-range spots drops to 512 texels per
+  ## slot. R16 always (R8 reintroduces striped acne).
+  ## Recreates the target only when the layout changes.
+  var slot = shadowSize
+  if slotLights.len > 0:
+    var allShortSpots = true
+    for idx in slotLights:
+      let lt = lights[idx]
+      if lt.kind != lkSpot or lt.range > 16.0'f32:
+        allShortSpots = false
+    if allShortSpots:
+      slot = min(shadowSize, 512)
+  let cells = if slotLights.len <= 1: 1 else: 2
+  let dim = slot * cells
+  if dim == atlasDim and slot == atlasSlotSize and
+     cells == atlasCells:
+    return
+  atlasSlotSize = slot
+  atlasCells = cells
+  atlasDim = dim
+  shadowCacheValid = false
+  UnloadRenderTexture(shadowTarget)
+  shadowTarget = loadShadowRenderTexture(dim, dim)
+  SetTextureFilter(shadowTarget.texture, TEXTURE_FILTER_BILINEAR)
+  SetTextureWrap(shadowTarget.texture, TEXTURE_WRAP_CLAMP)
+  SetShaderValueTexture(litShader,
+    GetShaderLocation(litShader, "shadowMap"),
+    shadowTarget.texture)
+
+proc shadowCacheKeyNow(): string =
+  ## Everything that changes the shadow atlas contents from
+  ## the light side. Caster motion is the caller's problem
+  ## (InvalidateShadowCache), which is why the cache is
+  ## opt-in.
+  result = $atlasDim & "/" & $atlasSlotSize & "/" &
+    $cast[uint32](shadowArea) & "/" &
+    $cast[uint32](shadowCenter.x) & "," &
+    $cast[uint32](shadowCenter.y) & "," &
+    $cast[uint32](shadowCenter.z)
+  for idx in slotLights:
+    let lt = lights[idx]
+    result.add "|" & $lt.kind.ord
+    for v in [lt.position.x, lt.position.y, lt.position.z,
+              lt.direction.x, lt.direction.y, lt.direction.z,
+              lt.range, lt.outerAngleDeg]:
+      result.add "," & $cast[uint32](v)
+
 # ---------------------------------------------------------- passes
 # Internal helpers for the DrawWithLights template (exported
 # only so the template can expand in user code).
 
 proc lightsShadowSlotCount*(): int =
-  ## Internal: DrawWithLights helper.
-  if ready: slotLights.len else: 0
+  ## Internal: DrawWithLights helper. Zero when the shadow
+  ## cache is reusing last frame's atlas.
+  if ready and not shadowPassSkipped: slotLights.len else: 0
 
 var savedNear, savedFar: float64
 var savedBlendMode: int
@@ -513,22 +727,37 @@ proc lightsRestoreState*() =
 var uploadDoneForLitPass = false
 proc uploadLights() # forward (below)
 
-proc lightsUploadLights*() =
-  ## Internal: DrawWithLights helper. Assigns shadow slots and
-  ## queues the SSBO upload before the shadow pass, so no
+proc lightsUploadLights*(camera: Camera3D) =
+  ## Internal: DrawWithLights helper. Assigns shadow slots,
+  ## culls lights against the camera frustum, sizes the
+  ## adaptive atlas, decides the shadow cache and queues the
+  ## compacted SSBO upload before the shadow pass, so no
   ## copy pass breaks the lit render pass (uploading between
   ## shadow and lit used to split the screen into extra
   ## load/store passes).
   if ready:
     assignShadowSlots()
+    prepareActiveLights(camera)
+    ensureShadowAtlas()
+    shadowPassSkipped = false
+    if shadowCacheEnabled and shadowCacheValid and
+       slotLights.len > 0 and
+       shadowCacheKeyNow() == shadowCacheKey:
+      shadowPassSkipped = true
     uploadLights()
     uploadDoneForLitPass = true
 
 proc lightsBeginShadowAtlas*() =
   ## Internal: DrawWithLights helper. One pass over the whole
-  ## 2x2 atlas; each slot then draws the body into its
-  ## quadrant (viewport + scissor).
+  ## atlas; each slot then draws the body into its cell
+  ## (viewport + scissor). Caster frustum culling is forced
+  ## on for the shadow passes (restored after): BeginMode3D
+  ## with the light camera stores the light frustum, so
+  ## DrawModel/DrawMesh and solid primitives outside that
+  ## light's reach are skipped instead of redrawn per shadow.
   lightsOpaquePass = true
+  savedCullingEnabled = rlIsFrustumCullingEnabled()
+  rlEnableFrustumCulling()
   savedNear = rlGetCullDistanceNear()
   savedFar = rlGetCullDistanceFar()
   BeginTextureMode(shadowTarget)
@@ -539,11 +768,11 @@ proc lightsBeginShadowAtlas*() =
 proc lightsBeginShadowSlot*(slot: int) =
   ## Internal: DrawWithLights helper.
   let lt = lights[slotLights[slot]]
-  let qx = (slot mod 2) * shadowSize
-  let qy = (slot div 2) * shadowSize
-  viewportOverride = [qx, qy, shadowSize, shadowSize]
+  let qx = (slot mod 2) * atlasSlotSize
+  let qy = (slot div 2) * atlasSlotSize
+  viewportOverride = [qx, qy, atlasSlotSize, atlasSlotSize]
   viewportOverrideOn = true
-  scissorStack.add [qx, qy, shadowSize, shadowSize]
+  scissorStack.add [qx, qy, atlasSlotSize, atlasSlotSize]
   let (near, far) = shadowClipPlanes(lt)
   rlSetClipPlanes(near.float64, far.float64)
   BeginMode3D(shadowCamera(lt))
@@ -557,6 +786,11 @@ proc lightsEndShadowSlot*() =
 proc lightsEndShadowAtlas*() =
   ## Internal: DrawWithLights helper.
   lightsOpaquePass = false
+  if not savedCullingEnabled:
+    rlDisableFrustumCulling()
+  if shadowCacheEnabled:
+    shadowCacheKey = shadowCacheKeyNow()
+    shadowCacheValid = true
   EndShaderMode()
   rlSetClipPlanes(savedNear, savedFar)
   EndTextureMode()
@@ -565,7 +799,7 @@ proc ensureLightCapacity() =
   ## Grow the SSBO (doubling) when the live count passes its
   ## capacity. The old buffer is retired, not released: a
   ## previous frame may still be reading it on the GPU.
-  let total = lights.len
+  let total = activeLights.len
   if total <= lightCapacity and lightBuffer != nil:
     return
   var cap = max(lightCapacity, 64)
@@ -609,13 +843,18 @@ proc uploadLights() =
   # one or two vec4 reads (field-by-field, never a struct
   # copy). Removed lights upload as range 0 / kind point:
   # the early-out rejects them for one vec4 read.
-  var data = newSeq[array[32, float32]](max(lights.len, 1))
-  for i, lt in lights:
-    if removed[i]:
-      data[i] = default(array[32, float32])
-      data[i][15] = -1
-      continue
-    let c = toVec4(lt.color, lt.intensity)
+  # Compacted upload: only activeLights (shadow lights
+  # first). Culled/off/removed lights are absent, so the
+  # shader loop length is the active count and a culled
+  # light costs zero per pixel.
+  var data = newSeq[array[32, float32]](max(activeLights.len, 1))
+  for n, i in activeLights:
+    let lt = lights[i]
+    let fade = if n < activeFade.len: activeFade[n] else: 1.0'f32
+    let c = toVec4(lt.color, lt.intensity * fade)
+    # LOD: a fading light also reaches less far, so its
+    # per-pixel early-out rejects sooner.
+    let effRange = lt.range * (0.55'f32 + 0.45'f32 * fade)
     let outer = clamp(lt.outerAngleDeg, 0.1'f32, 179.0'f32)
     let inner = clamp(lt.innerAngleDeg, 0.0'f32, outer)
     let cosOuter = cos(outer * PI.float32 / 180.0'f32)
@@ -625,9 +864,9 @@ proc uploadLights() =
     var row: array[32, float32]
     row[0] = lt.position.x; row[1] = lt.position.y
     row[2] = lt.position.z
-    row[3] = if lt.kind == lkDirectional: 0.0'f32 else: lt.range
+    row[3] = if lt.kind == lkDirectional: 0.0'f32 else: effRange
     row[4] = c.x; row[5] = c.y; row[6] = c.z
-    row[7] = if lt.range > 0: 1.0'f32 / lt.range else: 0.0'f32
+    row[7] = if effRange > 0: 1.0'f32 / effRange else: 0.0'f32
     row[8] = lt.direction.x; row[9] = lt.direction.y
     row[10] = lt.direction.z; row[11] = cosOuter
     row[12] = cosInner; row[13] = invDiff
@@ -636,7 +875,7 @@ proc uploadLights() =
     if slot >= 0:
       let m = shadowViewProj(lt)
       for k in 0 ..< 16: row[16 + k] = m[k]
-    data[i] = row
+    data[n] = row
   let buf = lightBuffer
   let bytes = data.len * 128
   proc doUpload(cmdBuf: GPUCommandBuffer) =
@@ -687,6 +926,8 @@ proc lightsBeginLitPass*(camera: Camera3D) =
     uploadDoneForLitPass = false
   else:
     assignShadowSlots()
+    prepareActiveLights(camera)
+    ensureShadowAtlas()
     uploadLights()
   lightsOpaquePass = true
   # Bind the SSBO for this pass only; lightsEndLitPass
@@ -702,12 +943,15 @@ proc lightsBeginLitPass*(camera: Camera3D) =
     boundStorageBuffers.del(LightBinding)
   # Normal offset: about two shadow texels in world units.
   SetShaderValue(litShader, locLightParams,
-                 vec4(lights.len.float32,
-                      shadowArea * 4.0'f32 / shadowSize.float32,
-                      0, 0))
+                 vec4(activeLights.len.float32,
+                      shadowArea * 4.0'f32 /
+                        max(atlasSlotSize, 1).float32,
+                      activeDirCount.float32, 0))
   SetShaderValue(litShader, locShadowParams,
-                 vec4(1.0'f32 / (shadowSize * 2).float32,
-                      0.0008'f32, 0, 0))
+                 vec4(1.0'f32 / max(atlasDim, 1).float32,
+                      0.0008'f32,
+                      if atlasCells == 1: 1.0'f32 else: 0.5'f32,
+                      0))
   BeginMode3D(camera)
   BeginShaderMode(litShader)
 
@@ -733,7 +977,7 @@ template DrawWithLights*(camera: Camera3D, body: untyped) =
   ## immediate primitives) in the body; it replaces
   ## BeginMode3D/EndMode3D for this block.
   lightsSaveState()
-  lightsUploadLights()
+  lightsUploadLights(camera)
   if lightsShadowSlotCount() > 0:
     lightsBeginShadowAtlas()
     for slot in 0 ..< lightsShadowSlotCount():

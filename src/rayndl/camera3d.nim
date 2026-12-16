@@ -8,6 +8,16 @@ import std/math
 import ./types
 import ./backend
 import ./input
+import ./culling
+
+proc primVisible(center: Vector3, radius: float32): bool =
+  ## Solid-primitive frustum gate: only inside BeginMode3D
+  ## and only while frustum culling is enabled (the lights
+  ## shadow passes force it on, testing casters against the
+  ## light frustum). Disabled = one boolean check.
+  if not inMode3d or vrActive: return true
+  sphereVisibleNow(BoundingSphere(center: center,
+                                  radius: radius))
 
 proc shade(color: Color, f: float32): Color =
   Color(r: uint8(min(color.r.float32 * f, 255)),
@@ -109,6 +119,7 @@ proc cubeCorners(position, size: Vector3): array[8, Vector3] =
    vec3(position.x - hx, position.y + hy, position.z + hz)]
 
 proc DrawCubeV*(position, size: Vector3, color: Color) =
+  if not primVisible(position, size.length * 0.5'f32): return
   let c = cubeCorners(position, size)
   quad3d(c[4], c[5], c[6], c[7], shade(color, 0.85)) # front +Z
   quad3d(c[1], c[0], c[3], c[2], shade(color, 0.55)) # back -Z
@@ -135,6 +146,7 @@ proc spherePoint(center: Vector3, radius, theta, phi: float32): Vector3 =
 
 proc DrawSphereEx*(centerPos: Vector3, radius: float32, rings, slices: int,
                    color: Color) =
+  if not primVisible(centerPos, abs(radius)): return
   let r = max(rings, 2)
   let s = max(slices, 3)
   for i in 0 ..< r:
@@ -178,6 +190,9 @@ proc cylinderBasis(axis: Vector3): tuple[u, v: Vector3] =
 
 proc DrawCylinderEx*(startPos, endPos: Vector3, startRadius, endRadius: float32,
                      sides: int, color: Color) =
+  if not primVisible((startPos + endPos) * 0.5'f32,
+      (endPos - startPos).length * 0.5'f32 +
+      max(abs(startRadius), abs(endRadius))): return
   let axis = normalize(endPos - startPos)
   let (u, v) = cylinderBasis(axis)
   let s = max(sides, 3)
@@ -223,6 +238,8 @@ proc DrawCylinderWires*(position: Vector3, radiusTop, radiusBottom,
                       radiusBottom, radiusTop, slices, color)
 
 proc DrawPlane*(centerPos: Vector3, size: Vector2, color: Color) =
+  if not primVisible(centerPos,
+      sqrt(size.x * size.x + size.y * size.y) * 0.5'f32): return
   let hx = size.x / 2
   let hz = size.y / 2
   # Winding front-face-up (cross product +Y), matching raylib:
@@ -383,6 +400,9 @@ proc capsuleBasis(startPos, endPos: Vector3):
 
 proc DrawCapsule*(startPos, endPos: Vector3, radius: float32,
                   slices, rings: int, color: Color) =
+  if not primVisible((startPos + endPos) * 0.5'f32,
+      (endPos - startPos).length * 0.5'f32 + abs(radius)):
+    return
   ## Capsule with the center of its sphere caps at startPos and endPos
   ## (raylib semantics). rings = subdivisions per hemisphere cap.
   let s = max(slices, 3)

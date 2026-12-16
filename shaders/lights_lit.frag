@@ -31,9 +31,10 @@ layout(set = 2, binding = 1) uniform sampler2D shadowMap;
 layout(set = 3, binding = 0) uniform FragmentUniforms {
     vec4 ambient;      // rgb: ambient color * intensity
     vec4 viewPos;      // xyz: camera position
-    vec4 lightParams;  // x: live light count, y: shadow normal offset
+    vec4 lightParams;  // x: live light count, y: shadow normal offset,
+    // z: directional count (they lead the SSBO)
     vec4 colDiffuse;   // material diffuse color * draw tint
-    vec4 shadowParams; // x: atlas texel size, y: depth bias
+    vec4 shadowParams; // x: atlas texel, y: depth bias, z: atlas cell scale (0.5 = 2x2, 1 = single)
 } u;
 // Unified lights: readonly SSBO, std430, dynamic count (the
 // live count is u.lightParams.x). SDL_GPU fragment descriptor
@@ -71,26 +72,31 @@ mediump float shadowFactor(int i, mediump vec3 n, mediump vec3 l) {
     // flipped in rayndl, so v is mirrored inside the quadrant.
     float slot = lights.lights[i].params.w;
     vec2 quad = vec2(mod(slot, 2.0), floor(slot * 0.5));
+    float cell = u.shadowParams.z > 0.0 ? u.shadowParams.z : 0.5;
     vec2 uv = (quad + vec2(p.x * 0.5 + 0.5,
-                           1.0 - (p.y * 0.5 + 0.5))) * 0.5;
-    vec2 lo = quad * 0.5 + u.shadowParams.x;
-    vec2 hi = quad * 0.5 + 0.5 - u.shadowParams.x;
+                           1.0 - (p.y * 0.5 + 0.5))) * cell;
+    vec2 lo = quad * cell + u.shadowParams.x;
+    vec2 hi = quad * cell + cell - u.shadowParams.x;
     float bias = max(u.shadowParams.y * (1.0 - dot(n, l)),
                      u.shadowParams.y * 0.25);
-    // 3x3 PCF, taps clamped inside the quadrant so shadows
-    // never bleed between atlas slots. textureLod with explicit
-    // lod 0: sampling inside divergent control flow must not
-    // rely on implicit derivatives (broke shadows on Mali).
+    // 4-tap rotated PCF (Tier-2: was 3x3 = 9 taps). The atlas
+    // is bilinear-filtered, so four diagonal taps at 0.75 texel
+    // cover the same span with a similar soft edge for less
+    // than half the texture reads. Taps clamped inside the
+    // quadrant so shadows never bleed between atlas slots.
+    // textureLod with explicit lod 0: sampling inside divergent
+    // control flow must not rely on implicit derivatives
+    // (broke shadows on Mali).
     mediump float sum = 0.0;
-    for (int y = -1; y <= 1; y++) {
-        for (int x = -1; x <= 1; x++) {
-            vec2 tap = clamp(uv + vec2(float(x), float(y)) *
-                             u.shadowParams.x, lo, hi);
-            float stored = textureLod(shadowMap, tap, 0.0).r;
-            sum += (p.z - bias > stored) ? 0.0 : 1.0;
-        }
+    float o = u.shadowParams.x * 0.75;
+    vec2 taps[4] = vec2[](vec2(-o, -o), vec2(o, -o),
+                          vec2(-o, o), vec2(o, o));
+    for (int k = 0; k < 4; k++) {
+        vec2 tap = clamp(uv + taps[k], lo, hi);
+        float stored = textureLod(shadowMap, tap, 0.0).r;
+        sum += (p.z - bias > stored) ? 0.0 : 1.0;
     }
-    return sum / 9.0;
+    return sum * 0.25;
 }
 
 mediump float pow32(mediump float x) {
@@ -103,6 +109,58 @@ mediump float pow32(mediump float x) {
     return x16 * x16;
 }
 
+mediump vec3 shadeLight(int i, bool directional,
+                        mediump vec3 n, mediump vec3 viewDir) {
+    // One light's contribution. Directional and local lights
+    // run in separate loops (directionals lead the SSBO, count
+    // in u.lightParams.z) so neither loop pays the other's
+    // branch/distance test per pixel.
+    highp vec4 params = lights.lights[i].params;
+    mediump vec3 l;
+    mediump float att = 1.0;
+    if (directional) {
+        l = -vec3(lights.lights[i].dir.xyz);
+    } else {
+        highp vec4 lp = lights.lights[i].pos;
+        float range = lp.w;
+        if (range <= 0.0) return vec3(0.0);
+        highp vec3 toLight = lp.xyz - fragWorldPos;
+        float dist2 = dot(toLight, toLight);
+        if (dist2 > range * range) return vec3(0.0);
+        float dist = sqrt(dist2);
+        l = vec3(toLight / max(dist, 1e-4));
+        mediump float cone = 1.0;
+        if (params.z > 0.5) { // spot: cone early-out
+            highp vec4 sd = lights.lights[i].dir;
+            mediump float cosTheta = dot(-l, vec3(sd.xyz));
+            if (cosTheta <= sd.w) return vec3(0.0);
+            mediump float tt = clamp(
+                (cosTheta - sd.w) * params.y, 0.0, 1.0);
+            cone = tt * tt * (3.0 - 2.0 * tt); // smoothstep
+        }
+        att = clamp(1.0 - dist * lights.lights[i].color.w, 0.0, 1.0);
+        att *= att * cone;
+    }
+    mediump float diff = dot(n, l);
+    if (diff <= 0.0) return vec3(0.0);
+    mediump float strength = diff * att;
+    // Shadow gate: below this the PCF result cannot move the
+    // pixel by a visible step, so skip the shadow map reads.
+    mediump float shadow = 1.0;
+    if (params.w >= 0.0 && strength > 0.015)
+        shadow = shadowFactor(i, n, l);
+    mediump vec3 col = vec3(lights.lights[i].color.rgb);
+    mediump vec3 result = col * strength * shadow;
+    // Specular gate: normalize + pow32 only where the diffuse
+    // term is already meaningful.
+    if (strength * shadow > 0.02) {
+        mediump vec3 halfDir = normalize(l + viewDir);
+        result += col * att * shadow *
+                  pow32(max(dot(n, halfDir), 0.0)) * 0.25 * diff;
+    }
+    return result;
+}
+
 void main() {
     mediump vec4 tex = texture(texture0, fragTexCoord);
     mediump vec3 albedo = tex.rgb * fragColor.rgb * u.colDiffuse.rgb;
@@ -110,63 +168,18 @@ void main() {
     mediump vec3 n = normalize(fragNormal);
     mediump vec3 viewDir = normalize(
         vec3(u.viewPos.xyz - fragWorldPos));
-
     mediump vec3 light = vec3(u.ambient.rgb);
-
-    // One loop for every kind. Early-out on squared distance
-    // before sqrt/division/pow, then on the spot cone, and the
-    // color/shadow work only happens in range, in cone and
-    // facing: rejected lights cost one or two SSBO vec4 reads
-    // and a dot product. The kind branch is uniform per light
-    // (same path for every pixel of the warp), so it is nearly
-    // free on Mali. Cosines, 1/range and shadow matrices are
-    // precomputed on the CPU.
     int lightCount = int(u.lightParams.x);
-    for (int i = 0; i < lightCount; i++) {
-        // Field-by-field reads, never a whole-struct copy: a
-        // rejected light must not pay for the shadow matrix.
-        highp vec4 params = lights.lights[i].params;
-        float kind = params.z;
-        mediump vec3 l;
-        mediump float att = 1.0;
-        if (kind > 1.5) {
-            // Directional: direction fixed, no attenuation.
-            l = -vec3(lights.lights[i].dir.xyz);
-        } else {
-            highp vec4 lp = lights.lights[i].pos;
-            float range = lp.w;
-            if (range <= 0.0) continue;
-            highp vec3 toLight = lp.xyz - fragWorldPos;
-            float dist2 = dot(toLight, toLight);
-            if (dist2 > range * range) continue;
-            float dist = sqrt(dist2);
-            l = vec3(toLight / max(dist, 1e-4));
-            mediump float cone = 1.0;
-            if (kind > 0.5) { // spot: cone early-out
-                highp vec4 sd = lights.lights[i].dir;
-                mediump float cosTheta = dot(-l, vec3(sd.xyz));
-                if (cosTheta <= sd.w) continue;
-                mediump float t = clamp(
-                    (cosTheta - sd.w) * params.y, 0.0, 1.0);
-                cone = t * t * (3.0 - 2.0 * t); // smoothstep
-            }
-            att = clamp(1.0 - dist * lights.lights[i].color.w, 0.0, 1.0);
-            att *= att * cone;
-        }
-        mediump float diff = dot(n, l);
-        if (diff <= 0.0) continue;
-        mediump float shadow = 1.0;
-        if (params.w >= 0.0) shadow = shadowFactor(i, n, l);
-        mediump vec3 col = vec3(lights.lights[i].color.rgb);
-        light += col * diff * att * shadow;
-        mediump vec3 halfDir = normalize(l + viewDir);
-        light += col * att * shadow *
-                 pow32(max(dot(n, halfDir), 0.0)) * 0.25 * diff;
-    }
-
-    // 1/255 hash dither: dark spot cones band into visible
-    // contour lines on an 8-bit swapchain without it.
-    float dither = fract(sin(dot(gl_FragCoord.xy,
-        vec2(12.9898, 78.233))) * 43758.5453) / 255.0;
-    outColor = vec4(albedo * light + dither, alpha);
+    int dirCount = int(u.lightParams.z);
+    for (int i = 0; i < dirCount; i++)
+        light += shadeLight(i, true, n, viewDir);
+    for (int i = dirCount; i < lightCount; i++)
+        light += shadeLight(i, false, n, viewDir);
+    // 1/255 interleaved-gradient-noise dither: dark spot cones
+    // band into visible contour lines on an 8-bit swapchain
+    // without it. IGN replaces the old sin() hash (Tier-2):
+    // two fracts and a dot, no transcendental per pixel.
+    float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy,
+        vec2(0.06711056, 0.00583715))));
+    outColor = vec4(albedo * light + ign / 255.0, alpha);
 }
