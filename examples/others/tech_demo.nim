@@ -5,7 +5,7 @@
 ## be far heavier than the old CPU paths could afford (thousands of
 ## instances, transparent smoke, a culled city, GPU-skinned
 ## creatures, a heavy 2D HUD, mipmapped spheres, and light and
-## shadows from the simplified lights module).
+## shadows from the unified lights module).
 ##
 ## This is a benchmark by QUANTITY with a fixed ceiling per
 ## scene: every scene starts at 8% of its ceiling and ramps the
@@ -63,7 +63,7 @@ const SceneTech = [
   "GPU skinning: bone matrices only, no CPU vertex deformation",
   "lean indexed 2D batch: thousands of shapes and texts",
   "GenTextureMipmaps: checker spheres near and far, scale 1.0",
-  "lights module (simplified): shadowed sun + point lights"]
+  "unified lights: shadowed sun + point lights, one SSBO"]
 
 # Fixed quantity ceiling per scene. The ramp starts at 8% of
 # the ceiling and climbs in steps while the FPS allows, so
@@ -113,7 +113,7 @@ type Demo = object
   litGroups: array[4, seq[Matrix]]
   litTotal: int
   lightsReady: bool
-  lampA, lampB: int
+  sun, lampA, lampB: int
   shotDir: string
   shotTaken: bool
   smokeOrder: seq[tuple[dist: float32, idx: int]]
@@ -492,27 +492,30 @@ proc sceneMipmaps(d: var Demo, t: float32) =
                   fmt"(max {d.maxReached}), render scale 1.00"
 
 proc sceneLights(d: var Demo, t: float32) =
-  ## Simplified lights module: one shadowed sun + 2 point lights,
-  ## quantity = lit/shadowed instanced objects. The lights module
+  ## Unified lights module: one shadowed sun + 2 point lights,
+  ## all the same Light type in one dynamic SSBO. Quantity =
+  ## lit/shadowed instanced objects. The lights module
   ## initializes lazily on first entry (shadow target allocation
   ## never happens at startup).
   let n = d.ensureLitObjects(d.rampCount())
   if not d.lightsReady:
-    InitLights() # point lights in a dynamic SSBO
+    InitLights()
     SetAmbientLight(WHITE, 0.22)
     SetShadowArea(24)
-    d.lampA = AddPointLight(vec3(6, 3, 0), ORANGE, 1.6, 16)
-    d.lampB = AddPointLight(vec3(-6, 3, 0), SKYBLUE, 1.6, 16)
+    d.sun = AddLight(SunLight(vec3(-0.45, -1, -0.3),
+                              color(255, 244, 214, 255), 1.05))
+    d.lampA = AddLight(PointLight(vec3(6, 3, 0), ORANGE, 1.6, 16))
+    d.lampB = AddLight(PointLight(vec3(-6, 3, 0), SKYBLUE, 1.6, 16))
     d.lightsReady = true
   let sunAngle = t * 0.25'f32
   let sunDir = normalize(vec3(sin(sunAngle) * 0.85'f32, -0.8,
                               cos(sunAngle) * 0.45'f32))
-  SetSunLight(sunDir, color(255, 244, 214, 255), 1.05)
+  SetLight(d.sun, SunLight(sunDir, color(255, 244, 214, 255), 1.05))
   let pa = t * 0.7'f32
   let posA = vec3(cos(pa) * 9, 3.0, sin(pa) * 9)
   let posB = vec3(cos(pa + PI) * 9, 3.0, sin(pa + PI) * 9)
-  SetPointLight(d.lampA, posA, ORANGE, 1.6, 16)
-  SetPointLight(d.lampB, posB, SKYBLUE, 1.6, 16)
+  SetLight(d.lampA, PointLight(posA, ORANGE, 1.6, 16))
+  SetLight(d.lampB, PointLight(posB, SKYBLUE, 1.6, 16))
   let cam = orbitCamera(34, 17, 0.06, t, 1)
   DrawWithLights(cam):
     DrawMesh(d.ground.meshes[0], d.checkerGroundMat,
@@ -524,14 +527,14 @@ proc sceneLights(d: var Demo, t: float32) =
                           d.litGroups[g], count)
   # Unlit orbs + beam: direction must read at a glance.
   BeginMode3D(cam)
-  DrawSphere(GetSunPosition(30), 1.4, YELLOW)
-  DrawLine3D(GetSunPosition(27), vec3(0, 0, 0), YELLOW)
+  DrawSphere(sunDir * -30, 1.4, YELLOW)
+  DrawLine3D(sunDir * -27, vec3(0, 0, 0), YELLOW)
   DrawSphere(posA, 0.35, ORANGE)
   DrawSphere(posB, 0.35, SKYBLUE)
   EndMode3D()
   d.counterText = fmt"{n}/{MaxCounts[6]} lit/shadowed objects " &
                   fmt"(max {d.maxReached}), 1 shadowed sun + " &
-                  "2 point lights (simplified lights module)"
+                  "2 point lights (unified lights module)"
 
 # ---------------------------------------------------------- scene flow
 proc enterScene(d: var Demo, scene: int) =

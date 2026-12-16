@@ -16,9 +16,11 @@ proc run() =
   SetAmbientLight(WHITE, 0.15)
   SetShadowArea(22)
 
+  let sun = AddLight(SunLight(vec3(-0.45, -1, -0.3),
+                      Color(r: 255, g: 244, b: 214, a: 255), 1.1))
   var lamps: array[32, int]
   for i in 0 ..< 32:
-    lamps[i] = AddPointLight(vec3(0, 3, 0), WHITE, 1.0, 14)
+    lamps[i] = AddLight(PointLight(vec3(0, 3, 0), WHITE, 1.0, 14))
 
   let camera = Camera3D(position: vec3(0, 17, 27),
                         target: vec3(0, 1, 0), up: vec3(0, 1, 0),
@@ -35,7 +37,8 @@ proc run() =
     let sunAngle = t * 0.25'f32
     let sunDir = normalize(vec3(sin(sunAngle) * 0.8'f32, -0.85,
                                 cos(sunAngle) * 0.5'f32))
-    SetSunLight(sunDir, Color(r: 255, g: 244, b: 214, a: 255), 1.1)
+    SetLight(sun, SunLight(sunDir,
+             Color(r: 255, g: 244, b: 214, a: 255), 1.1))
 
     for i in 0 ..< 32:
       let a = t * 0.7'f32 + i.float32 * (TAU.float32 / 32.0'f32)
@@ -45,7 +48,7 @@ proc run() =
       let col = Color(r: uint8(128 + (i * 37) mod 128),
                       g: uint8(128 + (i * 91) mod 128),
                       b: uint8(128 + (i * 53) mod 128), a: 255)
-      SetPointLight(lamps[i], pos, col, 0.9, 14)
+      SetLight(lamps[i], PointLight(pos, col, 0.9, 14))
 
     BeginDrawing()
     ClearBackground(Color(r: 80, g: 120, b: 175, a: 255))

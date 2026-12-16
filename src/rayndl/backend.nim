@@ -407,6 +407,9 @@ var
   shaderStack*: seq[CustomShader]
   lightsOpaquePass*: bool ## inside lights shadow/lit pass: proven-
                           ## opaque draws may cull + skip blending
+  viewportOverrideOn*: bool ## internal (lights shadow atlas):
+                            ## force this viewport on every draw
+  viewportOverride*: array[4, int] ## x, y, w, h in target pixels
   # Every live user shader by its public id, so Material.shaderId
   # (models.nim) can activate the material's shader on DrawMesh /
   # DrawModel like raylib's material.shader. customshaders.nim
@@ -1896,7 +1899,9 @@ proc batchBeginEx*(st: BatchState) =
     blend: blendMode, blendFactors: bf,
     scissorOn: st.scissor[2] >= 0, scissor: st.scissor,
     cullMode: st.cullMode, colorMask: mask,
-    viewportOn: st.viewportOn, viewport: st.viewport, shader: sh,
+    viewportOn: st.viewportOn or viewportOverrideOn,
+    viewport: if st.viewportOn: st.viewport else: viewportOverride,
+    shader: sh,
     vertUniforms: vertU, fragUniforms: fragU, extraTex: extra,
     vertStorage: vertStorage, fragStorage: fragStorage)
 

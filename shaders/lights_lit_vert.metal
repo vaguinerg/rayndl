@@ -23,8 +23,6 @@ struct RayndlUniforms {
     float4x4 mvp;
     float4x4 matModel;
     float4x4 matNormal;
-    float4x4 lightViewProj;
-    float4 shadowOffset; // x: normal offset in world units
 };
 struct VSOut {
     float4 pos [[position]];
@@ -32,7 +30,6 @@ struct VSOut {
     half2 uv;
     float3 worldPos;
     half3 normal;
-    float3 lightClip;
     float pointSize [[point_size]];
 };
 vertex VSOut main0(VSIn in [[stage_in]],
@@ -54,11 +51,8 @@ vertex VSOut main0(VSIn in [[stage_in]],
     out.worldPos = world.xyz;
     out.color = half4(in.color);
     out.uv = half2(in.uv);
-    // Sample the shadow map slightly off the surface along the
-    // normal: cheap, robust acne protection on mobile GPUs.
-    float3 shadowPos = world.xyz + nn * u.shadowOffset.x;
-    // Ortho sun projection: w is always 1, pass xyz only.
-    out.lightClip = (u.lightViewProj * float4(shadowPos, 1.0)).xyz;
+    // Shadow clip is computed per shadow light in the fragment
+    // shader from worldPos (multiple shadow maps, one atlas).
     out.pointSize = 1.0;
     return out;
 }

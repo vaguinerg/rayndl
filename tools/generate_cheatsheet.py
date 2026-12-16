@@ -1333,11 +1333,11 @@ def main():
                     "in value, duration.",
         "lights": "rayndl extension (not raylib API): a "
                   "simplified light and shadow implementation - "
-                  "ambient, one shadowed directional sun, "
-                  "up to 64 point lights in the lit "
-                  "shader's uniform block (InitLights() "
-                  "takes no count). "
-                  "See the lights section of the README.",
+                  "ambient plus one unified Light type (point / "
+                  "spot / directional) in a dynamic SSBO, up to "
+                  "4 shadow-casting lights in a 2x2 atlas "
+                  "(InitLights() takes no count). "
+                  "See LIGHTS.md.",
         "debugoverlay": "rayndl extension (not raylib API): "
                   "one-call performance debug panel - "
                   "DrawDebugOverlay() shows measured frame "

@@ -1,5 +1,5 @@
 #version 450
-// Selective precision: world position and shadow clip stay
+// Selective precision: world position stays
 // highp (fp16 there breaks positions/shadow bias on Mali,
 // Galaxy A17; SwiftShader fp32 would hide it); color, uv and
 // normal are mediump (bounded values, fp16 is plenty).
@@ -26,15 +26,12 @@ layout(location = 0) out mediump vec4 fragColor;
 layout(location = 1) out mediump vec2 fragTexCoord;
 layout(location = 2) out highp vec3 fragWorldPos;
 layout(location = 3) out mediump vec3 fragNormal;
-layout(location = 4) out highp vec3 fragLightClip;
 // SDL_GPU: vertex uniforms live in descriptor set 1 (Vulkan).
 // mvp/matModel/matNormal are auto-fed by rayndl on mesh draws.
 layout(set = 1, binding = 0) uniform VertexUniforms {
     mat4 mvp;
     mat4 matModel;
     mat4 matNormal;
-    mat4 lightViewProj;
-    vec4 shadowOffset; // x: normal offset in world units
 } u;
 void main() {
 #ifdef INSTANCED
@@ -53,9 +50,6 @@ void main() {
     fragWorldPos = world.xyz;
     fragColor = vertexColor;
     fragTexCoord = vertexTexCoord;
-    // Sample the shadow map slightly off the surface along the
-    // normal: cheap, robust acne protection on mobile GPUs.
-    vec3 shadowPos = world.xyz + fragNormal * u.shadowOffset.x;
-    // Ortho sun projection: w is always 1, pass xyz only.
-    fragLightClip = (u.lightViewProj * vec4(shadowPos, 1.0)).xyz;
+    // Shadow clip is computed per shadow light in the fragment
+    // shader from fragWorldPos (multiple shadow maps, one atlas).
 }

@@ -14,7 +14,9 @@ proc run() =
   InitLights()
   SetAmbientLight(WHITE, 0.18)
   SetShadowArea(14)
-  let lamp = AddPointLight(vec3(5, 2.5, 0), ORANGE, 1.2, 12)
+  let sun = AddLight(SunLight(vec3(-0.45, -1, -0.3),
+                      Color(r: 255, g: 244, b: 214, a: 255), 1.05))
+  let lamp = AddLight(PointLight(vec3(5, 2.5, 0), ORANGE, 1.2, 12))
 
   let camera = Camera3D(position: vec3(11, 8, 13),
                         target: vec3(0, 1, 0), up: vec3(0, 1, 0),
@@ -27,11 +29,12 @@ proc run() =
     let sunAngle = t * 0.4'f32
     let sunDir = normalize(vec3(sin(sunAngle) * 0.85'f32, -0.8,
                                 cos(sunAngle) * 0.45'f32))
-    SetSunLight(sunDir, Color(r: 255, g: 244, b: 214, a: 255), 1.05)
+    SetLight(sun, SunLight(sunDir,
+             Color(r: 255, g: 244, b: 214, a: 255), 1.05))
 
     # One point light orbiting low over the ground.
     let lampPos = vec3(cos(t * 0.9'f32) * 5, 2.5, sin(t * 0.9'f32) * 5)
-    SetPointLight(lamp, lampPos, ORANGE, 1.2, 12)
+    SetLight(lamp, PointLight(lampPos, ORANGE, 1.2, 12))
 
     BeginDrawing()
     ClearBackground(Color(r: 96, g: 140, b: 190, a: 255))
@@ -47,7 +50,7 @@ proc run() =
     # Unlit orbs showing where the sun and the light are,
     # plus a line from the sun to where it shines on the ground.
     BeginMode3D(camera)
-    let sunPos = GetSunPosition(23)
+    let sunPos = sunDir * -23
     let sunGround = sunPos + sunDir * (sunPos.y / -sunDir.y)
     DrawLine3D(sunPos, sunGround, YELLOW)
     DrawSphere(sunPos, 1.1, YELLOW)

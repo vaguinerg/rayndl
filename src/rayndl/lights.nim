@@ -1,15 +1,16 @@
 ## lights.nim — lights: a simplified light and shadow
 ## implementation (rayndl extension, not raylib API).
 ##
-## This is a deliberately simplified implementation, kept small
-## on purpose: ambient light, one directional
-## "sun" with a shadow map, and point lights without shadows.
-## Point lights live in a readonly SSBO (storage buffer,
-## std430, dynamic count), uploaded whole every lit pass.
-## Lambert
-## diffuse plus a little Blinn specular, material
-## diffuse texture respected. No PBR, no normal maps, no omni
-## shadows, no deferred pass. Simplified by design: simple
+## Deliberately simplified, kept small on purpose: ambient
+## light plus ONE unified light type. A `Light` behaves as a
+## point light, a spot light (cone) or a directional "sun"
+## depending on its `kind`, and any directional or spot light
+## can cast shadows. All lights live in one readonly SSBO
+## (storage buffer, std430, dynamic count) and one shader
+## loop; up to 4 shadow-casting lights share a 2x2 shadow
+## atlas. Lambert diffuse plus a little Blinn specular,
+## material diffuse texture respected. No PBR, no normal
+## maps, no omni (point) shadows, no deferred pass. Simple
 ## light, simple to use, correct on Android first.
 ##
 ## Usage (the whole API):
@@ -19,13 +20,16 @@
 ## InitWindow(1280, 720, "lights")
 ## InitLights()                       # once, after InitWindow
 ## SetAmbientLight(WHITE, 0.25)
-## SetSunLight(vec3(-0.45, -1, -0.3), WHITE, 1.0)  # direction it shines
-## let lamp = AddPointLight(vec3(3, 2, 0), ORANGE, 1.5, 12)
+## let sun = AddLight(SunLight(vec3(-0.45, -1, -0.3), WHITE, 1.0))
+## let lamp = AddLight(PointLight(vec3(3, 2, 0), ORANGE, 1.5, 12))
+## let moon = AddLight(Light(kind: lkDirectional,
+##   direction: vec3(0.3, -1, 0.2), color: SKYBLUE,
+##   intensity: 0.3, shadows: false))
 ## while not WindowShouldClose():
-##   SetPointLight(lamp, vec3(3, 2, 0), ORANGE, 1.5, 12) # move it
+##   SetLight(lamp, PointLight(vec3(3, 2, 0), ORANGE, 1.5, 12))
 ##   BeginDrawing()
 ##   ClearBackground(SKYBLUE)
-##   DrawWithLights(camera):          # shadow pass + lit pass
+##   DrawWithLights(camera):          # shadow passes + lit pass
 ##     DrawModel(ground, vec3(0, 0, 0), 1, WHITE)
 ##     DrawModel(cube, vec3(0, 1, 0), 1, RED)
 ##   EndDrawing()
@@ -33,16 +37,34 @@
 ## CloseWindow()
 ## ```
 ##
-## DrawWithLights draws its body twice (once from the sun into the
-## shadow map, once lit from your camera), so keep the body to
-## drawing calls: DrawModel / DrawMesh / DrawMeshInstanced and
-## the immediate 3D primitives (DrawCube, DrawPlane, ...),
-## which carry face normals and light/shadow like meshes. It
-## replaces BeginMode3D/EndMode3D for that block. Draw anything
-## unlit (sky, light orbs, HUD) outside the block as usual.
+## The presets PointLight / SpotLight / SunLight build a
+## `Light` in one line; the full object is there when you want
+## control (e.g. a spot with shadows:
+## `SpotLight(pos, dir, WHITE, 2, 30, 18, 28, shadows = true)`).
+## This unified API is the only lights API: there are no
+## separate sun / point / spot command families. Full
+## documentation: LIGHTS.md in the repository root.
 ##
-## Android first — SwiftShader (desktop) vs Mali-G68 (Galaxy A17)
-## differences this module is built around:
+## DrawWithLights draws its body once per shadow-casting
+## light (into that light's atlas quadrant) plus once lit
+## from your camera, so keep the body to drawing calls:
+## DrawModel / DrawMesh / DrawMeshInstanced and the immediate
+## 3D primitives (DrawCube, DrawPlane, ...), which carry face
+## normals and light/shadow like meshes. It replaces
+## BeginMode3D/EndMode3D for that block. Draw anything unlit
+## (sky, light orbs, HUD) outside the block as usual.
+##
+## Shadows: at most MaxShadowLights (4) lights cast shadows
+## at once, in registration order; extra shadow lights still
+## shine, they just cast none (logged once). Directional
+## shadows are orthographic over the SetShadowArea box; spot
+## shadows are perspective from the light position. Point
+## lights never cast (omni shadows are 6 passes; not worth it
+## on a phone). Each shadow light costs one extra draw of
+## the body, so shadow count is the main cost knob.
+##
+## Android first — SwiftShader (desktop) vs Mali-G68 (Galaxy
+## A17) differences this module is built around:
 ##
 ## - Precision, selective: SwiftShader always computes fp32,
 ##   so precision bugs are invisible on desktop. On Mali,
@@ -50,89 +72,92 @@
 ##   breaks world positions, shadow matrices and depth bias
 ##   (banding, swimming shadows, acne) while being fine for
 ##   bounded values. So world position and shadow clip stay
-##   highp, and color/uv/normal/light accumulation are mediump
-##   (roughly double ALU and interpolation throughput on Mali).
-##   Nothing unbounded can silently drop to fp16.
+##   highp, and color/uv/normal/light accumulation are
+##   mediump (roughly double ALU and interpolation throughput
+##   on Mali). Nothing unbounded can silently drop to fp16.
 ## - No runtime shader compilation on the device and no glslc
 ##   needed to build a game: every shader is precompiled
 ##   SPIR-V embedded as escaped strings (sources in
 ##   shaders/lights_*.{vert,frag}, regenerated by
-##   tools/build_lights_shaders.sh without optimization flags,
-##   so reflection names survive). Regenerating them uses
-##   the glslc bundled in NDK r27c (shaderc v2022.3), the
-##   toolchain rayndl is developed with.
+##   tools/build_lights_shaders.sh without optimization
+##   flags, so reflection names survive). Regenerating them
+##   uses the glslc bundled in NDK r27c (shaderc v2022.3),
+##   the toolchain rayndl is developed with.
 ## - Divergent sampling: shadow taps use textureLod(..., 0);
 ##   implicit derivatives inside divergent control flow broke
-##   shadows on Mali before.
-## - Formats: the shadow map is one R8 render texture (depth
-##   in the red channel; RGBA8 fallback where R8 is not a
-##   color target + sampler) — filterable on Mali, unlike depth
-##   textures with comparison sampling, and a quarter of the
-##   write/read bytes of RGBA8. 8-bit depth is enough because
-##   the ortho near/far range is kept tight around the shadow
-##   area, and a normal offset plus slope bias hide the
-##   quantization. The shadow depth attachment is stored with
-##   DONT_CARE: it is never sampled.
-## - Tile-based GPU: one small shadow target, cleared for real
-##   every frame so SDL_GPU cycles it instead of load/storing a
-##   stale attachment; one shadow pass total, not one per light.
-##   The SSBO upload is queued before the shadow pass and the
-##   backend folds clear-only/empty segments, so a lit frame
-##   is two render passes, not four. Proven-opaque draws in
-##   the shadow/lit passes cull back faces and skip blending,
-##   which keeps the Mali forward pixel kill working.
+##   shadows on Mali before. PCF taps are clamped inside the
+##   light's atlas quadrant so shadows never bleed between
+##   shadow lights.
+## - Formats: the shadow atlas is one R8 render texture
+##   (depth in the red channel; RGBA8 fallback where R8 is
+##   not a color target + sampler) — filterable on Mali,
+##   unlike depth textures with comparison sampling, and a
+##   quarter of the write/read bytes of RGBA8. 8-bit depth is
+##   enough because near/far are kept tight, and a normal
+##   offset plus slope bias hide the quantization. The shadow
+##   depth attachment is stored with DONT_CARE: never sampled.
+## - Tile-based GPU: all shadow quadrants render in ONE pass
+##   over the atlas (viewport + scissor per quadrant), cleared
+##   for real every frame so SDL_GPU cycles it instead of
+##   load/storing a stale attachment. The SSBO upload is
+##   queued before the shadow pass and the backend folds
+##   clear-only/empty segments, so a lit frame is the shadow
+##   pass plus the lit pass and nothing else. Proven-opaque
+##   draws in the shadow/lit passes cull back faces and skip
+##   blending, which keeps the Mali forward pixel kill working.
 ## - Clip/flip: rayndl's projection is Vulkan-style (clip z in
 ##   [0, w]) and render targets sample flipped, so the shadow
-##   lookup flips v. The same SPIR-V runs on desktop and phone,
-##   so what the screenshot shows is what the A17 computes.
-## - Point-light SSBO, done the careful way (the first SSBO
-##   attempt read as zeros on the A17; the causes found and
-##   fixed, in order): SPIR-V 1.0 emits a buffer block as
-##   Uniform storage class + BufferBlock decoration, and
-##   rayndl's reflection only recognised the SPIR-V 1.3+
-##   StorageBuffer class, so SDL_CreateGPUShader was told
-##   zero storage buffers for a shader that declares one
-##   (fixed in customshaders.nim). The upload never
-##   overwrites a buffer a previous frame may still read:
-##   it is queued in the frame's own command buffer, right
-##   before the lit draws, with cycle=true. The buffer is
-##   bound only for the lit pass (fragment set 2, binding 2,
-##   after the two samplers, no gaps) and unbound the moment
-##   the pass ends, so it cannot leak into later scenes
-##   (that leak ate the floor in the tech demo). A missing
-##   bind logs loudly instead of silently reading a zeroed
-##   dummy. No upload at InitLights time: the first upload
-##   rides the first frame like every other.
-## - Limits: two small uniform blocks, two fragment
-##   samplers and one readonly storage buffer, far below
-##   Mali minimums; no optional Vulkan features.
+##   lookup flips v inside its quadrant. The same SPIR-V runs
+##   on desktop and phone, so what the screenshot shows is
+##   what the A17 computes.
+## - Light SSBO, done the careful way (the first SSBO attempt
+##   read as zeros on the A17; the causes found and fixed, in
+##   order): SPIR-V 1.0 emits a buffer block as Uniform
+##   storage class + BufferBlock decoration, and rayndl's
+##   reflection only recognised the SPIR-V 1.3+ StorageBuffer
+##   class, so SDL_CreateGPUShader was told zero storage
+##   buffers for a shader that declares one (fixed in
+##   customshaders.nim). The upload never overwrites a buffer
+##   a previous frame may still read: it is queued in the
+##   frame's own command buffer, right before the lit draws,
+##   with cycle=true. The buffer is bound only for the lit
+##   pass (fragment set 2, binding 2, after the two samplers,
+##   no gaps) and unbound the moment the pass ends, so it
+##   cannot leak into later scenes (that leak ate the floor
+##   in the tech demo). A missing bind logs loudly instead of
+##   silently reading a zeroed dummy. No upload at InitLights
+##   time: the first upload rides the first frame like every
+##   other.
+## - Limits: two small uniform blocks, two fragment samplers
+##   and one readonly storage buffer, far below Mali
+##   minimums; no optional Vulkan features.
 ##
-## Models draw through the persistent static GPU buffers, exactly
-## like the default material. Vulkan (Linux/Android/Windows) runs
-## the embedded SPIR-V; Metal (macOS) runs the same shaders as
-## embedded MSL source (shaders/lights_*.metal, compiled by SDL
-## at runtime), picked by driver in InitLights. The Metal path
-## is not yet verified on a Mac. If the shaders fail to load,
+## Models draw through the persistent static GPU buffers,
+## exactly like the default material. Vulkan
+## (Linux/Android/Windows) runs the embedded SPIR-V; Metal
+## (macOS) runs the same shaders as embedded MSL source
+## (shaders/lights_*.metal, compiled by SDL at runtime),
+## picked by driver in InitLights. The Metal path is not yet
+## verified on a Mac. If the shaders fail to load,
 ## DrawWithLights falls back to plain unlit drawing with a log.
 ##
 ## InitLights() is a plain function: the lit shader is
-## embedded precompiled and point lights live in its SSBO,
-## so the count is dynamic — no macro, no glslc, no capacity
-## to declare, AddPointLight whenever you want as many as
-## you want (GetMaxPointLights() = -1, unlimited; the buffer
-## grows by doubling when needed). The cost is per pixel:
-## every live light is tested by every lit pixel, so add
-## the lights you use and turn far ones off with range <= 0.
-## The shadow map size is the optional argument:
-## InitLights(2048) or InitLights(shadowMapSize = 2048).
+## embedded precompiled and lights live in its SSBO, so the
+## count is dynamic — no macro, no glslc, no capacity to
+## declare, AddLight whenever you want as many as you want
+## (the buffer grows by doubling when needed). The cost is per pixel: every live
+## light is tested by every lit pixel (early-outs make
+## out-of-range lights cheap), so add the lights you use and
+## turn far ones off with range <= 0 or RemoveLight. The
+## shadow map size per light is the optional argument:
+## InitLights(2048) or InitLights(shadowMapSize = 2048)
+## (the atlas is twice that in each dimension).
 ##
-## Tuning, only if you need it: SetShadowsEnabled(false) turns the
-## shadow pass off, SetShadowArea(halfExtent, center) sizes the
-## orthographic shadow box around a center point (default 16 m
-## around the origin; smaller area = sharper shadows), and
-## InitLights(shadowSize) picks the shadow map
-## resolution (default 1024). GetSunPosition(distance) returns where the sun
-## "is", for drawing a visible orb.
+## Tuning, only if you need it: SetShadowsEnabled(false)
+## turns all shadow passes off, SetShadowArea(halfExtent,
+## center) sizes the orthographic shadow box around a center
+## point (default 16 m around the origin; smaller area =
+## sharper shadows).
 
 import std/[math, tables]
 import sdl3 except Color, GamepadButton, GamepadAxis, Texture,
@@ -144,52 +169,97 @@ import ./textures
 import ./window
 import ./camera3d
 import ./lightsshaders
-import ./backend # blendMode / scissorStack save-restore
+import ./backend # blendMode / scissorStack / viewport override
 
-const PointLightBinding = 2
-  ## GLSL layout(binding) of the point-light SSBO: fragment
-  ## set 2 is samplers first (texture0 = 0, shadowMap = 1),
-  ## then storage buffers, no gaps (SDL_GPU convention).
+const LightBinding = 2
+  ## GLSL layout(binding) of the light SSBO: fragment set 2
+  ## is samplers first (texture0 = 0, shadowMap = 1), then
+  ## storage buffers, no gaps (SDL_GPU convention).
+const MaxShadowLights* = 4
+  ## How many lights can cast shadows at once (2x2 atlas).
 
-type PointLight = object
-  position: Vector3
-  color: Color
-  intensity: float32
-  range: float32
+type LightKind* = enum
+  lkPoint       ## position + range, shines everywhere
+  lkSpot        ## position + range + cone along direction
+  lkDirectional ## direction only, no attenuation (a "sun")
+
+type Light* = object
+  ## One unified light. Build with PointLight / SpotLight /
+  ## SunLight presets, or fill the fields directly.
+  kind*: LightKind
+  position*: Vector3   ## point/spot position
+  direction*: Vector3  ## way it shines (spot/directional)
+  color*: Color
+  intensity*: float32
+  range*: float32      ## point/spot reach; <= 0 turns it off
+  innerAngleDeg*: float32 ## spot cone full-brightness half-angle
+  outerAngleDeg*: float32 ## spot cone zero half-angle
+  shadows*: bool       ## cast shadows (spot/directional only)
+
+proc PointLight*(position: Vector3, color: Color,
+                 intensity: float32, range: float32): Light =
+  ## Preset: point light (no shadows; omni shadows are not
+  ## supported, they cost 6 passes).
+  Light(kind: lkPoint, position: position, color: color,
+        intensity: intensity, range: range)
+
+proc SpotLight*(position: Vector3, direction: Vector3,
+                color: Color, intensity: float32,
+                range: float32, innerAngleDeg: float32,
+                outerAngleDeg: float32,
+                shadows: bool = false): Light =
+  ## Preset: spot light (cone). `direction` is the way it
+  ## shines; full brightness inside `innerAngleDeg`
+  ## (half-angle), smooth falloff to zero at `outerAngleDeg`.
+  Light(kind: lkSpot, position: position,
+        direction: if direction.length > 1e-6:
+                     normalize(direction) else: vec3(0, -1, 0),
+        color: color, intensity: intensity, range: range,
+        innerAngleDeg: innerAngleDeg,
+        outerAngleDeg: outerAngleDeg, shadows: shadows)
+
+proc SunLight*(direction: Vector3, color: Color,
+               intensity: float32,
+               shadows: bool = true): Light =
+  ## Preset: directional light (a "sun"). `direction` is the
+  ## way it shines, e.g. vec3(-0.45, -1, -0.3) shines down
+  ## and toward -x/-z. Shadows on by default.
+  Light(kind: lkDirectional,
+        direction: if direction.length > 1e-6:
+                     normalize(direction) else: vec3(0, -1, 0),
+        color: color, intensity: intensity, shadows: shadows)
 
 var
   ready = false
   litShader: Shader
   depthShader: Shader
-  shadowTarget: RenderTexture2D
+  shadowTarget: RenderTexture2D # 2x2 atlas, shadowSize per slot
   shadowSize = 1024
   shadowsEnabled = true
   shadowArea = 16.0'f32      # half extent of the ortho shadow box
   shadowCenter = vec3(0, 0, 0)
   ambientColor = WHITE
   ambientIntensity = 0.25'f32
-  sunDirection = normalize(vec3(-0.45, -1, -0.3)) # way it shines
-  sunColor = WHITE
-  sunIntensity = 1.0'f32
-  pointLights: seq[PointLight] # dynamic count, SSBO-backed
-  lightBuffer: GPUBuffer       # the SSBO (nil until InitLights)
-  lightCapacity = 0            # lights the SSBO can hold
+  lights: seq[Light]         # unified list, SSBO-backed
+  removed: seq[bool]         # tombstones: indices stay stable
+  lightBuffer: GPUBuffer     # the SSBO (nil until InitLights)
+  lightCapacity = 0          # lights the SSBO can hold
   retiredBuffers: seq[GPUBuffer] # grown-out SSBOs, freed on close
   ssboErrorLogged = false
+  shadowLimitLogged = false
   savedStorageBinding: pointer # binding 2 before the lit pass
   hadStorageBinding = false
+  # Shadow slots for this frame: light index per slot, and
+  # slot per light index (-1 = no shadow). Recomputed by
+  # assignShadowSlots before upload/passes.
+  slotLights: seq[int]
+  lightSlots: seq[int]
   # Cached uniform locations (resolved once in InitLights).
-  locAmbient, locSunDir, locSunColor, locViewPos: int
-  locPointLightParams, locShadowParams: int
-  locLightViewProj, locShadowOffset: int
+  locAmbient, locViewPos, locLightParams, locShadowParams: int
 
 proc toVec4(c: Color, intensity: float32): Vector4 =
   vec4(c.r.float32 / 255 * intensity, c.g.float32 / 255 * intensity,
        c.b.float32 / 255 * intensity, 1)
-
-proc matFromArray(a: array[16, float32]): Matrix =
-  ## Column-major array -> raylib Matrix (same memory layout).
-  copyMem(addr result, unsafeAddr a[0], 64)
 
 proc mulMat(a, b: array[16, float32]): array[16, float32] =
   for col in 0 ..< 4:
@@ -198,51 +268,139 @@ proc mulMat(a, b: array[16, float32]): array[16, float32] =
       for k in 0 ..< 4: s += a[k * 4 + row] * b[col * 4 + k]
       result[col * 4 + row] = s
 
-proc sunUp(): Vector3 =
-  if abs(sunDirection.y) > 0.9: vec3(0, 0, -1) else: vec3(0, 1, 0)
+proc lightUp(dir: Vector3): Vector3 =
+  if abs(dir.y) > 0.9: vec3(0, 0, -1) else: vec3(0, 1, 0)
 
 proc shadowDistance(): float32 = shadowArea * 1.5'f32
 
-proc lightViewProj(): array[16, float32] =
-  ## Orthographic sun view-projection in rayndl's clip convention
-  ## (Vulkan-style, clip z in [0, w]; same shape as backend's
-  ## projMatrix for an orthographic camera).
-  let eye = shadowCenter - sunDirection * shadowDistance()
-  let f = sunDirection # forward: the way the light shines
-  let r = normalize(cross(f, sunUp()))
+proc viewMat(eye, target, up: Vector3): array[16, float32] =
+  ## Right-handed LookAt, same shape as backend viewMatrix.
+  let f = normalize(target - eye)
+  var r = cross(f, up)
+  if r.length < 1e-6: r = vec3(1, 0, 0) else: r = normalize(r)
   let u = cross(r, f)
-  var view: array[16, float32]
-  view[0] = r.x; view[4] = r.y; view[8] = r.z
-  view[12] = -dot(r, eye)
-  view[1] = u.x; view[5] = u.y; view[9] = u.z
-  view[13] = -dot(u, eye)
-  view[2] = -f.x; view[6] = -f.y; view[10] = -f.z
-  view[14] = dot(f, eye)
-  view[15] = 1
-  let near = shadowArea * 0.25'f32
-  let far = shadowArea * 2.75'f32
+  result[0] = r.x; result[4] = r.y; result[8] = r.z
+  result[12] = -dot(r, eye)
+  result[1] = u.x; result[5] = u.y; result[9] = u.z
+  result[13] = -dot(u, eye)
+  result[2] = -f.x; result[6] = -f.y; result[10] = -f.z
+  result[14] = dot(f, eye)
+  result[15] = 1
+
+proc shadowCamera(lt: Light): Camera3D =
+  ## Camera the shadow pass draws from for this light.
+  if lt.kind == lkDirectional:
+    let eye = shadowCenter - lt.direction * shadowDistance()
+    Camera3D(position: eye, target: shadowCenter,
+             up: lightUp(lt.direction), fovy: shadowArea * 2,
+             projection: CAMERA_ORTHOGRAPHIC.ord)
+  else: # spot: perspective cone from the light position
+    Camera3D(position: lt.position,
+             target: lt.position + lt.direction,
+             up: lightUp(lt.direction),
+             fovy: clamp(lt.outerAngleDeg * 2, 2.0'f32, 178.0'f32),
+             projection: CAMERA_PERSPECTIVE.ord)
+
+proc shadowClipPlanes(lt: Light): tuple[near, far: float32] =
+  if lt.kind == lkDirectional:
+    (shadowArea * 0.25'f32, shadowArea * 2.75'f32)
+  else:
+    (0.1'f32, max(lt.range, 1.0'f32))
+
+proc shadowViewProj(lt: Light): array[16, float32] =
+  ## Shadow view-projection in rayndl's clip convention
+  ## (Vulkan-style, clip z in [0, w]; same shapes as backend's
+  ## projMatrix, aspect 1 for a square atlas quadrant).
+  let cam = shadowCamera(lt)
+  let (near, far) = shadowClipPlanes(lt)
   var proj: array[16, float32]
-  proj[0] = 1.0'f32 / shadowArea
-  proj[5] = 1.0'f32 / shadowArea
-  proj[10] = -1.0'f32 / (far - near)
-  proj[14] = -near / (far - near)
-  proj[15] = 1
-  mulMat(proj, view)
+  if lt.kind == lkDirectional:
+    proj[0] = 1.0'f32 / shadowArea
+    proj[5] = 1.0'f32 / shadowArea
+    proj[10] = -1.0'f32 / (far - near)
+    proj[14] = -near / (far - near)
+    proj[15] = 1
+  else:
+    let f = 1.0'f32 / tan(cam.fovy * DEG2RAD / 2)
+    proj[0] = f
+    proj[5] = f
+    proj[10] = far / (near - far)
+    proj[11] = -1
+    proj[14] = near * far / (near - far)
+  mulMat(proj, viewMat(cam.position, cam.target, cam.up))
 
-proc GetMaxPointLights*(): int =
-  ## Maximum point lights: -1, unlimited (dynamic SSBO).
-  -1
+proc assignShadowSlots() =
+  ## Pick this frame's shadow-casting lights: first
+  ## MaxShadowLights with shadows = true (directional/spot),
+  ## in registration order. The rest still shine.
+  slotLights.setLen(0)
+  lightSlots.setLen(lights.len)
+  for i in 0 ..< lights.len: lightSlots[i] = -1
+  if not shadowsEnabled: return
+  for i, lt in lights:
+    if removed[i] or not lt.shadows: continue
+    if lt.kind == lkPoint:
+      if not shadowLimitLogged:
+        shadowLimitLogged = true
+        TraceLog(LOG_WARNING, "lights: point lights cannot " &
+          "cast shadows (omni = 6 passes); ignoring shadows " &
+          "on point light " & $i)
+      continue
+    if lt.kind != lkDirectional and lt.range <= 0: continue
+    if slotLights.len >= MaxShadowLights:
+      if not shadowLimitLogged:
+        shadowLimitLogged = true
+        TraceLog(LOG_WARNING, "lights: more than " &
+          $MaxShadowLights & " shadow-casting lights; extra " &
+          "lights shine without shadows")
+      continue
+    lightSlots[i] = slotLights.len
+    slotLights.add i
 
-proc GetPointLightCount*(): int =
-  ## How many point lights are currently registered.
-  pointLights.len
+# ------------------------------------------------------------ API
+
+proc GetLightCount*(): int =
+  ## How many lights are currently registered (all kinds).
+  for r in removed:
+    if not r: inc result
+
+proc AddLight*(light: Light): int =
+  ## Add a unified light. Returns its index for SetLight /
+  ## RemoveLight. No cap: the SSBO grows as needed. Every
+  ## live light costs per pixel, so add the ones you use.
+  var lt = light
+  if lt.direction.length > 1e-6:
+    lt.direction = normalize(lt.direction)
+  lights.add lt
+  removed.add false
+  lights.len - 1
+
+proc SetLight*(index: int, light: Light) =
+  ## Replace a light added with AddLight (move, recolor,
+  ## change kind, toggle shadows...). Revives a removed index.
+  if index >= 0 and index < lights.len:
+    var lt = light
+    if lt.direction.length > 1e-6:
+      lt.direction = normalize(lt.direction)
+    lights[index] = lt
+    removed[index] = false
+
+proc RemoveLight*(index: int) =
+  ## Remove a light. Other indices stay valid.
+  if index >= 0 and index < lights.len:
+    removed[index] = true
+
+proc ClearLights*() =
+  ## Remove all lights.
+  lights.setLen(0)
+  removed.setLen(0)
 
 proc InitLights*(shadowMapSize: int = 1024) =
   ## Set up the lights module. Call once after InitWindow.
-  ## AddPointLight as many as you want, whenever you want;
-  ## no capacity is declared anywhere (dynamic SSBO).
-  ## `shadowMapSize` is the square shadow map resolution
-  ## (default 1024).
+  ## AddLight as many as you want, whenever you want; no
+  ## capacity is declared anywhere (dynamic SSBO).
+  ## `shadowMapSize` is the square shadow map resolution per
+  ## shadow light (default 1024; the atlas is 2x that).
   if ready: return
   shadowSize = clamp(shadowMapSize, 128, 4096)
   # Same shaders, two embedded forms: precompiled SPIR-V for
@@ -270,30 +428,26 @@ proc InitLights*(shadowMapSize: int = 1024) =
     depthShader,
     if metal: lightsDepthInstancedVertMsl
     else: lightsDepthInstancedVertSpirv, instanced = true)
-  shadowTarget = loadShadowRenderTexture(shadowSize, shadowSize)
+  shadowTarget = loadShadowRenderTexture(shadowSize * 2,
+                                         shadowSize * 2)
   SetTextureFilter(shadowTarget.texture, TEXTURE_FILTER_BILINEAR)
   SetTextureWrap(shadowTarget.texture, TEXTURE_WRAP_CLAMP)
   SetShaderValueTexture(litShader,
     GetShaderLocation(litShader, "shadowMap"), shadowTarget.texture)
   locAmbient = GetShaderLocation(litShader, "ambient")
-  locSunDir = GetShaderLocation(litShader, "sunDir")
-  locSunColor = GetShaderLocation(litShader, "sunColor")
   locViewPos = GetShaderLocation(litShader, "viewPos")
-  locPointLightParams = GetShaderLocation(litShader,
-                                          "pointLightParams")
+  locLightParams = GetShaderLocation(litShader, "lightParams")
   locShadowParams = GetShaderLocation(litShader, "shadowParams")
-  locLightViewProj = GetShaderLocation(litShader, "lightViewProj")
-  locShadowOffset = GetShaderLocation(litShader, "shadowOffset")
-  # The point-light SSBO: created now, first uploaded inside
-  # the first frame (no init-time upload/submit combo).
+  # The light SSBO: created now, first uploaded inside the
+  # first frame (no init-time upload/submit combo).
   lightCapacity = 64
   var bufInfo = GPUBufferCreateInfo(
     usage: GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ.uint32,
-    size: (lightCapacity * 32).uint32)
+    size: (lightCapacity * 128).uint32)
   lightBuffer = createGPUBuffer(device, addr bufInfo)
   if lightBuffer == nil:
-    TraceLog(LOG_ERROR, "InitLights: point-light SSBO creation " &
-      "failed: " & $getError() & "; point lights will not show")
+    TraceLog(LOG_ERROR, "InitLights: light SSBO creation " &
+      "failed: " & $getError() & "; lights will not show")
     ssboErrorLogged = true
   ready = true
 
@@ -308,7 +462,8 @@ proc CloseLights*() =
   UnloadRenderTexture(shadowTarget)
   UnloadShader(litShader)
   UnloadShader(depthShader)
-  pointLights.setLen(0)
+  lights.setLen(0)
+  removed.setLen(0)
   ready = false
 
 proc SetAmbientLight*(color: Color, intensity: float32) =
@@ -316,60 +471,25 @@ proc SetAmbientLight*(color: Color, intensity: float32) =
   ambientColor = color
   ambientIntensity = intensity
 
-proc SetSunLight*(direction: Vector3, color: Color,
-                  intensity: float32) =
-  ## The directional sun. `direction` is the way the light shines
-  ## (from the sun toward the scene), e.g. vec3(-0.45, -1, -0.3)
-  ## shines down and toward -x/-z. Shadows come from this light.
-  if direction.length > 1e-6:
-    sunDirection = normalize(direction)
-  sunColor = color
-  sunIntensity = intensity
-
-proc GetSunPosition*(distance: float32 = 30): Vector3 =
-  ## Where the sun "is" for drawing a visible orb: opposite the
-  ## shine direction, `distance` from the shadow center.
-  shadowCenter - sunDirection * distance
-
-proc AddPointLight*(position: Vector3, color: Color,
-                    intensity: float32, range: float32): int =
-  ## Add a point light (no shadows). Returns its index for
-  ## SetPointLight. No cap: the SSBO grows as needed. Every
-  ## live light costs per pixel, so add the ones you use.
-  pointLights.add PointLight(position: position, color: color,
-                             intensity: intensity, range: range)
-  pointLights.len - 1
-
-proc SetPointLight*(index: int, position: Vector3, color: Color,
-                    intensity: float32, range: float32) =
-  ## Move/recolor a point light added with AddPointLight.
-  ## range <= 0 turns it off.
-  if index >= 0 and index < pointLights.len:
-    pointLights[index] = PointLight(position: position, color: color,
-                                    intensity: intensity, range: range)
-
-proc ClearPointLights*() =
-  ## Remove all point lights.
-  pointLights.setLen(0)
-
 proc SetShadowsEnabled*(enabled: bool) =
-  ## Turn the sun's shadow pass on/off (default: on).
+  ## Turn all shadow passes on/off (default: on).
   shadowsEnabled = enabled
 
 proc SetShadowArea*(halfExtent: float32,
                     center: Vector3 = vec3(0, 0, 0)) =
-  ## Size the orthographic shadow box: it covers `halfExtent`
-  ## meters to each side of `center`. Smaller = sharper shadows.
+  ## Size the orthographic shadow box for directional
+  ## lights: it covers `halfExtent` meters to each side of
+  ## `center`. Smaller = sharper shadows.
   shadowArea = max(halfExtent, 0.5'f32)
   shadowCenter = center
 
 # ---------------------------------------------------------- passes
-# Internal helpers for the DrawWithLights template (exported only
-# so the template can expand in user code).
+# Internal helpers for the DrawWithLights template (exported
+# only so the template can expand in user code).
 
-proc lightsShadowPassActive*(): bool =
+proc lightsShadowSlotCount*(): int =
   ## Internal: DrawWithLights helper.
-  ready and shadowsEnabled
+  if ready: slotLights.len else: 0
 
 var savedNear, savedFar: float64
 var savedBlendMode: int
@@ -386,41 +506,56 @@ proc lightsRestoreState*() =
   ## Internal: DrawWithLights helper.
   blendMode = savedBlendMode
   scissorStack = savedScissorStack
+  viewportOverrideOn = false
 
 var uploadDoneForLitPass = false
-proc uploadPointLights() # forward (below)
+proc uploadLights() # forward (below)
 
-proc lightsUploadPointLights*() =
-  ## Internal: DrawWithLights helper. Queues the SSBO upload
-  ## before the shadow pass, so no copy pass breaks the lit
-  ## render pass (uploading between shadow and lit used to
-  ## split the screen into extra load/store passes).
+proc lightsUploadLights*() =
+  ## Internal: DrawWithLights helper. Assigns shadow slots and
+  ## queues the SSBO upload before the shadow pass, so no
+  ## copy pass breaks the lit render pass (uploading between
+  ## shadow and lit used to split the screen into extra
+  ## load/store passes).
   if ready:
-    uploadPointLights()
+    assignShadowSlots()
+    uploadLights()
     uploadDoneForLitPass = true
 
-proc lightsBeginShadowPass*() =
-  ## Internal: DrawWithLights helper.
+proc lightsBeginShadowAtlas*() =
+  ## Internal: DrawWithLights helper. One pass over the whole
+  ## 2x2 atlas; each slot then draws the body into its
+  ## quadrant (viewport + scissor).
   lightsOpaquePass = true
   savedNear = rlGetCullDistanceNear()
   savedFar = rlGetCullDistanceFar()
-  let eye = shadowCenter - sunDirection * shadowDistance()
-  let cam = Camera3D(position: eye, target: shadowCenter,
-                     up: sunUp(), fovy: shadowArea * 2,
-                     projection: CAMERA_ORTHOGRAPHIC.ord)
   BeginTextureMode(shadowTarget)
   markCurSegmentDepthDontCare() # shadow depth is never sampled
   ClearBackground(WHITE) # far depth = 1 everywhere; also cycles
-  rlSetClipPlanes((shadowArea * 0.25'f32).float64,
-                  (shadowArea * 2.75'f32).float64)
-  BeginMode3D(cam)
   BeginShaderMode(depthShader)
 
-proc lightsEndShadowPass*() =
+proc lightsBeginShadowSlot*(slot: int) =
+  ## Internal: DrawWithLights helper.
+  let lt = lights[slotLights[slot]]
+  let qx = (slot mod 2) * shadowSize
+  let qy = (slot div 2) * shadowSize
+  viewportOverride = [qx, qy, shadowSize, shadowSize]
+  viewportOverrideOn = true
+  scissorStack.add [qx, qy, shadowSize, shadowSize]
+  let (near, far) = shadowClipPlanes(lt)
+  rlSetClipPlanes(near.float64, far.float64)
+  BeginMode3D(shadowCamera(lt))
+
+proc lightsEndShadowSlot*() =
+  ## Internal: DrawWithLights helper.
+  EndMode3D()
+  if scissorStack.len > 0: scissorStack.setLen(scissorStack.len - 1)
+  viewportOverrideOn = false
+
+proc lightsEndShadowAtlas*() =
   ## Internal: DrawWithLights helper.
   lightsOpaquePass = false
   EndShaderMode()
-  EndMode3D()
   rlSetClipPlanes(savedNear, savedFar)
   EndTextureMode()
 
@@ -428,25 +563,26 @@ proc ensureLightCapacity() =
   ## Grow the SSBO (doubling) when the live count passes its
   ## capacity. The old buffer is retired, not released: a
   ## previous frame may still be reading it on the GPU.
-  if pointLights.len <= lightCapacity and lightBuffer != nil:
+  let total = lights.len
+  if total <= lightCapacity and lightBuffer != nil:
     return
   var cap = max(lightCapacity, 64)
-  while cap < pointLights.len: cap *= 2
+  while cap < total: cap *= 2
   var bufInfo = GPUBufferCreateInfo(
     usage: GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ.uint32,
-    size: (cap * 32).uint32)
+    size: (cap * 128).uint32)
   let buf = createGPUBuffer(device, addr bufInfo)
   if buf == nil:
     if not ssboErrorLogged:
       ssboErrorLogged = true
-      TraceLog(LOG_ERROR, "lights: point-light SSBO grow to " &
+      TraceLog(LOG_ERROR, "lights: light SSBO grow to " &
         $cap & " failed: " & $getError())
     return
   if lightBuffer != nil: retiredBuffers.add lightBuffer
   lightBuffer = buf
   lightCapacity = cap
 
-proc uploadPointLights() =
+proc uploadLights() =
   ## Queue the SSBO upload in this frame's command buffer,
   ## right before the lit draws are recorded, with
   ## cycle=true: SDL gives the buffer fresh backing instead
@@ -458,20 +594,49 @@ proc uploadPointLights() =
   if lightBuffer == nil:
     if not ssboErrorLogged:
       ssboErrorLogged = true
-      TraceLog(LOG_ERROR, "lights: no point-light SSBO; " &
-        "point lights will not show")
+      TraceLog(LOG_ERROR, "lights: no light SSBO; " &
+        "lights will not show")
     return
-  # std430 layout: per light vec4 pos (xyz, range) + vec4
-  # color (rgb * intensity, 1/range) = 32 bytes, no padding.
-  # 1/range is precomputed so the fragment shader never divides.
-  var data = newSeq[array[8, float32]](max(pointLights.len, 1))
-  for i, p in pointLights:
-    let c = toVec4(p.color, p.intensity)
-    data[i] = [p.position.x, p.position.y, p.position.z, p.range,
-               c.x, c.y, c.z,
-               if p.range > 0: 1.0'f32 / p.range else: 0.0'f32]
+  # std430 layout, 128 bytes per light, no padding: vec4 pos
+  # (xyz, range) + vec4 color (rgb * intensity, 1/range) +
+  # vec4 dir (xyz shine direction, cos(outer angle)) + vec4
+  # params (cos(inner), 1/(cosInner-cosOuter), kind, shadow
+  # slot or -1) + shadow view-projection columns. 1/range,
+  # cone cosines and shadow matrices are precomputed so the
+  # fragment shader never divides and rejected lights cost
+  # one or two vec4 reads (field-by-field, never a struct
+  # copy). Removed lights upload as range 0 / kind point:
+  # the early-out rejects them for one vec4 read.
+  var data = newSeq[array[32, float32]](max(lights.len, 1))
+  for i, lt in lights:
+    if removed[i]:
+      data[i] = default(array[32, float32])
+      data[i][15] = -1
+      continue
+    let c = toVec4(lt.color, lt.intensity)
+    let outer = clamp(lt.outerAngleDeg, 0.1'f32, 179.0'f32)
+    let inner = clamp(lt.innerAngleDeg, 0.0'f32, outer)
+    let cosOuter = cos(outer * PI.float32 / 180.0'f32)
+    let cosInner = cos(inner * PI.float32 / 180.0'f32)
+    let invDiff = 1.0'f32 / max(cosInner - cosOuter, 1e-4'f32)
+    let slot = if i < lightSlots.len: lightSlots[i] else: -1
+    var row: array[32, float32]
+    row[0] = lt.position.x; row[1] = lt.position.y
+    row[2] = lt.position.z
+    row[3] = if lt.kind == lkDirectional: 0.0'f32 else: lt.range
+    row[4] = c.x; row[5] = c.y; row[6] = c.z
+    row[7] = if lt.range > 0: 1.0'f32 / lt.range else: 0.0'f32
+    row[8] = lt.direction.x; row[9] = lt.direction.y
+    row[10] = lt.direction.z; row[11] = cosOuter
+    row[12] = cosInner; row[13] = invDiff
+    row[14] = lt.kind.ord.float32
+    row[15] = slot.float32
+    if slot >= 0:
+      let m = shadowViewProj(lt)
+      for k in 0 ..< 16: row[16 + k] = m[k]
+    data[i] = row
   let buf = lightBuffer
-  let bytes = data.len * 32
+  let bytes = data.len * 128
   proc doUpload(cmdBuf: GPUCommandBuffer) =
     var tbInfo = GPUTransferBufferCreateInfo(
       usage: GPU_TRANSFERBUFFERUSAGE_UPLOAD, size: bytes.uint32)
@@ -511,72 +676,69 @@ proc lightsBeginLitPass*(camera: Camera3D) =
   if not ready:
     BeginMode3D(camera)
     return
-  let toSun = sunDirection * -1.0'f32
   SetShaderValue(litShader, locAmbient,
                  toVec4(ambientColor, ambientIntensity))
-  SetShaderValue(litShader, locSunDir,
-                 vec4(toSun.x, toSun.y, toSun.z,
-                      if shadowsEnabled: 1.0'f32 else: 0.0'f32))
-  SetShaderValue(litShader, locSunColor,
-                 toVec4(sunColor, sunIntensity))
   SetShaderValue(litShader, locViewPos,
                  vec4(camera.position.x, camera.position.y,
                       camera.position.z, 1))
   if uploadDoneForLitPass:
     uploadDoneForLitPass = false
   else:
-    uploadPointLights()
+    assignShadowSlots()
+    uploadLights()
   lightsOpaquePass = true
   # Bind the SSBO for this pass only; lightsEndLitPass
   # restores whatever binding 2 held before (usually none),
   # so the buffer cannot leak into later scenes/draws.
-  hadStorageBinding = PointLightBinding in boundStorageBuffers
+  hadStorageBinding = LightBinding in boundStorageBuffers
   savedStorageBinding =
-    boundStorageBuffers.getOrDefault(PointLightBinding)
+    boundStorageBuffers.getOrDefault(LightBinding)
   if lightBuffer != nil:
-    boundStorageBuffers[PointLightBinding] =
+    boundStorageBuffers[LightBinding] =
       cast[pointer](lightBuffer)
   else:
-    boundStorageBuffers.del(PointLightBinding)
-  SetShaderValue(litShader, locPointLightParams,
-                 vec4(pointLights.len.float32, 0, 0, 0))
-  SetShaderValue(litShader, locShadowParams,
-                 vec4(1.0'f32 / shadowSize.float32, 0.004'f32, 0, 0))
-  SetShaderValueMatrix(litShader, locLightViewProj,
-                       matFromArray(lightViewProj()))
+    boundStorageBuffers.del(LightBinding)
   # Normal offset: about two shadow texels in world units.
-  SetShaderValue(litShader, locShadowOffset,
-                 vec4(shadowArea * 4.0'f32 / shadowSize.float32,
-                      0, 0, 0))
+  SetShaderValue(litShader, locLightParams,
+                 vec4(lights.len.float32,
+                      shadowArea * 4.0'f32 / shadowSize.float32,
+                      0, 0))
+  SetShaderValue(litShader, locShadowParams,
+                 vec4(1.0'f32 / (shadowSize * 2).float32,
+                      0.004'f32, 0, 0))
   BeginMode3D(camera)
   BeginShaderMode(litShader)
 
 proc lightsEndLitPass*() =
   ## Internal: DrawWithLights helper. Ends the lit pass and
-  ## unbinds the point-light SSBO (recorded draws already
-  ## captured the buffer pointer, so this only affects what
-  ## comes after: later scenes must not inherit binding 2).
+  ## unbinds the light SSBO (recorded draws already captured
+  ## the buffer pointer, so this only affects what comes
+  ## after: later scenes must not inherit binding 2).
   lightsOpaquePass = false
   if ready:
     EndShaderMode()
     if hadStorageBinding:
-      boundStorageBuffers[PointLightBinding] = savedStorageBinding
+      boundStorageBuffers[LightBinding] = savedStorageBinding
     else:
-      boundStorageBuffers.del(PointLightBinding)
+      boundStorageBuffers.del(LightBinding)
   EndMode3D()
 
 template DrawWithLights*(camera: Camera3D, body: untyped) =
-  ## Draw a lit scene: runs `body` once from the sun into the
-  ## shadow map (when shadows are on) and once lit from `camera`.
-  ## Put only drawing calls (DrawModel/DrawMesh/
-  ## DrawMeshInstanced) in the body; it replaces
+  ## Draw a lit scene: runs `body` once per shadow-casting
+  ## light (into its shadow atlas quadrant, max
+  ## MaxShadowLights) and once lit from `camera`. Put only
+  ## drawing calls (DrawModel/DrawMesh/DrawMeshInstanced and
+  ## immediate primitives) in the body; it replaces
   ## BeginMode3D/EndMode3D for this block.
   lightsSaveState()
-  lightsUploadPointLights()
-  if lightsShadowPassActive():
-    lightsBeginShadowPass()
-    body
-    lightsEndShadowPass()
+  lightsUploadLights()
+  if lightsShadowSlotCount() > 0:
+    lightsBeginShadowAtlas()
+    for slot in 0 ..< lightsShadowSlotCount():
+      lightsBeginShadowSlot(slot)
+      body
+      lightsEndShadowSlot()
+    lightsEndShadowAtlas()
   lightsBeginLitPass(camera)
   body
   lightsEndLitPass()

@@ -362,7 +362,7 @@ also importable individually as `rayndl/<module>`.
 | `reasings` | complete reasings easing functions (`Ease*`, Robert Penner equations) |
 | `mobile` | rayndl extension (not raylib API): virtual keyboard on demand, accelerometer/gyroscope, orientation, battery, safe area, keep-screen-awake, vibration — see the mobile section below |
 | `debugoverlay` | rayndl extension: one-call performance debug panel (`DrawDebugOverlay`) — frame-time history graph, CPU record/submit time, draw calls, triangles, uploads, live GPU resources; see the debug overlay section below |
-| `lights` | rayndl extension: **simplified** light and shadow implementation — ambient, one shadowed directional sun, dynamic point lights in an SSBO; see the lights section below |
+| `lights` | rayndl extension: **simplified** light and shadow implementation — ambient, one unified light type (point/spot/directional) in an SSBO, up to 4 shadow-casting lights; see the lights section below |
 | `backend` | internal SDL_GPU layer: device, batching, pipelines, frame |
 | `shaders` | embedded shader blobs (generated) |
 
@@ -549,77 +549,31 @@ android/build.sh`.
 ## Lights extension
 
 `lights` is rayndl's own **simplified light and shadow
-implementation**, deliberately small: ambient light, one
-directional "sun" with a shadow map, and point lights without
-shadows. Lambert diffuse plus a little Blinn specular,
-material diffuse texture respected. No PBR, no normal maps, no
-omni shadows, no deferred pass. It does not try to be a full
-lighting system; it is the simple version that works correctly
-on a phone.
-
-Point lights live in a readonly **SSBO** (storage buffer,
-std430, dynamic count), so `InitLights()` takes no count and
-nothing is declared anywhere — add lights at runtime, as many
-as you want, move them with `SetPointLight`, turn one off with
-`range <= 0`. `GetPointLightCount()` reports how many are
-registered; `GetMaxPointLights()` returns -1 (unlimited; the
-buffer grows by doubling). The upload is queued in the frame's
-own command buffer right before the lit draws, with
-`cycle=true` so it never overwrites a buffer a previous frame
-may still read, and the buffer is bound only for the lit pass
-(fragment set 2, binding 2, after the two samplers) and
-unbound right after, so it cannot leak into later scenes. The
-shadow map size is the optional argument: `InitLights(2048)`.
-
-No macro and no build dependency: the lit shader is embedded
-precompiled, so compiling a game that uses `lights` needs no
-glslc anywhere. The cost is per pixel: every live light is
-tested by every lit pixel, so N lights cost N tests per
-pixel — add the lights you use.
+implementation**, deliberately small: ambient light plus
+**one unified light type**. A `Light` behaves as a point
+light, a spot light (cone) or a directional "sun" depending
+on its `kind`, and any directional or spot light can cast
+shadows — up to `MaxShadowLights` (4) at once, sharing a 2x2
+shadow atlas. All lights live in one readonly **SSBO**
+(dynamic count) and one shader loop, so `InitLights()` takes
+no count and nothing is declared anywhere.
 
 ```nim
 InitLights()                       # no count: dynamic SSBO
 SetAmbientLight(WHITE, 0.25)
-SetSunLight(vec3(-0.45, -1, -0.3), WHITE, 1.0)  # direction it shines
-let lamp = AddPointLight(vec3(3, 2, 0), ORANGE, 1.5, 12)
-# per frame:
-DrawWithLights(camera):            # shadow pass + lit pass
+let sun   = AddLight(SunLight(vec3(-0.45, -1, -0.3), WHITE, 1.0))
+let lamp  = AddLight(PointLight(vec3(3, 2, 0), ORANGE, 1.5, 12))
+let flash = AddLight(SpotLight(camera.position, forward, WHITE,
+                     2.4, 32, 16, 27, shadows = true))
+DrawWithLights(camera):            # shadow passes + lit pass
   DrawModel(ground, vec3(0, 0, 0), 1, WHITE)
-  DrawModel(cube, vec3(0, 1, 0), 1, RED)
+  DrawCube(vec3(-2, 1, 2), 2, 2, 2, RED)
 ```
 
-`DrawWithLights` draws its body twice (once from the sun into the
-shadow map, once lit from your camera) and replaces
-`BeginMode3D`/`EndMode3D` for that block; models
-(`DrawModel`/`DrawMesh`/`DrawMeshInstanced`) and immediate 3D
-primitives (`DrawCube`, `DrawPlane`, `DrawSphere`, ...) inside
-it are lit and cast shadows. Tuning only if
-needed: `SetShadowsEnabled(false)`, `SetShadowArea(halfExtent,
-center)` (smaller area = sharper shadows), `GetSunPosition(distance)`
-for drawing a visible sun orb. Example:
-`examples/lights/lights_example.nim` (immediate `DrawCube`
-primitives, one orbiting sun with shadows and one orbiting
-point light, direct swapchain),
-also buildable as an APK with
-`EXAMPLE_MAIN=examples/lights/lights_example.nim
-OUTPUT_APK=rayndl-lights.apk android/build.sh`.
-
-Built Android-first (Galaxy A17 / Mali-G68): SPIR-V embedded as
-escaped strings (nothing compiles on the device; regenerated
-with the glslc bundled in NDK r27c, shaderc v2022.3),
-selective precision (world position and shadow clip `highp` —
-Mali really runs mediump/RelaxedPrecision in fp16, which
-breaks those; color/normal/light accumulation `mediump` for
-the doubled fp16 throughput; desktop SwiftShader always
-computes fp32 and would hide precision bugs), `textureLod(..., 0)` shadow taps, one R8 shadow target (RGBA8 fallback) cleared and cycled
-every frame, its depth stored DONT_CARE, and models drawn
-from the persistent static GPU buffers. Vulkan
-(Linux/Android/Windows) runs the embedded SPIR-V (plain
-SPIR-V 1.0; the SSBO is a BufferBlock there, and rayndl's
-reflection counts it as a storage buffer); Metal (macOS) runs
-the same shader as embedded MSL source with the same SSBO,
-picked by driver (not yet verified on a Mac). If the shaders fail to load, it falls back
-to plain unlit drawing with a log.
+Full documentation — API, presets, the complete `Light`
+object, multiple shadows and their limits, cost, how it
+works on Android/Mali, examples and honest limitations — is
+in **[LIGHTS.md](LIGHTS.md)**.
 
 ## Debug overlay extension
 
