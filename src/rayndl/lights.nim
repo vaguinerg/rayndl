@@ -19,8 +19,10 @@
 ## import rayndl
 ## InitWindow(1280, 720, "lights")
 ## InitLights()                       # once, after InitWindow
-## SetAmbientLight(WHITE, 0.25)
+## SetAmbientLight(WHITE, 0.25)       # flat ambient, or
+## SetAmbientLight(SKYBLUE, BROWN, 0.4) # hemisphere: sky/ground
 ## SetFog(SKYBLUE, 0.02)              # optional distance fog
+## SetWind(0.2, 1.5, vec2(1, 0))      # optional vertex wind sway
 ## let sun = AddLight(SunLight(vec3(-0.45, -1, -0.3), WHITE, 1.0))
 ## let lamp = AddLight(PointLight(vec3(3, 2, 0), ORANGE, 1.5, 12))
 ## let moon = AddLight(Light(kind: lkDirectional,
@@ -248,7 +250,8 @@ var
   shadowsEnabled = true
   shadowArea = 16.0'f32      # half extent of the ortho shadow box
   shadowCenter = vec3(0, 0, 0)
-  ambientColor = WHITE
+  ambientSkyColor = WHITE    # hemisphere ambient: sky color
+  ambientGroundColor = WHITE # hemisphere ambient: ground color
   ambientIntensity = 0.25'f32
   fogColor = SKYBLUE
   fogDensity = 0.0'f32
@@ -256,6 +259,12 @@ var
   fogEnd = 0.0'f32
   fogMode = 0 # 0 off, 1 exponential, 2 linear
   fogCullingEnabled = true # automatic while fog is on
+  windStrength = 0.0'f32 # meters of sway at full height; 0 = off
+  windSpeed = 1.5'f32
+  windDirX = 1.0'f32
+  windDirZ = 0.0'f32
+  windInvHeight = 0.25'f32 # 1/full-sway height (default 4 m)
+  windFrameTime = 0.0'f32 # wrapped time, same for shadow+lit
   lights: seq[Light]         # unified list, SSBO-backed
   removed: seq[bool]         # tombstones: indices stay stable
   lightBuffer: GPUBuffer     # the SSBO (nil until InitLights)
@@ -291,7 +300,9 @@ var
   savedCullingEnabled = false
   # Cached uniform locations (resolved once in InitLights).
   locAmbient, locViewPos, locLightParams, locShadowParams: int
-  locFogColor, locFogParams: int
+  locFogColor, locFogParams, locAmbientGround: int
+  locWindParams, locWindDir: int       # lit vertex shader
+  locDepthWindParams, locDepthWindDir: int # depth vertex shader
 
 proc toVec4(c: Color, intensity: float32): Vector4 =
   vec4(c.r.float32 / 255 * intensity, c.g.float32 / 255 * intensity,
@@ -523,6 +534,12 @@ proc InitLights*(shadowMapSize: int = 1024) =
   locShadowParams = GetShaderLocation(litShader, "shadowParams")
   locFogColor = GetShaderLocation(litShader, "fogColor")
   locFogParams = GetShaderLocation(litShader, "fogParams")
+  locAmbientGround = GetShaderLocation(litShader, "ambientGround")
+  locWindParams = GetShaderLocation(litShader, "windParams")
+  locWindDir = GetShaderLocation(litShader, "windDir")
+  locDepthWindParams = GetShaderLocation(depthShader,
+                                         "windParams")
+  locDepthWindDir = GetShaderLocation(depthShader, "windDir")
   # The light SSBO: created now, first uploaded inside the
   # first frame (no init-time upload/submit combo).
   lightCapacity = 64
@@ -557,8 +574,20 @@ proc CloseLights*() =
   ready = false
 
 proc SetAmbientLight*(color: Color, intensity: float32) =
-  ## Flat ambient term added to everything.
-  ambientColor = color
+  ## Flat ambient term added to everything: the hemisphere
+  ## ambient below with sky and ground set to the same color.
+  ambientSkyColor = color
+  ambientGroundColor = color
+  ambientIntensity = intensity
+
+proc SetAmbientLight*(skyColor, groundColor: Color,
+                      intensity: float32) =
+  ## Hemisphere ambient: up-facing surfaces take `skyColor`,
+  ## down-facing ones `groundColor`, sides mix by the normal's
+  ## Y. Cheap outdoor ambience with volume, replacing the flat
+  ## term; same one mix per lit pixel, no extra pass.
+  ambientSkyColor = skyColor
+  ambientGroundColor = groundColor
   ambientIntensity = intensity
 
 proc SetFog*(color: Color, density: float32) =
@@ -627,6 +656,48 @@ proc fogCutoffDistance(): float32 =
   of 1: -ln(0.005'f32) / fogDensity
   of 2: fogEnd
   else: 0
+
+proc SetWind*(strength: float32 = 0.2, speed: float32 = 1.5,
+              direction: Vector2 = vec2(1, 0),
+              height: float32 = 4.0) =
+  ## Vertex wind sway inside DrawWithLights: vertices
+  ## displace horizontally by a sine of time and world
+  ## position, weighted by world height — pinned at y = 0,
+  ## full sway at `height` meters, smoothstep between — so
+  ## trunks and poles stay planted while canopies, grass
+  ## tops and flags move. `strength` is the sway amplitude
+  ## in meters at full height, `direction` the world XZ
+  ## direction it blows toward (normalized for you), `speed`
+  ## the sway rate. A slow gust breathes the amplitude and a
+  ## perpendicular flutter breaks the metronome; phase varies
+  ## with world position, so instances never sway in sync.
+  ## The shadow pass runs the identical displacement, so
+  ## shadows sway with the geometry. One sine per vertex in
+  ## passes that already run; no extra pass, direct
+  ## swapchain untouched. Off by default.
+  windStrength = max(strength, 0.0'f32)
+  windSpeed = max(speed, 0.0'f32)
+  let len = sqrt(direction.x * direction.x +
+                 direction.y * direction.y)
+  if len > 1e-6:
+    windDirX = direction.x / len
+    windDirZ = direction.y / len
+  else:
+    windDirX = 1
+    windDirZ = 0
+  windInvHeight = 1.0'f32 / max(height, 0.01'f32)
+
+proc ClearWind*() =
+  ## Turn wind sway off (the default).
+  windStrength = 0
+
+proc IsWindEnabled*(): bool =
+  ## True while SetWind is active with strength above zero.
+  windStrength > 0
+
+proc windUniforms(): tuple[params, dir: Vector4] =
+  (vec4(windStrength, windSpeed, windFrameTime, windInvHeight),
+   vec4(windDirX, windDirZ, 0, 0))
 
 proc SetShadowsEnabled*(enabled: bool) =
   ## Turn all shadow passes on/off (default: on).
@@ -813,11 +884,22 @@ proc lightsUploadLights*(camera: Camera3D) =
   ## shadow and lit used to split the screen into extra
   ## load/store passes).
   if ready:
+    # One wind time for the shadow and lit passes of this
+    # frame, so casters displace exactly as they draw.
+    # Wrapped at 16*pi/speed seconds: every sine in the wind
+    # math (sway, gust at 0.375x, flutter at 1.75x) completes
+    # whole cycles there, so the wrap never pops and the
+    # float32 time stays small on Mali.
+    windFrameTime =
+      if windSpeed > 0:
+        float32(GetTime() mod (16.0 * PI / windSpeed.float64))
+      else: 0.0'f32
     assignShadowSlots()
     prepareActiveLights(camera)
     ensureShadowAtlas()
     shadowPassSkipped = false
     if shadowCacheEnabled and shadowCacheValid and
+       windStrength == 0 and # wind moves casters every frame
        slotLights.len > 0 and
        shadowCacheKeyNow() == shadowCacheKey:
       shadowPassSkipped = true
@@ -840,6 +922,9 @@ proc lightsBeginShadowAtlas*() =
   BeginTextureMode(shadowTarget)
   markCurSegmentDepthDontCare() # shadow depth is never sampled
   ClearBackground(WHITE) # far depth = 1 everywhere; also cycles
+  let (windParams, windDir) = windUniforms()
+  SetShaderValue(depthShader, locDepthWindParams, windParams)
+  SetShaderValue(depthShader, locDepthWindDir, windDir)
   BeginShaderMode(depthShader)
 
 proc lightsBeginShadowSlot*(slot: int) =
@@ -865,7 +950,7 @@ proc lightsEndShadowAtlas*() =
   lightsOpaquePass = false
   if not savedCullingEnabled:
     rlDisableFrustumCulling()
-  if shadowCacheEnabled:
+  if shadowCacheEnabled and windStrength == 0:
     shadowCacheKey = shadowCacheKeyNow()
     shadowCacheValid = true
   EndShaderMode()
@@ -995,7 +1080,9 @@ proc lightsBeginLitPass*(camera: Camera3D) =
     BeginMode3D(camera)
     return
   SetShaderValue(litShader, locAmbient,
-                 toVec4(ambientColor, ambientIntensity))
+                 toVec4(ambientSkyColor, ambientIntensity))
+  SetShaderValue(litShader, locAmbientGround,
+                 toVec4(ambientGroundColor, ambientIntensity))
   SetShaderValue(litShader, locViewPos,
                  vec4(camera.position.x, camera.position.y,
                       camera.position.z, 1))
@@ -1005,6 +1092,9 @@ proc lightsBeginLitPass*(camera: Camera3D) =
                       fogColor.b.float32 / 255, fogDensity))
   SetShaderValue(litShader, locFogParams,
                  vec4(fogStart, fogEnd, fogMode.float32, 0))
+  let (windParams, windDir) = windUniforms()
+  SetShaderValue(litShader, locWindParams, windParams)
+  SetShaderValue(litShader, locWindDir, windDir)
   if uploadDoneForLitPass:
     uploadDoneForLitPass = false
   else:

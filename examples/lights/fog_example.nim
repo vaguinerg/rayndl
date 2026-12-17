@@ -7,7 +7,9 @@
 ## culled. Tap, click or SPACE cycles fog off /
 ## exponential / linear: with fog off every spawned pillar
 ## draws, with fog on only the visible stretch does.
-## Frustum culling is on too, so nothing behind the camera
+## Hemisphere ambient (sky = fog color, warm ground) gives
+## the pillars volume. Frustum culling is on too, so
+## nothing behind the camera
 ## draws. The background clears with the fog color so the
 ## horizon matches.
 
@@ -23,11 +25,14 @@ proc run() =
   InitWindow(1280, 720, "rayndl [lights] fog")
   SetTargetFPS(60)
   InitLights()
-  SetAmbientLight(WHITE, 0.25)
+  let fogColor = Color(r: 150, g: 180, b: 210, a: 255)
+  # Hemisphere ambient: sky matches the fog color, warm
+  # ground bounce from below.
+  SetAmbientLight(fogColor, Color(r: 120, g: 85, b: 55,
+                                  a: 255), 0.4)
   discard AddLight(SunLight(vec3(-0.45, -1, -0.3), WHITE, 1.0))
   rlEnableFrustumCulling() # nothing behind the camera draws
 
-  let fogColor = Color(r: 150, g: 180, b: 210, a: 255)
   var mode = 2 # 0 off, 1 exponential, 2 linear
   proc applyFog() =
     case mode

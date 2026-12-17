@@ -364,7 +364,7 @@ also importable individually as `rayndl/<module>`.
 | `debugoverlay` | rayndl extension: one-call performance debug panel (`DrawDebugOverlay`) — frame-time history graph, CPU record/submit time, draw calls, triangles, uploads, live GPU resources; see the debug overlay section below |
 | `aseprite` | rayndl extension: complete Aseprite sprites and animation — binary `.aseprite` and JSON+PNG packed, all blend modes, tags with repeat, slices, tilemaps; see the aseprite section below |
 | `tilemap` | rayndl extension: complete Tiled and LDtk tilemaps in one model — TMX/TMJ/TSX/templates/world, LDtk multi-worlds/IntGrid/AutoLayer/entities, collision queries, culled parallax drawing; see the tilemap section below |
-| `lights` | rayndl extension: **simplified** light and shadow implementation — ambient, one unified light type (point/spot/directional) in an SSBO, up to 4 shadow-casting lights, distance fog with automatic fog culling; see the lights section below |
+| `lights` | rayndl extension: **simplified** light and shadow implementation — ambient, one unified light type (point/spot/directional) in an SSBO, up to 4 shadow-casting lights, hemisphere ambient, distance fog with automatic fog culling, vertex wind sway; see the lights section below |
 | `backend` | internal SDL_GPU layer: device, batching, pipelines, frame |
 | `shaders` | embedded shader blobs (generated) |
 
@@ -551,8 +551,8 @@ android/build.sh`.
 ## Lights extension
 
 `lights` is rayndl's own **simplified light and shadow
-implementation**, deliberately small: ambient light plus
-**one unified light type**. A `Light` behaves as a point
+implementation**, deliberately small: hemisphere ambient
+light plus **one unified light type**. A `Light` behaves as a point
 light, a spot light (cone) or a directional "sun" depending
 on its `kind`, and any directional or spot light can cast
 shadows — up to `MaxShadowLights` (4) at once, sharing a 2x2
@@ -564,11 +564,14 @@ upload (culled lights cost zero per pixel), shadow casters
 are frustum-culled per shadow light, and the shadow atlas
 adapts to the active shadow lights. Distance fog
 (`SetFog`) culls fully fogged draws automatically in the
-lit pass (`SetFogCullingEnabled(false)` opts out).
+lit pass (`SetFogCullingEnabled(false)` opts out), and
+vertex wind sway (`SetWind`) bends trees, grass and flags
+in the lit and shadow vertex shaders, weighted by world
+height so bases stay planted.
 
 ```nim
 InitLights()                       # no count: dynamic SSBO
-SetAmbientLight(WHITE, 0.25)
+SetAmbientLight(SKYBLUE, BROWN, 0.4) # hemisphere sky/ground
 let sun   = AddLight(SunLight(vec3(-0.45, -1, -0.3), WHITE, 1.0))
 let lamp  = AddLight(PointLight(vec3(3, 2, 0), ORANGE, 1.5, 12))
 let flash = AddLight(SpotLight(camera.position, forward, WHITE,

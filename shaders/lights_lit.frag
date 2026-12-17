@@ -29,7 +29,7 @@ layout(set = 2, binding = 1) uniform sampler2D shadowMap;
 // SDL_GPU: fragment uniforms live in descriptor set 3 (Vulkan).
 // colDiffuse is auto-fed by rayndl on mesh draws.
 layout(set = 3, binding = 0) uniform FragmentUniforms {
-    vec4 ambient;      // rgb: ambient color * intensity
+    vec4 ambient;      // rgb: hemisphere sky color * intensity
     vec4 viewPos;      // xyz: camera position
     vec4 lightParams;  // x: live light count, y: shadow normal offset,
     // z: directional count (they lead the SSBO)
@@ -37,6 +37,7 @@ layout(set = 3, binding = 0) uniform FragmentUniforms {
     vec4 shadowParams; // x: atlas texel, y: depth bias, z: atlas cell scale (0.5 = 2x2, 1 = single)
     vec4 fogColor;     // rgb: fog color, w: density (exponential)
     vec4 fogParams;    // x: start, y: end, z: mode 0 off / 1 exp / 2 linear
+    vec4 ambientGround; // rgb: hemisphere ground color * intensity
 } u;
 // Unified lights: readonly SSBO, std430, dynamic count (the
 // live count is u.lightParams.x). SDL_GPU fragment descriptor
@@ -170,7 +171,12 @@ void main() {
     mediump vec3 n = normalize(fragNormal);
     mediump vec3 viewDir = normalize(
         vec3(u.viewPos.xyz - fragWorldPos));
-    mediump vec3 light = vec3(u.ambient.rgb);
+    // Hemisphere ambient: sky color above, ground color
+    // below, mixed by the normal's Y (flat ambient is the
+    // special case sky == ground).
+    mediump vec3 light = mix(vec3(u.ambientGround.rgb),
+                             vec3(u.ambient.rgb),
+                             n.y * 0.5 + 0.5);
     int lightCount = int(u.lightParams.x);
     int dirCount = int(u.lightParams.z);
     for (int i = 0; i < dirCount; i++)

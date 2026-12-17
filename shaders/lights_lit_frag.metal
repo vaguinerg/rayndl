@@ -15,13 +15,14 @@ struct FSIn {
     half3 normal;
 };
 struct RayndlUniforms {
-    float4 ambient;
+    float4 ambient;      // hemisphere sky color * intensity
     float4 viewPos;
     float4 lightParams;  // x: count, y: shadow normal offset, z: dir count
     float4 colDiffuse;
     float4 shadowParams; // x: atlas texel, y: depth bias, z: atlas cell scale
     float4 fogColor;     // rgb: fog color, w: density (exponential)
     float4 fogParams;    // x: start, y: end, z: mode 0 off / 1 exp / 2 linear
+    float4 ambientGround; // hemisphere ground color * intensity
 };
 struct Light {
     float4 pos;    // xyz position, w range (0 = off point/spot)
@@ -137,7 +138,10 @@ fragment float4 main0(FSIn in [[stage_in]],
     half alpha = tex.a * in.color.a * half(u.colDiffuse.a);
     half3 n = normalize(in.normal);
     half3 viewDir = normalize(half3(u.viewPos.xyz - in.worldPos));
-    half3 light = half3(u.ambient.rgb);
+    // Hemisphere ambient (see GLSL): mix by normal Y.
+    half3 light = mix(half3(u.ambientGround.rgb),
+                      half3(u.ambient.rgb),
+                      n.y * 0.5h + 0.5h);
     int lightCount = int(u.lightParams.x);
     int dirCount = int(u.lightParams.z);
     for (int i = 0; i < dirCount; i++)

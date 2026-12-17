@@ -2,7 +2,8 @@
 
 `lights` is rayndl's own light and shadow module (a rayndl
 extension, not raylib API). It is deliberately simplified and
-kept small: flat ambient light plus **one unified light type**.
+kept small: hemisphere ambient light plus **one unified
+light type**.
 A single `Light` value behaves as a point light, a spot light
 (cone), or a directional "sun" depending on its `kind`, and
 any directional or spot light can cast shadows — up to
@@ -196,10 +197,18 @@ proc SetLightFadeDistance(fadeDistance: float32)
 
 ```nim
 proc SetAmbientLight(color: Color, intensity: float32)
+proc SetAmbientLight(skyColor, groundColor: Color,
+                     intensity: float32)
 ```
 
-A flat term added to everything, so shadowed and back-facing
-surfaces are not pure black. Default is white at 0.25.
+Ambient light, so shadowed and back-facing surfaces are not
+pure black. The three-argument form is a hemisphere ambient:
+up-facing surfaces take `skyColor`, down-facing ones
+`groundColor`, and sides mix by the normal's Y — cheap
+outdoor ambience with volume, one mix per lit pixel and no
+extra pass. The two-argument form is the flat special case
+(sky and ground the same color). Default is flat white at
+0.25.
 
 ### Fog
 
@@ -240,6 +249,42 @@ shader and ignore fog). `GetFogDrawnCount` /
 `GetFogCulledCount` report the gated draws of the last lit
 pass; with fog off or culling opted out, everything gated
 counts as drawn.
+
+### Wind
+
+```nim
+proc SetWind(strength: float32 = 0.2, speed: float32 = 1.5,
+             direction: Vector2 = vec2(1, 0),
+             height: float32 = 4.0)
+proc ClearWind()
+proc IsWindEnabled(): bool
+```
+
+Vertex wind sway inside `DrawWithLights`: vertices displace
+horizontally by a sine of time and world position, weighted
+by world height — pinned at y = 0, full sway at `height`
+meters, smoothstep between — so trunks and poles stay planted
+while canopies, grass tips and flags move. `strength` is the
+sway amplitude in meters at full height, `direction` the
+world XZ direction it blows toward (normalized for you),
+`speed` the sway rate. A slow gust breathes the amplitude, a
+perpendicular flutter breaks the metronome, and phase varies
+with world position so instances never sway in sync.
+
+The shadow pass runs the identical displacement with the
+identical frame time, so shadows sway with the geometry
+(the opt-in shadow cache is bypassed while wind is on, since
+casters move every frame). Cost is one sine per vertex in
+passes that already run — no extra pass, no offscreen, direct
+swapchain untouched. Off by default; `ClearWind()` turns it
+back off. It lives in `lights` because the lit and shadow
+vertex shaders are the ones that draw the scene; a separate
+module could not reach them.
+
+Notes: the weight is world height, so geometry whose base is
+not near y = 0 sways more rigidly; normals are not recomputed
+(sway is small); the model-space conversion is exact for
+rotation + uniform scale and approximate otherwise.
 
 ## Drawing with lights
 
@@ -435,6 +480,10 @@ crashing.
   behind the camera to a spawn limit ahead, and the HUD
   shows drawn vs fog-culled counts; tap/SPACE cycles fog
   off / exponential / linear.
+- `examples/lights/wind_example.nim` — vertex wind sway:
+  instanced pine trees and grass plus a segmented flag on a
+  pole, shadows swaying with the geometry; tap/SPACE cycles
+  wind off / gentle / strong.
 - `examples/lights/lights_bench.nim` — deterministic heavy
   scene (144 cubes, 36 spheres, 32 point lights, shadowed
   sun, uncapped FPS) for before/after comparisons.
@@ -482,8 +531,10 @@ Honest list, by design:
 proc InitLights(shadowMapSize: int = 1024)
 proc CloseLights()
 
-# Ambient and fog
+# Ambient, fog and wind
 proc SetAmbientLight(color: Color, intensity: float32)
+proc SetAmbientLight(skyColor, groundColor: Color,
+                     intensity: float32)
 proc SetFog(color: Color, density: float32)
 proc SetFog(color: Color, startDistance, endDistance: float32)
 proc ClearFog()
@@ -492,6 +543,11 @@ proc SetFogCullingEnabled(enabled: bool)
 proc IsFogCullingEnabled(): bool
 proc GetFogDrawnCount(): int
 proc GetFogCulledCount(): int
+proc SetWind(strength: float32 = 0.2, speed: float32 = 1.5,
+             direction: Vector2 = vec2(1, 0),
+             height: float32 = 4.0)
+proc ClearWind()
+proc IsWindEnabled(): bool
 
 # The unified light
 type LightKind = enum lkPoint, lkSpot, lkDirectional
