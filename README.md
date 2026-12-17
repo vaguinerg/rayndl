@@ -1,8 +1,5 @@
 # rayndl
 
-> **Created and developed with Muse, Meta's personal AI agent, in
-> collaboration with Carlos ([vaguinerg](https://github.com/vaguinerg)).**
-
 **rayndl** = **ray**lib + **n**im + s**dl**. A lean, simple
 [Nim](https://nim-lang.org) library with the same command names and the
 same API as [raylib](https://www.raylib.com) (`InitWindow`,
