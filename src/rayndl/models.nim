@@ -1217,23 +1217,45 @@ proc drawMeshInternal(meshIn: Mesh, material: Material,
   ## transform per instance, falling back to per-instance CPU
   ## draws when the combination has no static variant.
   var mesh = meshIn
+  var instances = instances
   if mesh.vertexCount == 0 or mesh.vertices.len == 0: return
   # Opt-in frustum culling gate (rlEnableFrustumCulling, off by
   # default; sphereVisibleNow is then one boolean check). Only
   # plain DrawMesh/DrawModel inside BeginMode3D: instanced draws
   # (per-instance transforms), VR (two eye frustums), animated
   # meshes (pose may leave the bind-pose sphere) and draws
-  # outside BeginMode3D are never culled. Billboards, 3D
-  # primitives and rlgl draws do not pass through here at all.
+  # outside BeginMode3D are never frustum-culled. Billboards
+  # and rlgl draws do not pass through here at all.
   # The shadow cast goes through BeginMode3D with the light
   # camera, so casters test against the light frustum. A custom
   # vertex shader that displaces vertices beyond the sphere
   # needs rlSetFrustumCullingMargin (or culling left off).
+  let animatedMesh =
+    mesh.animVertices.len >= mesh.vertexCount * 3 and
+    mesh.boneWeights.len > 0
   if inMode3d and not vrActive and not instanced and
-     instances.len == 0 and
-     not (mesh.animVertices.len >= mesh.vertexCount * 3 and
-          mesh.boneWeights.len > 0):
+     instances.len == 0 and not animatedMesh:
     if not sphereVisibleNow(transformBoundingSphere(
+        meshCacheEntry(mesh).sphere, transform)):
+      return
+  # Fog culling gate (lights lit pass only; armed/disarmed by
+  # the lights module, automatic while fog is on, opt out
+  # with SetFogCullingEnabled(false)). Solid draws only:
+  # wires/points and animated meshes (pose may leave the
+  # bind-pose sphere) are never fog-culled, and the shadow
+  # passes never arm it, so far casters still shadow. The
+  # per-instance CPU fallback below re-enters with
+  # instanced = true and is not gated twice.
+  if mode == dmSolid and not animatedMesh and not instanced:
+    if instances.len > 0:
+      var kept: seq[Matrix]
+      for t in instances:
+        if sphereFogVisible(transformBoundingSphere(
+            meshCacheEntry(mesh).sphere, t)):
+          kept.add t
+      if kept.len == 0: return
+      instances = kept
+    elif not sphereFogVisible(transformBoundingSphere(
         meshCacheEntry(mesh).sphere, transform)):
       return
   let wantInstanced = instances.len > 0

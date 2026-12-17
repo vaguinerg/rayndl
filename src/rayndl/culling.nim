@@ -32,9 +32,18 @@
 ## BeginMode3D stores the frustum (nested Begin/EndMode3D saves and
 ## restores it, so a shadow cast tests against the light
 ## frustum), and DrawMesh/DrawModel gate on the mesh's cached
-## bounding sphere. Instanced draws, VR, billboards, 3D primitives
-## and rlgl draws are never culled; animated meshes are not culled
-## either (bind-pose bounds may not contain the pose).
+## bounding sphere. Instanced draws are gated per instance;
+## VR, billboards and rlgl draws are never culled; animated
+## meshes are not culled either (bind-pose bounds may not
+## contain the pose). Solid primitives gate on their sphere.
+##
+## Fog culling (lights module): while the lit pass runs, the
+## same bounding spheres also gate on camera distance — a
+## draw whose nearest point is past the fog cutoff is fully
+## fog-colored, so skipping it changes no pixel. The lights
+## module arms/disarms this state around its lit pass only;
+## shadow passes never fog-cull (a far caster can still
+## shadow into view).
 ##
 ##   # once per BeginMode3D, after backend.updateViewProj():
 ##   updateCurrentFrustum(viewProj)          # backend Mat4 == array
@@ -459,3 +468,50 @@ proc resetFrustumCullingStats*() =
   ## Zero the tested/culled counters.
   testedCount = 0
   culledCount = 0
+
+
+# ------------------------------------------------------ fog culling
+# Armed by the lights module for its lit pass only. A draw
+# whose bounding sphere's nearest point is beyond the fog
+# cutoff (linear end, or the 99.5% distance for exponential)
+# is 100% fog color: skipping it is pixel-identical. Unknown
+# bounds are never culled. Counters describe the last lit
+# pass and count every gated draw (fog off / opted out counts
+# everything as drawn), for HUDs and tests.
+
+var
+  fogPassActive: bool
+  fogCutoff: float32 ## <= 0 = no distance culling this pass
+  fogCameraPos: Vector3
+  fogDrawnCount: int
+  fogCulledCount: int
+
+proc beginFogCullPass*(cameraPos: Vector3, cutoff: float32) =
+  ## Internal (lights lit pass): arm fog culling and reset
+  ## the drawn/culled counters.
+  fogPassActive = true
+  fogCameraPos = cameraPos
+  fogCutoff = if isFinite32(cutoff): cutoff else: 0
+  fogDrawnCount = 0
+  fogCulledCount = 0
+
+proc endFogCullPass*() =
+  ## Internal (lights lit pass): disarm fog culling.
+  fogPassActive = false
+  fogCutoff = 0
+
+proc sphereFogVisible*(s: BoundingSphere): bool =
+  ## Draw-path gate: false only inside the lights lit pass
+  ## when the sphere's nearest point is past the fog cutoff.
+  if not fogPassActive:
+    return true
+  if fogCutoff > 0 and s.isValidSphere and
+     (s.center - fogCameraPos).length - s.radius > fogCutoff:
+    inc fogCulledCount
+    return false
+  inc fogDrawnCount
+  true
+
+proc fogCullingStats*(): tuple[drawn, culled: int] {.inline.} =
+  ## Gated draws the last lit pass drew vs fog-culled.
+  (fogDrawnCount, fogCulledCount)

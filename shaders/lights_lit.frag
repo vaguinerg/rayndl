@@ -35,6 +35,8 @@ layout(set = 3, binding = 0) uniform FragmentUniforms {
     // z: directional count (they lead the SSBO)
     vec4 colDiffuse;   // material diffuse color * draw tint
     vec4 shadowParams; // x: atlas texel, y: depth bias, z: atlas cell scale (0.5 = 2x2, 1 = single)
+    vec4 fogColor;     // rgb: fog color, w: density (exponential)
+    vec4 fogParams;    // x: start, y: end, z: mode 0 off / 1 exp / 2 linear
 } u;
 // Unified lights: readonly SSBO, std430, dynamic count (the
 // live count is u.lightParams.x). SDL_GPU fragment descriptor
@@ -181,5 +183,20 @@ void main() {
     // two fracts and a dot, no transcendental per pixel.
     float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy,
         vec2(0.06711056, 0.00583715))));
-    outColor = vec4(albedo * light + ign / 255.0, alpha);
+    mediump vec3 lit = albedo * light;
+    if (u.fogParams.z > 0.5) {
+        // Fog: mix toward fogColor by camera distance. The
+        // distance stays highp (world positions do); the
+        // factor and mix are bounded, so mediump is fine.
+        highp float dist = length(fragWorldPos - u.viewPos.xyz);
+        mediump float f;
+        if (u.fogParams.z < 1.5)
+            f = 1.0 - exp(-u.fogColor.w * dist);
+        else
+            f = clamp((dist - u.fogParams.x) /
+                      max(u.fogParams.y - u.fogParams.x, 0.001),
+                      0.0, 1.0);
+        lit = mix(lit, vec3(u.fogColor.rgb), f);
+    }
+    outColor = vec4(lit + ign / 255.0, alpha);
 }

@@ -20,6 +20,8 @@ struct RayndlUniforms {
     float4 lightParams;  // x: count, y: shadow normal offset, z: dir count
     float4 colDiffuse;
     float4 shadowParams; // x: atlas texel, y: depth bias, z: atlas cell scale
+    float4 fogColor;     // rgb: fog color, w: density (exponential)
+    float4 fogParams;    // x: start, y: end, z: mode 0 off / 1 exp / 2 linear
 };
 struct Light {
     float4 pos;    // xyz position, w range (0 = off point/spot)
@@ -147,6 +149,17 @@ fragment float4 main0(FSIn in [[stage_in]],
     // 1/255 interleaved-gradient-noise dither (see GLSL).
     float ign = fract(52.9829189 * fract(dot(in.pos.xy,
         float2(0.06711056, 0.00583715))));
-    return float4(float3(albedo * light) + ign / 255.0,
-                  float(alpha));
+    half3 lit = albedo * light;
+    if (u.fogParams.z > 0.5) {
+        float dist = length(in.worldPos - u.viewPos.xyz);
+        half f;
+        if (u.fogParams.z < 1.5)
+            f = half(1.0 - exp(-u.fogColor.w * dist));
+        else
+            f = half(clamp((dist - u.fogParams.x) /
+                           max(u.fogParams.y - u.fogParams.x,
+                               0.001), 0.0, 1.0));
+        lit = mix(lit, half3(u.fogColor.rgb), f);
+    }
+    return float4(float3(lit) + ign / 255.0, float(alpha));
 }

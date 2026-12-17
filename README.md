@@ -364,7 +364,7 @@ also importable individually as `rayndl/<module>`.
 | `debugoverlay` | rayndl extension: one-call performance debug panel (`DrawDebugOverlay`) — frame-time history graph, CPU record/submit time, draw calls, triangles, uploads, live GPU resources; see the debug overlay section below |
 | `aseprite` | rayndl extension: complete Aseprite sprites and animation — binary `.aseprite` and JSON+PNG packed, all blend modes, tags with repeat, slices, tilemaps; see the aseprite section below |
 | `tilemap` | rayndl extension: complete Tiled and LDtk tilemaps in one model — TMX/TMJ/TSX/templates/world, LDtk multi-worlds/IntGrid/AutoLayer/entities, collision queries, culled parallax drawing; see the tilemap section below |
-| `lights` | rayndl extension: **simplified** light and shadow implementation — ambient, one unified light type (point/spot/directional) in an SSBO, up to 4 shadow-casting lights; see the lights section below |
+| `lights` | rayndl extension: **simplified** light and shadow implementation — ambient, one unified light type (point/spot/directional) in an SSBO, up to 4 shadow-casting lights, distance fog with automatic fog culling; see the lights section below |
 | `backend` | internal SDL_GPU layer: device, batching, pipelines, frame |
 | `shaders` | embedded shader blobs (generated) |
 
@@ -562,7 +562,9 @@ no count and nothing is declared anywhere. Lights are culled
 on the CPU against the camera frustum and only survivors
 upload (culled lights cost zero per pixel), shadow casters
 are frustum-culled per shadow light, and the shadow atlas
-adapts to the active shadow lights.
+adapts to the active shadow lights. Distance fog
+(`SetFog`) culls fully fogged draws automatically in the
+lit pass (`SetFogCullingEnabled(false)` opts out).
 
 ```nim
 InitLights()                       # no count: dynamic SSBO

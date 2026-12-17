@@ -20,6 +20,7 @@
 ## InitWindow(1280, 720, "lights")
 ## InitLights()                       # once, after InitWindow
 ## SetAmbientLight(WHITE, 0.25)
+## SetFog(SKYBLUE, 0.02)              # optional distance fog
 ## let sun = AddLight(SunLight(vec3(-0.45, -1, -0.3), WHITE, 1.0))
 ## let lamp = AddLight(PointLight(vec3(3, 2, 0), ORANGE, 1.5, 12))
 ## let moon = AddLight(Light(kind: lkDirectional,
@@ -249,6 +250,12 @@ var
   shadowCenter = vec3(0, 0, 0)
   ambientColor = WHITE
   ambientIntensity = 0.25'f32
+  fogColor = SKYBLUE
+  fogDensity = 0.0'f32
+  fogStart = 0.0'f32
+  fogEnd = 0.0'f32
+  fogMode = 0 # 0 off, 1 exponential, 2 linear
+  fogCullingEnabled = true # automatic while fog is on
   lights: seq[Light]         # unified list, SSBO-backed
   removed: seq[bool]         # tombstones: indices stay stable
   lightBuffer: GPUBuffer     # the SSBO (nil until InitLights)
@@ -284,6 +291,7 @@ var
   savedCullingEnabled = false
   # Cached uniform locations (resolved once in InitLights).
   locAmbient, locViewPos, locLightParams, locShadowParams: int
+  locFogColor, locFogParams: int
 
 proc toVec4(c: Color, intensity: float32): Vector4 =
   vec4(c.r.float32 / 255 * intensity, c.g.float32 / 255 * intensity,
@@ -513,6 +521,8 @@ proc InitLights*(shadowMapSize: int = 1024) =
   locViewPos = GetShaderLocation(litShader, "viewPos")
   locLightParams = GetShaderLocation(litShader, "lightParams")
   locShadowParams = GetShaderLocation(litShader, "shadowParams")
+  locFogColor = GetShaderLocation(litShader, "fogColor")
+  locFogParams = GetShaderLocation(litShader, "fogParams")
   # The light SSBO: created now, first uploaded inside the
   # first frame (no init-time upload/submit combo).
   lightCapacity = 64
@@ -550,6 +560,73 @@ proc SetAmbientLight*(color: Color, intensity: float32) =
   ## Flat ambient term added to everything.
   ambientColor = color
   ambientIntensity = intensity
+
+proc SetFog*(color: Color, density: float32) =
+  ## Exponential fog in the lit pass: distant pixels mix
+  ## toward `color` by 1 - exp(-density * distance).
+  ## density 0.02 reaches ~63% fog at 50 m. Clear the
+  ## background with the same color so the horizon matches.
+  ## Fog applies only inside DrawWithLights.
+  fogColor = color
+  fogDensity = max(density, 0.0'f32)
+  fogMode = if fogDensity > 0: 1 else: 0
+
+proc SetFog*(color: Color, startDistance, endDistance: float32) =
+  ## Linear fog in the lit pass: no fog up to
+  ## `startDistance` meters, full `color` at `endDistance`
+  ## and beyond. Clear the background with the same color
+  ## so the horizon matches. Fog applies only inside
+  ## DrawWithLights.
+  fogColor = color
+  fogStart = max(startDistance, 0.0'f32)
+  fogEnd = max(endDistance, fogStart + 0.001'f32)
+  fogMode = 2
+
+proc ClearFog*() =
+  ## Turn fog off (the default).
+  fogMode = 0
+  fogDensity = 0
+
+proc IsFogEnabled*(): bool =
+  ## True while SetFog is active.
+  fogMode != 0
+
+proc SetFogCullingEnabled*(enabled: bool) =
+  ## Fog culling is automatic while fog is on: in the lit
+  ## pass, models/meshes/instances and solid primitives
+  ## whose nearest point is past the fog cutoff (linear
+  ## end, or the 99.5% distance for exponential fog) are
+  ## skipped — they would render as pure fog color, so the
+  ## image does not change. Shadow passes never fog-cull
+  ## (a far caster can still shadow into view), and lights
+  ## keep their own CPU culling. Pass false to opt out
+  ## (debugging, side-effect draws). Default: true.
+  fogCullingEnabled = enabled
+
+proc IsFogCullingEnabled*(): bool =
+  ## True while fog culling is allowed (it only acts while
+  ## fog itself is on; see SetFogCullingEnabled).
+  fogCullingEnabled
+
+proc GetFogDrawnCount*(): int =
+  ## Gated draws (models/meshes/instances/solid primitives)
+  ## the last lit pass drew. With fog off or culling opted
+  ## out, everything gated counts as drawn.
+  fogCullingStats().drawn
+
+proc GetFogCulledCount*(): int =
+  ## Gated draws the last lit pass skipped as fully hidden
+  ## by fog (see SetFogCullingEnabled).
+  fogCullingStats().culled
+
+proc fogCutoffDistance(): float32 =
+  ## Distance past which a pixel is (nearly) pure fog color:
+  ## linear end, or 99.5% for exponential. 0 = no culling.
+  if not fogCullingEnabled: return 0
+  case fogMode
+  of 1: -ln(0.005'f32) / fogDensity
+  of 2: fogEnd
+  else: 0
 
 proc SetShadowsEnabled*(enabled: bool) =
   ## Turn all shadow passes on/off (default: on).
@@ -922,6 +999,12 @@ proc lightsBeginLitPass*(camera: Camera3D) =
   SetShaderValue(litShader, locViewPos,
                  vec4(camera.position.x, camera.position.y,
                       camera.position.z, 1))
+  SetShaderValue(litShader, locFogColor,
+                 vec4(fogColor.r.float32 / 255,
+                      fogColor.g.float32 / 255,
+                      fogColor.b.float32 / 255, fogDensity))
+  SetShaderValue(litShader, locFogParams,
+                 vec4(fogStart, fogEnd, fogMode.float32, 0))
   if uploadDoneForLitPass:
     uploadDoneForLitPass = false
   else:
@@ -930,6 +1013,7 @@ proc lightsBeginLitPass*(camera: Camera3D) =
     ensureShadowAtlas()
     uploadLights()
   lightsOpaquePass = true
+  beginFogCullPass(camera.position, fogCutoffDistance())
   # Bind the SSBO for this pass only; lightsEndLitPass
   # restores whatever binding 2 held before (usually none),
   # so the buffer cannot leak into later scenes/draws.
@@ -961,6 +1045,7 @@ proc lightsEndLitPass*() =
   ## the buffer pointer, so this only affects what comes
   ## after: later scenes must not inherit binding 2).
   lightsOpaquePass = false
+  endFogCullPass()
   if ready:
     EndShaderMode()
     if hadStorageBinding:

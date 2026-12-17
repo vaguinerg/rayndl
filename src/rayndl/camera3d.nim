@@ -11,13 +11,15 @@ import ./input
 import ./culling
 
 proc primVisible(center: Vector3, radius: float32): bool =
-  ## Solid-primitive frustum gate: only inside BeginMode3D
-  ## and only while frustum culling is enabled (the lights
+  ## Solid-primitive gate: frustum (only inside BeginMode3D
+  ## and only while frustum culling is enabled; the lights
   ## shadow passes force it on, testing casters against the
-  ## light frustum). Disabled = one boolean check.
+  ## light frustum), then fog distance (only inside the
+  ## lights lit pass while fog culling is armed). Each
+  ## disabled gate is one boolean check.
   if not inMode3d or vrActive: return true
-  sphereVisibleNow(BoundingSphere(center: center,
-                                  radius: radius))
+  let sphere = BoundingSphere(center: center, radius: radius)
+  sphereVisibleNow(sphere) and sphereFogVisible(sphere)
 
 proc shade(color: Color, f: float32): Color =
   Color(r: uint8(min(color.r.float32 * f, 255)),

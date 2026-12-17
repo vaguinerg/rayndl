@@ -201,6 +201,46 @@ proc SetAmbientLight(color: Color, intensity: float32)
 A flat term added to everything, so shadowed and back-facing
 surfaces are not pure black. Default is white at 0.25.
 
+### Fog
+
+```nim
+proc SetFog(color: Color, density: float32)
+proc SetFog(color: Color, startDistance, endDistance: float32)
+proc ClearFog()
+proc IsFogEnabled(): bool
+proc SetFogCullingEnabled(enabled: bool) # default true
+proc IsFogCullingEnabled(): bool
+proc GetFogDrawnCount(): int
+proc GetFogCulledCount(): int
+```
+
+Distance fog in the lit pass only: pixels mix toward `color`
+by camera distance. The two-argument form is exponential
+(`1 - exp(-density * distance)`; density 0.02 is ~63% fog at
+50 m), the three-argument form is linear (none up to
+`startDistance`, full color at `endDistance`). Clear the
+background with the same color so the horizon matches. Fog
+is off by default and costs one distance + mix per lit
+pixel; shadow passes are unaffected.
+
+**Fog culling is automatic while fog is on.** In the lit
+pass, models, meshes, instances (per instance) and solid
+primitives (`DrawCube`, `DrawSphere`, `DrawCylinder`,
+`DrawPlane`, `DrawCapsule`) whose bounding sphere's nearest
+point is past the fog cutoff — the linear `endDistance`,
+or the 99.5% distance for exponential fog — are skipped:
+they would render as pure fog color, so the image does not
+change and the draw costs nothing. Shadow passes never
+fog-cull (a far caster can still shadow into view), lights
+keep their own CPU culling, and wires/points, billboards,
+lines and animated meshes are not fog-culled.
+`SetFogCullingEnabled(false)` opts out (debugging,
+side-effect draws, custom shaders that replace the lights
+shader and ignore fog). `GetFogDrawnCount` /
+`GetFogCulledCount` report the gated draws of the last lit
+pass; with fog off or culling opted out, everything gated
+counts as drawn.
+
 ## Drawing with lights
 
 ```nim
@@ -390,6 +430,11 @@ crashing.
   move.
 - `examples/lights/two_suns_example.nim` — two orbiting suns
   (warm and cool) with crossing shadows, plus a point light.
+- `examples/lights/fog_example.nim` — endless walk: the
+  camera moves forward forever, pillar rows recycle from
+  behind the camera to a spawn limit ahead, and the HUD
+  shows drawn vs fog-culled counts; tap/SPACE cycles fog
+  off / exponential / linear.
 - `examples/lights/lights_bench.nim` — deterministic heavy
   scene (144 cubes, 36 spheres, 32 point lights, shadowed
   sun, uncapped FPS) for before/after comparisons.
@@ -398,7 +443,7 @@ crashing.
   lit/shadowed objects against a quantity ramp.
 
 All of them build as Android APKs with the usual route, e.g.
-`EXAMPLE_MAIN=examples/lights/two_suns_example.nim
+`EXAMPLE_MAIN=examples/lights/two_suns_example.nim`
 OUTPUT_APK=rayndl-two-suns.apk android/build.sh`.
 
 ## Limitations
@@ -406,7 +451,7 @@ OUTPUT_APK=rayndl-two-suns.apk android/build.sh`.
 Honest list, by design:
 
 - **Simplified shading.** Lambert + fixed Blinn specular. No
-  PBR, no normal maps, no emissive term, no fog. Materials
+  PBR, no normal maps, no emissive term. Materials
   differ by diffuse color/texture only.
 - **No point-light (omni) shadows.** Six passes per light is
   not worth it on a phone. Use a spot with shadows where a
@@ -437,8 +482,16 @@ Honest list, by design:
 proc InitLights(shadowMapSize: int = 1024)
 proc CloseLights()
 
-# Ambient
+# Ambient and fog
 proc SetAmbientLight(color: Color, intensity: float32)
+proc SetFog(color: Color, density: float32)
+proc SetFog(color: Color, startDistance, endDistance: float32)
+proc ClearFog()
+proc IsFogEnabled(): bool
+proc SetFogCullingEnabled(enabled: bool)
+proc IsFogCullingEnabled(): bool
+proc GetFogDrawnCount(): int
+proc GetFogCulledCount(): int
 
 # The unified light
 type LightKind = enum lkPoint, lkSpot, lkDirectional
