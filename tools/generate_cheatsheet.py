@@ -944,6 +944,7 @@ MODULE_SECTIONS = [
     ("lights", "lights (rayndl extension)"),
     ("debugoverlay", "debugoverlay (rayndl extension)"),
     ("aseprite", "aseprite (rayndl extension)"),
+    ("tilemap", "tilemap (rayndl extension)"),
 ]
 # Exported names that are rayndl additions, not raylib API and not
 # part of an extra module. Everything else exported but unknown to
@@ -1355,6 +1356,12 @@ def main():
                   "repeat and four directions, slices, "
                   "tilemaps, trimmed shelf-packed atlas. "
                   "See ASEPRITE.md.",
+        "tilemap": "rayndl extension (not raylib API): "
+                  "complete Tiled and LDtk tilemaps in one "
+                  "model - TMX/TMJ/TSX/templates/world, "
+                  "LDtk multi-worlds/IntGrid/AutoLayer/"
+                  "entities, collision queries, culled "
+                  "parallax drawing. See TILEMAP.md.",
         "mobile": "rayndl extension (not raylib API): on-screen "
                   "keyboard, accelerometer/gyroscope, orientation, "
                   "battery, safe area, keep-screen-awake and "

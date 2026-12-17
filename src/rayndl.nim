@@ -39,11 +39,12 @@ import rayndl/culling
 import rayndl/lights
 import rayndl/debugoverlay
 import rayndl/aseprite
+import rayndl/tilemap
 
 export types, window, input, shapes, textures, text, camera3d
 export raymath, coreutils, audio, images, textutils, models
 export customshaders, vr, rlgl, raygui, reasings, mobile
-export culling, lights, debugoverlay, aseprite
+export culling, lights, debugoverlay, aseprite, tilemap
 # gestures is re-exported through input (export gestures there)
 
 # ---------------------------------------------------------- colors (raylib)

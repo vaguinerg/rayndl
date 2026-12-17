@@ -366,6 +366,7 @@ also importable individually as `rayndl/<module>`.
 | `mobile` | rayndl extension (not raylib API): virtual keyboard on demand, accelerometer/gyroscope, orientation, battery, safe area, keep-screen-awake, vibration — see the mobile section below |
 | `debugoverlay` | rayndl extension: one-call performance debug panel (`DrawDebugOverlay`) — frame-time history graph, CPU record/submit time, draw calls, triangles, uploads, live GPU resources; see the debug overlay section below |
 | `aseprite` | rayndl extension: complete Aseprite sprites and animation — binary `.aseprite` and JSON+PNG packed, all blend modes, tags with repeat, slices, tilemaps; see the aseprite section below |
+| `tilemap` | rayndl extension: complete Tiled and LDtk tilemaps in one model — TMX/TMJ/TSX/templates/world, LDtk multi-worlds/IntGrid/AutoLayer/entities, collision queries, culled parallax drawing; see the tilemap section below |
 | `lights` | rayndl extension: **simplified** light and shadow implementation — ambient, one unified light type (point/spot/directional) in an SSBO, up to 4 shadow-casting lights; see the lights section below |
 | `backend` | internal SDL_GPU layer: device, batching, pipelines, frame |
 | `shaders` | embedded shader blobs (generated) |
@@ -602,6 +603,32 @@ DrawAsepriteAnimation(anim, position)
 ```
 
 Full documentation is in **[ASEPRITE.md](ASEPRITE.md)**.
+
+## Tilemap extension
+
+`tilemap` loads Tiled and LDtk levels into one normalized
+model — worlds, levels, layers, cells, objects/entities,
+typed properties, tilesets and collision — with the same
+code for either editor: TMX/TMJ, external TSX/TSJ
+tilesets, templates, `.world` files, CSV/base64 tile data
+(zlib/gzip/zstd), infinite maps, all four orientations,
+animated tiles and custom classes on the Tiled side;
+multi-worlds, external levels, IntGrid, AutoLayer and
+entities with typed fields on the LDtk side. Drawing
+culls to the visible region and honours parallax, opacity
+and tile animation; collision is queried by cell,
+rectangle, circle or area. Parsing is bounds-checked: a
+malformed file returns an invalid map and logs, never
+crashes.
+
+```nim
+let map = LoadTilemap("levels/world.ldtk")  # or .tmx
+let level = GetTilemapLevel(map, "Level_0")
+UpdateTilemap(map, GetFrameTime())
+DrawTilemap(map, level, camera)
+```
+
+Full documentation is in **[TILEMAP.md](TILEMAP.md)**.
 
 ## Debug overlay extension
 
