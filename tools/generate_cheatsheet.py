@@ -957,6 +957,15 @@ EXTENSIONS = {
     "Vector3ToFloat", "rayndlMain",
     "vec2", "vec3", "vec4", "rect", "color",
     "length", "normalize", "cross", "dot",
+    # culling extensions (frustum / 2D / opaque no-blend)
+    "rlEnableFrustumCulling", "rlDisableFrustumCulling",
+    "rlIsFrustumCullingEnabled", "rlSetFrustumCullingMargin",
+    "rlGetFrustumCullingMargin", "rlEnableOpaqueNoBlend",
+    "rlDisableOpaqueNoBlend", "rlIsOpaqueNoBlendEnabled",
+    "rlEnable2DCulling", "rlDisable2DCulling",
+    "rlIs2DCullingEnabled", "rlSet2DCullingMargin",
+    "rlGet2DCullingMargin", "Get2DDrawnCount",
+    "Get2DCulledCount", "reset2DCullingStats",
 }
 # Marked inline as rayndl extensions inside their module section.
 INLINE_EXTENSIONS = set()

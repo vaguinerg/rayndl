@@ -195,6 +195,22 @@ optimizations came out of profiling on a Galaxy A17 (Mali-G68,
   on-device verification. There is no mesh LOD; culling plus
   mipmaps are the distance tools.
 
+- **2D culling on by default**
+  (`rlDisable2DCulling()` opts out): shapes, texture, text
+  (whole string, then per glyph) and aseprite draws whose
+  conservative bounds — transformed by the active `Camera2D`
+  — are provably outside the current target (screen or render
+  texture) and scissor are skipped before any vertex
+  emission or upload. It must not change the image: custom
+  shaders, VR, rlgl draws and the render-scale scene are
+  never 2D-culled, and non-finite bounds always draw.
+  `rlSet2DCullingMargin(px)` sets the target-pixel slack
+  (default 2); `Get2DDrawnCount()` / `Get2DCulledCount()`
+  report the last completed frame (also in the debug
+  overlay). Tilemap already culls by visible region; raygui
+  controls keep their input logic and only their internal
+  primitives gate.
+
 - **Opaque no-blend on by default**
   (`rlDisableOpaqueNoBlend()` opts out;
   `FLAG_OPAQUE_NO_BLEND_HINT` remains accepted as a no-op): a
@@ -271,8 +287,9 @@ normals/tangents on the static path are normalized snorm8
 static path; `animVertices`/`animNormals` deform lazily (see
 GPU skinning above); GPU skinning caps at 128 bones with weights
 in 1/255 steps; `gl_InstanceID` is the real instance index;
-frustum culling and opaque no-blend are on by default with
-opt-outs (custom vertex shaders are excluded from culling;
+frustum culling, 2D culling and opaque no-blend are on by
+default with opt-outs (custom shaders are excluded from
+culling;
 render scale stays opt-in, trades scene sharpness and
 composites premultiplied); ASTC has no general decoder/encoder and KTX2
 supercompression is unsupported; and mipmaps are now actually
@@ -719,9 +736,9 @@ python3 tools/check_api_coverage.py   # 880/880 functions, types, enum values
 nim c -r tests/test_rayndl.nim        # one test file
 ```
 
-The suite is seventeen files in `tests/` (the original eleven plus
+The suite is twenty-five files in `tests/` (including
 `test_raygui`, `test_reasings`, `test_mobile`, `test_culling`,
-`test_astc_mipmap` and `test_perf_final`). Coverage scripts:
+`test_culling2d`, `test_astc_mipmap` and `test_perf_final`). Coverage scripts:
 `tools/check_raygui_coverage.py` (57/57) and
 `check_reasings_coverage.py` (28/28).
 Math/CPU asserts always run; with a GPU available (Vulkan/Metal) the

@@ -118,6 +118,7 @@ proc DrawDebugOverlay*(x, y: int) =
       fmt"verts {st.vertices}  inst {st.instances}",
     fmt"pipes {st.pipelineSwitches}  texbind {st.textureBinds}  " &
       fmt"passes {st.renderPasses}  segs {st.segments}",
+    fmt"2d drawn {st.culling2dDrawn}  culled {st.culling2dCulled}",
     fmt"upload vtx {fmtBytes(st.vertexUploadBytes)}  " &
       fmt"uniform {fmtBytes(st.uniformBytes)}" &
       (if st.boneUploadBytes > 0:

@@ -738,6 +738,7 @@ proc emitTexQuad(texture: Texture2D, corners: array[4, Vector2],
                  u0, v0, u1, v1: float32, tint: Color) =
   ## corners in perimeter order: top-left, top-right, bottom-right,
   ## bottom-left (already transformed).
+  if not visible2dPoints(corners): return
   batchBegin(pkTri, tkColor, texture.internalTex,
              texture.internalSampler, slim = true, quad = true)
   quad2dUv(corners[0], corners[1], corners[2], corners[3], tint,
@@ -816,6 +817,18 @@ proc DrawTextureNPatch*(texture: Texture2D, nPatchInfo: NPatchInfo,
   ## Nine-patch (or three-patch vertical/horizontal): corners keep
   ## their size, edges/center stretch. When dest is smaller than the
   ## borders, borders shrink proportionally.
+  block:
+    let a0 = rotation * DEG2RAD
+    let ca0 = cos(a0); let sa0 = sin(a0)
+    proc rot0(p: Vector2): Vector2 =
+      let dx = p.x - origin.x
+      let dy = p.y - origin.y
+      vec2(dest.x + ca0 * dx - sa0 * dy,
+           dest.y + sa0 * dx + ca0 * dy)
+    if not visible2dPointsPrecheck(
+        [rot0(vec2(0, 0)), rot0(vec2(dest.width, 0)),
+         rot0(vec2(dest.width, dest.height)),
+         rot0(vec2(0, dest.height))]): return
   let texture = resolveTexture(texture)
   if texture.internalTex == nil: return
   let src = nPatchInfo.source

@@ -237,8 +237,10 @@ EndDrawing()
 let hudBytes = backend.frameVertexUploadBytes
 echo "  HUD upload: ", hudBytes, " bytes (full batch would be ",
      (100 + 10) * 6 * 192, ")"
-check(hudBytes == 110 * 64,
-      "HUD slim upload is 110 quads x 64 bytes")
+check(hudBytes == Get2DDrawnCount() * 64 and
+      Get2DCulledCount() > 0,
+      "HUD slim upload is drawn quads x 64 bytes " &
+      "(off-screen glyphs 2D-culled)")
 
 # Custom shader in the middle: slim -> full -> slim, order kept.
 let greenFs = """

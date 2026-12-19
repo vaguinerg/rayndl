@@ -1,5 +1,5 @@
-## culling.nim — frustum culling + opaque no-blend switches
-## (rayndl extensions, not raylib).
+## culling.nim — frustum culling, 2D culling + opaque no-blend
+## switches (rayndl extensions, not raylib).
 ##
 ## Pure math + a small amount of global state. This module imports
 ## only `types` and `std/math`: no SDL, no backend, no GPU. It can be
@@ -15,6 +15,22 @@
 ##   rlIsFrustumCullingEnabled()     ## query the switch
 ##   rlSetFrustumCullingMargin(m)    ## extra world-space slack, >= 0
 ##   rlGetFrustumCullingMargin()
+##   rlEnable2DCulling()             ## 2D culling on (default)
+##   rlDisable2DCulling()            ## opt out of 2D culling
+##   rlIs2DCullingEnabled()          ## query the switch
+##   rlSet2DCullingMargin(px)        ## target-pixel slack, default 2
+##   rlGet2DCullingMargin()
+##   Get2DDrawnCount()               ## gated 2D draws drawn, last frame
+##   Get2DCulledCount()              ## gated 2D draws culled, last frame
+##
+## 2D culling is also ON by default and follows the same rule:
+## a shapes/texture/text/aseprite draw is skipped only when its
+## conservative bounds, transformed by the active Camera2D, are
+## provably outside the current target (and scissor). Custom
+## shaders, VR, rlgl draws and the render-scale scene are never
+## 2D-culled; non-finite bounds always draw. The backend owns
+## the transform/target test (`visible2d`); this module owns
+## the switch, margin and counters.
 ##
 ## Culling is ON by default: it must never change what is drawn,
 ## only skip draws whose bounding sphere is provably outside the
@@ -543,3 +559,130 @@ proc sphereFogVisible*(s: BoundingSphere): bool =
 proc fogCullingStats*(): tuple[drawn, culled: int] {.inline.} =
   ## Gated draws the last lit pass drew vs fog-culled.
   (fogDrawnCount, fogCulledCount)
+
+
+# -------------------------------------------------------- 2D culling
+# State + pure intersection math. The backend transforms draw
+# bounds by the active Camera2D into target pixels and calls
+# rectVisibleInTarget; counters snapshot at endFrame so the
+# public getters describe the last completed frame (draws made
+# into a render texture before BeginDrawing belong to that
+# frame and are not wiped by BeginDrawing).
+
+var
+  culling2dEnabled = true       # default on; rlDisable* opts out
+  culling2dMargin: float32 = 2  # target pixels of slack
+  drawn2dCurrent: int
+  culled2dCurrent: int
+  drawn2dLast: int
+  culled2dLast: int
+  has2dLastFrame: bool
+
+proc rlEnable2DCulling*() =
+  ## rayndl extension: enable automatic 2D culling (the
+  ## default). Shapes, texture, text and aseprite draws whose
+  ## conservative bounds are provably outside the current
+  ## target/scissor are skipped before any vertex emission;
+  ## it must not change the rendered image. Custom shaders,
+  ## VR, rlgl draws and the render-scale scene are excluded.
+  culling2dEnabled = true
+
+proc rlDisable2DCulling*() =
+  ## rayndl extension: opt out of automatic 2D culling
+  ## (on by default).
+  culling2dEnabled = false
+
+proc rlIs2DCullingEnabled*(): bool {.inline.} =
+  ## rayndl extension: true while 2D culling is enabled.
+  culling2dEnabled
+
+proc rlSet2DCullingMargin*(marginPx: float32) =
+  ## rayndl extension: slack in target pixels added around
+  ## every 2D draw's bounds before testing (default 2, which
+  ## covers SDF antialiasing, thin lines and clip rounding).
+  ## Negative or NaN values are stored as 0.
+  culling2dMargin =
+    if isFinite32(marginPx): max(marginPx, 0.0'f32) else: 0
+
+proc rlGet2DCullingMargin*(): float32 {.inline.} =
+  ## rayndl extension: current 2D culling margin in target
+  ## pixels (see setter).
+  culling2dMargin
+
+proc rectVisibleInTarget*(bounds: Rectangle, targetW, targetH: int,
+                          scissor: array[4, int], hasScissor: bool,
+                          marginPx: float32): bool =
+  ## Pure test: may `bounds` (already in target pixels) paint
+  ## anything inside a targetW x targetH target, intersected
+  ## with `scissor` when `hasScissor`? Non-finite bounds or a
+  ## non-finite margin resolve to visible; an empty scissor
+  ## (width or height <= 0) paints nothing, so finite bounds
+  ## are culled. Bounds are normalized, so negative width or
+  ## height (flipped draws) test correctly. Touching an edge
+  ## counts as visible.
+  if not (isFinite32(bounds.x) and isFinite32(bounds.y) and
+          isFinite32(bounds.width) and isFinite32(bounds.height) and
+          isFinite32(marginPx)):
+    return true
+  if targetW <= 0 or targetH <= 0:
+    return true # unknown target: never cull
+  let m = max(marginPx, 0.0'f32)
+  var loX = min(bounds.x, bounds.x + bounds.width) - m
+  var hiX = max(bounds.x, bounds.x + bounds.width) + m
+  var loY = min(bounds.y, bounds.y + bounds.height) - m
+  var hiY = max(bounds.y, bounds.y + bounds.height) + m
+  var clipLoX = 0.0'f32
+  var clipLoY = 0.0'f32
+  var clipHiX = targetW.float32
+  var clipHiY = targetH.float32
+  if hasScissor:
+    if scissor[2] <= 0 or scissor[3] <= 0:
+      return false
+    clipLoX = max(clipLoX, scissor[0].float32)
+    clipLoY = max(clipLoY, scissor[1].float32)
+    clipHiX = min(clipHiX, (scissor[0] + scissor[2]).float32)
+    clipHiY = min(clipHiY, (scissor[1] + scissor[3]).float32)
+    if clipHiX < clipLoX or clipHiY < clipLoY:
+      return false
+  hiX >= clipLoX and loX <= clipHiX and
+    hiY >= clipLoY and loY <= clipHiY
+
+proc record2DCulling*(visible: bool) {.inline.} =
+  ## Internal (backend gate): count one gated 2D draw.
+  if visible: inc drawn2dCurrent
+  else: inc culled2dCurrent
+
+proc finish2DCullingFrame*() =
+  ## Internal (backend endFrame): snapshot the counters as
+  ## the last completed frame and start a fresh count.
+  drawn2dLast = drawn2dCurrent
+  culled2dLast = culled2dCurrent
+  drawn2dCurrent = 0
+  culled2dCurrent = 0
+  has2dLastFrame = true
+
+proc reset2DCullingStats*() =
+  ## rayndl extension: zero the 2D culling counters (current
+  ## and last frame).
+  drawn2dCurrent = 0
+  culled2dCurrent = 0
+  drawn2dLast = 0
+  culled2dLast = 0
+  has2dLastFrame = false
+
+proc Get2DDrawnCount*(): int {.inline.} =
+  ## rayndl extension: gated 2D draws drawn in the last
+  ## completed frame (the current frame's count before the
+  ## first frame completes). Composite draws count their
+  ## gated parts (glyphs, segments, nine-patch quads).
+  if has2dLastFrame: drawn2dLast else: drawn2dCurrent
+
+proc Get2DCulledCount*(): int {.inline.} =
+  ## rayndl extension: gated 2D draws culled in the last
+  ## completed frame (the current frame's count before the
+  ## first frame completes).
+  if has2dLastFrame: culled2dLast else: culled2dCurrent
+
+proc culling2dStats*(): tuple[drawn, culled: int] {.inline.} =
+  ## Internal: current-frame counters (tests/bench).
+  (drawn2dCurrent, culled2dCurrent)

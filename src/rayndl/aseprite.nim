@@ -34,7 +34,7 @@
 ## Full documentation: ASEPRITE.md in the repository root.
 
 import std/[algorithm, json, math, os, strutils, tables]
-import types, window, textures, images, coreutils
+import types, window, textures, images, coreutils, backend
 
 # ------------------------------------------------------------ types
 
@@ -1823,6 +1823,21 @@ proc DrawAsepritePro*(aseprite: Aseprite, frame: int,
   if frame notin 0 ..< data.frames.len: return
   let info = data.frames[frame]
   if info.rect.width <= 0 or info.rect.height <= 0: return
+  block:
+    # Gate on the full destination quad before any upload:
+    # trimming only shrinks it, so this is conservative.
+    let ga = rotation * PI.float32 / 180
+    let gca = cos(ga); let gsa = sin(ga)
+    proc grot(p: Vector2): Vector2 =
+      let dx = p.x - origin.x
+      let dy = p.y - origin.y
+      vec2(dest.x + gca * dx - gsa * dy,
+           dest.y + gsa * dx + gca * dy)
+    if not begin2DCullingGateCorners(
+        [grot(vec2(0, 0)), grot(vec2(dest.width, 0)),
+         grot(vec2(dest.width, dest.height)),
+         grot(vec2(0, dest.height))]): return
+  defer: end2DCullingGate()
   ensureUploaded(data)
   if info.page notin 0 ..< data.pages.len: return
   let scaleX = dest.width / info.sourceWidth.float32
@@ -1879,6 +1894,8 @@ proc DrawAsepriteSlice*(aseprite: Aseprite,
   if not IsAsepriteValid(aseprite): return
   let data = aseprite.internalData
   if slice.bounds.width <= 0 or slice.bounds.height <= 0: return
+  if not begin2DCullingGate(dest): return
+  defer: end2DCullingGate()
   let key = slice.name & "@" & $slice.frame
   if key notin data.sliceTextures:
     if not IsWindowReady(): return

@@ -73,15 +73,18 @@ proc shapeUv(): Vector2 =
 proc shapeVert(p: Vector2, col: Color) =
   vert2d(p, col, shapeUv())
 proc shapeTri(a, b, c: Vector2, col: Color) =
+  if not visible2dPoints([a, b, c]): return
   shapeBatch(pkTri)
   shapeVert(a, col); shapeVert(b, col); shapeVert(c, col)
 proc shapeQuad(a, b, c, d: Vector2, col: Color) =
   ## a-b-c-d in order (perimeter): one quad, 4 slim vertices +
   ## 6 indices on the slim path.
+  if not visible2dPoints([a, b, c, d]): return
   shapeBatch(pkTri, quad = true)
   let uv = shapeUv()
   quad2dUv(a, b, c, d, col, [uv, uv, uv, uv])
 proc shapeLine(a, b: Vector2, col: Color) =
+  if not visible2dPoints([a, b]): return
   shapeBatch(pkLine)
   shapeVert(a, col); shapeVert(b, col)
 proc shapeThickLine(a, b: Vector2, thick: float32, col: Color) =
@@ -90,6 +93,9 @@ proc shapeThickLine(a, b: Vector2, thick: float32, col: Color) =
   if len < 1e-6: return
   let n = vec2(-d.y / len, d.x / len) * (thick / 2)
   shapeQuad(a + n, b + n, b - n, a - n, col)
+
+proc circleBounds(center: Vector2, radius: float32): Rectangle =
+  rect(center.x - radius, center.y - radius, radius * 2, radius * 2)
 
 proc DrawPixelV*(position: Vector2, color: Color) =
   let s = 1.0'f32 / screenScale()
@@ -112,6 +118,8 @@ proc DrawLineBezier*(startPos, endPos: Vector2, thick: float32,
   ## (start + (end-start)/2 in x, etc. — see rshapes.c).
   let c1 = vec2(startPos.x + (endPos.x - startPos.x) / 2, startPos.y)
   let c2 = vec2(endPos.x - (endPos.x - startPos.x) / 2, endPos.y)
+  if not visible2dPointsPrecheck([startPos, c1, c2, endPos],
+                                 abs(thick) / 2): return
   const Steps = 24
   var prev = startPos
   for i in 1 .. Steps:
@@ -123,11 +131,13 @@ proc DrawLineBezier*(startPos, endPos: Vector2, thick: float32,
     shapeThickLine(prev, p, thick, color)
     prev = p
 proc DrawLineStrip*(points: openArray[Vector2], color: Color) =
+  if points.len >= 2 and not visible2dPointsPrecheck(points): return
   for i in 0 ..< points.len - 1:
     shapeLine(points[i], points[i + 1], color)
 
 proc DrawCircleSector*(center: Vector2, radius, startAngle, endAngle: float32,
                        segments: int, color: Color) =
+  if not visible2dPrecheck(circleBounds(center, radius)): return
   let segs = if segments > 0: segments else: segmentsFor(radius)
   shapeBatch(pkTri)
   for i in 0 ..< segs:
@@ -143,6 +153,7 @@ proc DrawCircleSector*(center: Vector2, radius, startAngle, endAngle: float32,
 proc DrawCircleSectorLines*(center: Vector2, radius, startAngle,
                             endAngle: float32, segments: int,
                             color: Color) =
+  if not visible2dPrecheck(circleBounds(center, radius)): return
   let segs = if segments > 0: segments else: segmentsFor(radius)
   var prev = vec2(center.x + cos(startAngle * DEG2RAD) * radius,
                   center.y + sin(startAngle * DEG2RAD) * radius)
@@ -157,6 +168,7 @@ proc DrawCircleSectorLines*(center: Vector2, radius, startAngle,
 proc DrawCircleGradient*(centerX, centerY: int, radius: float32,
                          inner, outer: Color) =
   let center = vec2(centerX.float32, centerY.float32)
+  if not visible2dPrecheck(circleBounds(center, radius)): return
   let segs = segmentsFor(radius)
   shapeBatch(pkTri)
   for i in 0 ..< segs:
@@ -168,6 +180,8 @@ proc DrawCircleGradient*(centerX, centerY: int, radius: float32,
     shapeVert(vec2(center.x + cos(a1) * radius, center.y + sin(a1) * radius),
            outer)
 proc DrawCircleV*(center: Vector2, radius: float32, color: Color) =
+  if not begin2DCullingGate(circleBounds(center, radius)): return
+  defer: end2DCullingGate()
   if shapesTextureIsDefault:
     shapeBatch(pkTri, quad = true)
     if sdfQuad2d(rect(center.x - radius, center.y - radius,
@@ -177,6 +191,7 @@ proc DrawCircleV*(center: Vector2, radius: float32, color: Color) =
 proc DrawCircle*(centerX, centerY: int, radius: float32, color: Color) =
   DrawCircleV(vec2(centerX.float32, centerY.float32), radius, color)
 proc DrawCircleLinesV*(center: Vector2, radius: float32, color: Color) =
+  if not visible2dPrecheck(circleBounds(center, radius)): return
   let segs = segmentsFor(radius)
   shapeBatch(pkLine)
   for i in 0 ..< segs:
@@ -192,6 +207,9 @@ proc DrawCircleLines*(centerX, centerY: int, radius: float32,
 
 proc DrawEllipse*(centerX, centerY: int, radiusH, radiusV: float32,
                   color: Color) =
+  if not begin2DCullingGate(rect(centerX.float32 - radiusH,
+      centerY.float32 - radiusV, radiusH * 2, radiusV * 2)): return
+  defer: end2DCullingGate()
   if shapesTextureIsDefault:
     shapeBatch(pkTri, quad = true)
     if sdfQuad2d(rect(centerX.float32 - radiusH,
@@ -211,6 +229,8 @@ proc DrawEllipse*(centerX, centerY: int, radiusH, radiusV: float32,
            color)
 proc DrawEllipseLines*(centerX, centerY: int, radiusH, radiusV: float32,
                        color: Color) =
+  if not visible2dPrecheck(rect(centerX.float32 - radiusH,
+      centerY.float32 - radiusV, radiusH * 2, radiusV * 2)): return
   let center = vec2(centerX.float32, centerY.float32)
   let segs = segmentsFor(max(radiusH, radiusV))
   shapeBatch(pkLine)
@@ -224,6 +244,8 @@ proc DrawEllipseLines*(centerX, centerY: int, radiusH, radiusV: float32,
 
 proc DrawRing*(center: Vector2, innerRadius, outerRadius, startAngle,
                endAngle: float32, segments: int, color: Color) =
+  if not begin2DCullingGate(circleBounds(center, outerRadius)): return
+  defer: end2DCullingGate()
   if shapesTextureIsDefault and segments <= 0 and
      abs(abs(endAngle - startAngle) - 360) < 0.01 and
      outerRadius > 0:
@@ -252,6 +274,7 @@ proc DrawRing*(center: Vector2, innerRadius, outerRadius, startAngle,
     shapeVert(i0, color); shapeVert(o1, color); shapeVert(i1, color)
 proc DrawRingLines*(center: Vector2, innerRadius, outerRadius, startAngle,
                     endAngle: float32, segments: int, color: Color) =
+  if not visible2dPrecheck(circleBounds(center, outerRadius)): return
   let segs = if segments > 0: segments else: segmentsFor(outerRadius)
   for i in 0 ..< segs:
     let a0 = (startAngle + (endAngle - startAngle) * i.float32 /
@@ -298,6 +321,7 @@ proc DrawRectanglePro*(rec: Rectangle, origin: Vector2, rotation: float32,
          rot(vec2(rec.width, rec.height)), rot(vec2(0, rec.height)), color)
 proc DrawRectangleGradientEx*(rec: Rectangle, topLeft, bottomLeft,
                               topRight, bottomRight: Color) =
+  if not visible2d(rec): return
   shapeBatch(pkTri)
   shapeVert(vec2(rec.x, rec.y), topLeft)
   shapeVert(vec2(rec.x + rec.width, rec.y), topRight)
@@ -314,6 +338,8 @@ proc DrawRectangleGradientH*(posX, posY, width, height: int,
   DrawRectangleGradientEx(rect(posX.float32, posY.float32, width.float32,
                                height.float32), left, left, right, right)
 proc DrawRectangleLines*(posX, posY, width, height: int, color: Color) =
+  if not visible2dPrecheck(rect(posX.float32, posY.float32,
+                                width.float32, height.float32)): return
   let x = posX.float32; let y = posY.float32
   let w = width.float32; let h = height.float32
   shapeLine(vec2(x, y), vec2(x + w, y), color)
@@ -322,6 +348,7 @@ proc DrawRectangleLines*(posX, posY, width, height: int, color: Color) =
   shapeLine(vec2(x, y + h), vec2(x, y), color)
 proc DrawRectangleLinesEx*(rec: Rectangle, lineThick: float32,
                            color: Color) =
+  if not visible2dPrecheck(rec): return
   let t = lineThick
   DrawRectangleRec(rect(rec.x, rec.y, rec.width, t), color)
   DrawRectangleRec(rect(rec.x, rec.y + rec.height - t, rec.width, t), color)
@@ -346,6 +373,8 @@ proc roundedPoints(rec: Rectangle, roundness: float32,
 
 proc DrawRectangleRounded*(rec: Rectangle, roundness: float32,
                            segments: int, color: Color) =
+  if not begin2DCullingGate(rec): return
+  defer: end2DCullingGate()
   if shapesTextureIsDefault and rec.height > 0:
     shapeBatch(pkTri, quad = true)
     let r = min(rec.width, rec.height) / 2 *
@@ -362,11 +391,14 @@ proc DrawRectangleRounded*(rec: Rectangle, roundness: float32,
 proc DrawRectangleRoundedLinesEx*(rec: Rectangle, roundness: float32,
                                   segments: int, lineThick: float32,
                                   color: Color) =
+  if not visible2dPrecheck(rec, abs(lineThick) / 2 *
+                           screenScale()): return
   let pts = roundedPoints(rec, roundness, segments)
   for i in 0 ..< pts.len:
     shapeThickLine(pts[i], pts[(i + 1) mod pts.len], lineThick, color)
 proc DrawRectangleRoundedLines*(rec: Rectangle, roundness: float32,
                                 segments: int, color: Color) =
+  if not visible2dPrecheck(rec): return
   let pts = roundedPoints(rec, roundness, segments)
   for i in 0 ..< pts.len:
     shapeLine(pts[i], pts[(i + 1) mod pts.len], color)
@@ -374,11 +406,14 @@ proc DrawRectangleRoundedLines*(rec: Rectangle, roundness: float32,
 proc DrawTriangle*(v1, v2, v3: Vector2, color: Color) =
   shapeTri(v1, v2, v3, color)
 proc DrawTriangleLines*(v1, v2, v3: Vector2, color: Color) =
+  if not visible2dPointsPrecheck([v1, v2, v3]): return
   shapeLine(v1, v2, color); shapeLine(v2, v3, color); shapeLine(v3, v1, color)
 proc DrawTriangleFan*(points: openArray[Vector2], color: Color) =
+  if points.len >= 3 and not visible2dPointsPrecheck(points): return
   for i in 1 ..< points.len - 1:
     shapeTri(points[0], points[i], points[i + 1], color)
 proc DrawTriangleStrip*(points: openArray[Vector2], color: Color) =
+  if points.len >= 3 and not visible2dPointsPrecheck(points): return
   for i in 0 ..< points.len - 2:
     shapeTri(points[i], points[i + 1], points[i + 2], color)
 
@@ -389,6 +424,7 @@ proc polyPoint(center: Vector2, radius, rotation: float32,
 proc DrawPoly*(center: Vector2, sides: int, radius, rotation: float32,
                color: Color) =
   if sides < 3: return
+  if not visible2dPrecheck(circleBounds(center, radius)): return
   shapeBatch(pkTri)
   for i in 0 ..< sides:
     shapeVert(center, color)
@@ -397,6 +433,8 @@ proc DrawPoly*(center: Vector2, sides: int, radius, rotation: float32,
 proc DrawPolyLinesEx*(center: Vector2, sides: int, radius, rotation,
                       lineThick: float32, color: Color) =
   if sides < 3: return
+  if not visible2dPrecheck(circleBounds(center, radius),
+                           abs(lineThick) / 2 * screenScale()): return
   for i in 0 ..< sides:
     shapeThickLine(polyPoint(center, radius, rotation, i, sides),
                 polyPoint(center, radius, rotation, i + 1, sides),
@@ -404,6 +442,7 @@ proc DrawPolyLinesEx*(center: Vector2, sides: int, radius, rotation,
 proc DrawPolyLines*(center: Vector2, sides: int, radius, rotation: float32,
                     color: Color) =
   if sides < 3: return
+  if not visible2dPrecheck(circleBounds(center, radius)): return
   for i in 0 ..< sides:
     shapeLine(polyPoint(center, radius, rotation, i, sides),
            polyPoint(center, radius, rotation, i + 1, sides), color)
@@ -502,6 +541,7 @@ proc drawSplineSegments(segments: openArray[seq[Vector2]], thick: float32,
 proc DrawSplineSegmentLinear*(p1, p2: Vector2, thick: float32,
                               color: Color) =
   ## Draw spline segment: Linear, 2 points.
+  if not visible2dPointsPrecheck([p1, p2], abs(thick) / 2): return
   let delta = vec2(p2.x - p1.x, p2.y - p1.y)
   let length = sqrt(delta.x * delta.x + delta.y * delta.y)
   if length > 0 and thick > 0:
@@ -515,24 +555,32 @@ proc DrawSplineSegmentLinear*(p1, p2: Vector2, thick: float32,
 proc DrawSplineSegmentBasis*(p1, p2, p3, p4: Vector2, thick: float32,
                              color: Color) =
   ## Draw spline segment: B-Spline, 4 points.
+  if not visible2dPointsPrecheck([p1, p2, p3, p4],
+                                 abs(thick) / 2): return
   drawSplineSegments(
     [splineCenters(proc(t: float32): Vector2 =
        GetSplinePointBasis(p1, p2, p3, p4, t))], thick, color)
 proc DrawSplineSegmentCatmullRom*(p1, p2, p3, p4: Vector2, thick: float32,
                                   color: Color) =
   ## Draw spline segment: Catmull-Rom, 4 points.
+  if not visible2dPointsPrecheck([p1, p2, p3, p4],
+                                 abs(thick) / 2): return
   drawSplineSegments(
     [splineCenters(proc(t: float32): Vector2 =
        GetSplinePointCatmullRom(p1, p2, p3, p4, t))], thick, color)
 proc DrawSplineSegmentBezierQuadratic*(p1, c2, p3: Vector2, thick: float32,
                                        color: Color) =
   ## Draw spline segment: Quadratic Bezier, 2 points, 1 control point.
+  if not visible2dPointsPrecheck([p1, c2, p3],
+                                 abs(thick) / 2): return
   drawSplineSegments(
     [splineCenters(proc(t: float32): Vector2 =
        GetSplinePointBezierQuad(p1, c2, p3, t))], thick, color)
 proc DrawSplineSegmentBezierCubic*(p1, c2, c3, p4: Vector2, thick: float32,
                                    color: Color) =
   ## Draw spline segment: Cubic Bezier, 2 points, 2 control points.
+  if not visible2dPointsPrecheck([p1, c2, c3, p4],
+                                 abs(thick) / 2): return
   drawSplineSegments(
     [splineCenters(proc(t: float32): Vector2 =
        GetSplinePointBezierCubic(p1, c2, c3, p4, t))], thick, color)
@@ -541,6 +589,7 @@ proc DrawSplineLinear*(points: openArray[Vector2], thick: float32,
                        color: Color) =
   ## Draw spline: Linear, minimum 2 points.
   if points.len < 2: return
+  if not visible2dPointsPrecheck(points, abs(thick) / 2): return
   var scale = 0.0'f32
   for i in 0 ..< points.len - 1:
     let delta = vec2(points[i + 1].x - points[i].x,
@@ -559,6 +608,7 @@ proc DrawSplineBasis*(points: openArray[Vector2], thick: float32,
                       color: Color) =
   ## Draw spline: B-Spline, minimum 4 points.
   if points.len < 4: return
+  if not visible2dPointsPrecheck(points, abs(thick) / 2): return
   var segments: seq[seq[Vector2]]
   for i in 0 ..< points.len - 3:
     let p1 = points[i]; let p2 = points[i + 1]
@@ -572,6 +622,7 @@ proc DrawSplineCatmullRom*(points: openArray[Vector2], thick: float32,
                            color: Color) =
   ## Draw spline: Catmull-Rom, minimum 4 points.
   if points.len < 4: return
+  if not visible2dPointsPrecheck(points, abs(thick) / 2): return
   var segments: seq[seq[Vector2]]
   for i in 0 ..< points.len - 3:
     let p1 = points[i]; let p2 = points[i + 1]
@@ -586,6 +637,7 @@ proc DrawSplineBezierQuadratic*(points: openArray[Vector2], thick: float32,
   ## Draw spline: Quadratic Bezier, minimum 3 points (1 control point):
   ## [p1, c2, p3, c4...]
   if points.len >= 3:
+    if not visible2dPointsPrecheck(points, abs(thick) / 2): return
     var i = 0
     while i < points.len - 2:
       DrawSplineSegmentBezierQuadratic(points[i], points[i + 1],
@@ -596,6 +648,7 @@ proc DrawSplineBezierCubic*(points: openArray[Vector2], thick: float32,
   ## Draw spline: Cubic Bezier, minimum 4 points (2 control points):
   ## [p1, c2, c3, p4, c5, c6...]
   if points.len >= 4:
+    if not visible2dPointsPrecheck(points, abs(thick) / 2): return
     var i = 0
     while i < points.len - 3:
       DrawSplineSegmentBezierCubic(points[i], points[i + 1], points[i + 2],

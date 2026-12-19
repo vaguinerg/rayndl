@@ -1364,45 +1364,88 @@ template drawGlyphRun(font: Font, position: Vector2,
   ## Shared glyph loop; `source` is a codepoint iterable (an
   ## openArray[int] or the inline codepointsOf iterator, which
   ## allocates nothing). Glyph quads go through the slim indexed
-  ## 2D batch (4 vertices + 6 indices per glyph).
+  ## 2D batch (4 vertices + 6 indices per glyph). 2D culling:
+  ## a bounds prepass skips the whole run before batchBegin
+  ## when it is provably off-target; otherwise each glyph
+  ## gates individually (partially visible text).
   let f = if font.glyphCount > 0: font else: GetFontDefault()
   if f.baseSize != 0 and f.texture.internalTex != nil:
     let scale = fontSize / f.baseSize.float32
     let tw = f.texture.width.float32
     let th = f.texture.height.float32
-    var cx = position.x
-    var baseline = position.y + f.internalAscent * scale
-    # Grayscale atlases sample as alpha; color atlases (image fonts
-    # from LoadFontFromImage) sample as RGBA multiplied by the tint.
-    batchBegin(pkTri, if f.internalAlphaTex: tkAlpha else: tkColor,
-               f.texture.internalTex, f.texture.internalSampler,
-               slim = true, quad = true)
-    var prevCp = -1
-    for cp in source:
-      if cp == '\n'.ord:
-        cx = position.x
-        baseline += fontSize + textLineSpacing.float32
-        prevCp = -1
-        continue
-      if prevCp >= 0:
-        cx += kernAmount(f, prevCp, cp).float32 * scale
-      prevCp = cp
-      let g = glyphFor(f, cp)
-      let rec = g.internalRec
-      if rec.width > 0 and rec.height > 0:
-        let x0 = cx + g.offsetX.float32 * scale
-        let y0 = baseline + g.offsetY.float32 * scale
-        let x1 = x0 + rec.width * scale
-        let y1 = y0 + rec.height * scale
-        let u0 = rec.x / tw
-        let v0 = rec.y / th
-        let u1 = (rec.x + rec.width) / tw
-        let v1 = (rec.y + rec.height) / th
-        quad2dUv(vec2(x0, y0), vec2(x1, y0), vec2(x1, y1),
-                 vec2(x0, y1), tint,
-                 [vec2(u0, v0), vec2(u1, v0), vec2(u1, v1),
-                  vec2(u0, v1)])
-      cx += g.internalAdvance * scale + spacing
+    # Bounds prepass (no allocation, same advance math).
+    var hasBounds = false
+    var boundsFinite = true
+    var bLo = vec2(0, 0)
+    var bHi = vec2(0, 0)
+    block:
+      var cx = position.x
+      var baseline = position.y + f.internalAscent * scale
+      var prevCp = -1
+      for cp in source:
+        if cp == '\n'.ord:
+          cx = position.x
+          baseline += fontSize + textLineSpacing.float32
+          prevCp = -1
+          continue
+        if prevCp >= 0:
+          cx += kernAmount(f, prevCp, cp).float32 * scale
+        prevCp = cp
+        let g = glyphFor(f, cp)
+        let rec = g.internalRec
+        if rec.width > 0 and rec.height > 0:
+          let x0 = cx + g.offsetX.float32 * scale
+          let y0 = baseline + g.offsetY.float32 * scale
+          let x1 = x0 + rec.width * scale
+          let y1 = y0 + rec.height * scale
+          if not (x0 == x0 and y0 == y0 and x1 == x1 and y1 == y1):
+            boundsFinite = false
+          elif not hasBounds:
+            hasBounds = true
+            bLo = vec2(min(x0, x1), min(y0, y1))
+            bHi = vec2(max(x0, x1), max(y0, y1))
+          else:
+            bLo = vec2(min(bLo.x, min(x0, x1)),
+                       min(bLo.y, min(y0, y1)))
+            bHi = vec2(max(bHi.x, max(x0, x1)),
+                       max(bHi.y, max(y0, y1)))
+        cx += g.internalAdvance * scale + spacing
+    if hasBounds and (not boundsFinite or visible2dPrecheck(
+        rect(bLo.x, bLo.y, bHi.x - bLo.x, bHi.y - bLo.y))):
+      var cx = position.x
+      var baseline = position.y + f.internalAscent * scale
+      # Grayscale atlases sample as alpha; color atlases (image
+      # fonts from LoadFontFromImage) sample as RGBA * tint.
+      batchBegin(pkTri, if f.internalAlphaTex: tkAlpha else: tkColor,
+                 f.texture.internalTex, f.texture.internalSampler,
+                 slim = true, quad = true)
+      var prevCp = -1
+      for cp in source:
+        if cp == '\n'.ord:
+          cx = position.x
+          baseline += fontSize + textLineSpacing.float32
+          prevCp = -1
+          continue
+        if prevCp >= 0:
+          cx += kernAmount(f, prevCp, cp).float32 * scale
+        prevCp = cp
+        let g = glyphFor(f, cp)
+        let rec = g.internalRec
+        if rec.width > 0 and rec.height > 0:
+          let x0 = cx + g.offsetX.float32 * scale
+          let y0 = baseline + g.offsetY.float32 * scale
+          let x1 = x0 + rec.width * scale
+          let y1 = y0 + rec.height * scale
+          if visible2d(rect(x0, y0, x1 - x0, y1 - y0)):
+            let u0 = rec.x / tw
+            let v0 = rec.y / th
+            let u1 = (rec.x + rec.width) / tw
+            let v1 = (rec.y + rec.height) / th
+            quad2dUv(vec2(x0, y0), vec2(x1, y0), vec2(x1, y1),
+                     vec2(x0, y1), tint,
+                     [vec2(u0, v0), vec2(u1, v0), vec2(u1, v1),
+                      vec2(u0, v1)])
+        cx += g.internalAdvance * scale + spacing
 
 proc drawCodepoints(font: Font, codepoints: openArray[int],
                     position: Vector2, fontSize, spacing: float32,
@@ -1410,10 +1453,17 @@ proc drawCodepoints(font: Font, codepoints: openArray[int],
   drawGlyphRun(font, position, fontSize, spacing, tint, codepoints)
 
 type GlyphQuad = tuple[x0, y0, x1, y1, u0, v0, u1, v1: float32]
-var textLayoutCache: Table[Hash, seq[GlyphQuad]]
+type TextLayout = object
+  quads: seq[GlyphQuad]
+  bounds: Rectangle ## union of quads, relative to draw position
+  hasBounds: bool
+  built: bool
+var textLayoutCache: Table[Hash, TextLayout]
   ## Layout cache: (font atlas, baseSize, glyphCount, text,
-  ## fontSize, spacing, lineSpacing) -> glyph quads relative to
-  ## the draw position. Repeated HUD strings skip UTF-8 scan,
+  ## fontSize, spacing, lineSpacing) -> glyph quads + union
+  ## bounds relative to the draw position (the bounds feed
+  ## the 2D culling whole-string precheck). Repeated HUD
+  ## strings skip UTF-8 scan,
   ## glyph lookup and kerning entirely; only quad emission
   ## remains. Capped: cleared wholesale at 512 entries (HUD
   ## working sets are small; dynamic strings like FPS use the
@@ -1435,8 +1485,9 @@ proc DrawTextEx*(font: Font, text: string, position: Vector2,
       hash(text) !& hash(fontSize) !& hash(spacing) !&
       hash(textLineSpacing)
   h = !$h
-  var quads = textLayoutCache.getOrDefault(h)
-  if quads.len == 0 and text.len > 0:
+  var layout = textLayoutCache.getOrDefault(h)
+  if not layout.built and text.len > 0:
+    var quads: seq[GlyphQuad]
     let scale = fontSize / f.baseSize.float32
     let tw = f.texture.width.float32
     let th = f.texture.height.float32
@@ -1457,24 +1508,47 @@ proc DrawTextEx*(font: Font, text: string, position: Vector2,
       if rec.width > 0 and rec.height > 0:
         let x0 = cx + g.offsetX.float32 * scale
         let y0 = baseline + g.offsetY.float32 * scale
-        quads.add (x0, y0, x0 + rec.width * scale,
-                   y0 + rec.height * scale,
-                   rec.x / tw, rec.y / th,
-                   (rec.x + rec.width) / tw,
-                   (rec.y + rec.height) / th)
+        let q: GlyphQuad = (x0, y0, x0 + rec.width * scale,
+                 y0 + rec.height * scale,
+                 rec.x / tw, rec.y / th,
+                 (rec.x + rec.width) / tw,
+                 (rec.y + rec.height) / th)
+        quads.add q
+        if not layout.hasBounds:
+          layout.hasBounds = true
+          layout.bounds = rect(min(q.x0, q.x1), min(q.y0, q.y1),
+                               abs(q.x1 - q.x0), abs(q.y1 - q.y0))
+        else:
+          let loX = min(layout.bounds.x, min(q.x0, q.x1))
+          let loY = min(layout.bounds.y, min(q.y0, q.y1))
+          let hiX = max(layout.bounds.x + layout.bounds.width,
+                        max(q.x0, q.x1))
+          let hiY = max(layout.bounds.y + layout.bounds.height,
+                        max(q.y0, q.y1))
+          layout.bounds = rect(loX, loY, hiX - loX, hiY - loY)
       cx += g.internalAdvance * scale + spacing
+    layout.quads = quads
+    layout.built = true
     if textLayoutCache.len >= 512: textLayoutCache.clear()
-    textLayoutCache[h] = quads
+    textLayoutCache[h] = layout
+  if not layout.hasBounds:
+    return # no glyph quads (empty/space-only): nothing to draw
+  if not visible2dPrecheck(rect(position.x + layout.bounds.x,
+      position.y + layout.bounds.y, layout.bounds.width,
+      layout.bounds.height)):
+    return
   batchBegin(pkTri, if f.internalAlphaTex: tkAlpha else: tkColor,
              f.texture.internalTex, f.texture.internalSampler,
              slim = true, quad = true)
-  for q in quads:
-    quad2dUv(vec2(position.x + q.x0, position.y + q.y0),
-             vec2(position.x + q.x1, position.y + q.y0),
-             vec2(position.x + q.x1, position.y + q.y1),
-             vec2(position.x + q.x0, position.y + q.y1), tint,
-             [vec2(q.u0, q.v0), vec2(q.u1, q.v0),
-              vec2(q.u1, q.v1), vec2(q.u0, q.v1)])
+  for q in layout.quads:
+    if visible2d(rect(position.x + q.x0, position.y + q.y0,
+                      q.x1 - q.x0, q.y1 - q.y0)):
+      quad2dUv(vec2(position.x + q.x0, position.y + q.y0),
+               vec2(position.x + q.x1, position.y + q.y0),
+               vec2(position.x + q.x1, position.y + q.y1),
+               vec2(position.x + q.x0, position.y + q.y1), tint,
+               [vec2(q.u0, q.v0), vec2(q.u1, q.v0),
+                vec2(q.u1, q.v1), vec2(q.u0, q.v1)])
 
 proc DrawText*(text: string, posX, posY, fontSize: int, color: Color) =
   ## Draw text (using default font).

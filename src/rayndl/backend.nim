@@ -59,6 +59,7 @@ import sdl3 except Color, GamepadButton, GamepadAxis, Texture, BlendMode, PixelF
 import ./types
 import ./shaders
 import ./coreutils
+import ./culling
 
 
 const
@@ -1650,6 +1651,157 @@ proc clip2d*(screen: Vector2): array[4, float32] =
   [2.0'f32 * screen.x / t.w.float32 - 1.0'f32,
    1.0'f32 - 2.0'f32 * screen.y / t.h.float32, 0.0'f32, 1.0'f32]
 
+# ------------------------------------------------------ 2D culling gate
+# Draw paths call visible2d* BEFORE batchBegin with conservative
+# bounds in 2D world coordinates. The gate transforms the bounds
+# by the active Camera2D (toScreen: offset/rotation/zoom,
+# including negative zoom) and tests the resulting AABB against
+# the current target (screen or render texture) intersected
+# with the active scissor — exactly the area the draw could
+# paint. Only a provably-outside draw returns false; disabled
+# culling, a custom shader (vertex displacement), VR, the
+# render-scale scene, the lights shadow viewport and any
+# non-finite input all draw. rlgl never calls the gate.
+var culling2dSuppressDepth: int
+  ## > 0 while a composite draw (aseprite frame/slice, SDF
+  ## shape) already gated its whole bounds: inner gates pass
+  ## without recounting, so one public draw counts once.
+
+proc culling2dExcluded(): bool {.inline.} =
+  not ready or activeShader != nil or vrActive or sceneActive or
+    viewportOverrideOn or lightsOpaquePass
+
+proc gate2dScreenAabb(loX, loY, hiX, hiY: float32,
+                       extraMarginPx: float32,
+                       countDrawn: bool): bool =
+  ## Shared tail: test a target-pixel AABB and record counters.
+  ## `countDrawn=false` is the composite precheck: a culled
+  ## composite counts once, a visible one counts its parts.
+  if culling2dSuppressDepth > 0:
+    return true
+  if culling2dExcluded() or not rlIs2DCullingEnabled():
+    if countDrawn and ready: record2DCulling(true)
+    return true
+  let t = curTarget()
+  let hasScissor = scissorStack.len > 0 and scissorStack[^1][2] >= 0
+  let scissor = if hasScissor: scissorStack[^1]
+                else: [0, 0, 0, 0]
+  result = rectVisibleInTarget(
+    rect(loX, loY, hiX - loX, hiY - loY), t.w, t.h, scissor,
+    hasScissor, rlGet2DCullingMargin() + max(extraMarginPx, 0.0'f32))
+  if not result or countDrawn:
+    record2DCulling(result)
+
+proc visible2d*(bounds: Rectangle,
+                extraMarginPx: float32 = 0): bool =
+  ## Gate one 2D draw by its world-space bounds rectangle.
+  ## False only when provably outside target+scissor.
+  if culling2dSuppressDepth > 0:
+    return true
+  # Transform all four corners: rotation/negative zoom make
+  # the screen AABB differ from the world rect. Non-finite
+  # corners flow into rectVisibleInTarget, which draws.
+  let c0 = toScreen(vec2(bounds.x, bounds.y))
+  let c1 = toScreen(vec2(bounds.x + bounds.width, bounds.y))
+  let c2 = toScreen(vec2(bounds.x + bounds.width,
+                         bounds.y + bounds.height))
+  let c3 = toScreen(vec2(bounds.x, bounds.y + bounds.height))
+  # min/max would silently drop a NaN corner; check first.
+  if not (c0.x == c0.x and c0.y == c0.y and c1.x == c1.x and
+          c1.y == c1.y and c2.x == c2.x and c2.y == c2.y and
+          c3.x == c3.x and c3.y == c3.y):
+    if ready: record2DCulling(true)
+    return true
+  gate2dScreenAabb(min(min(c0.x, c1.x), min(c2.x, c3.x)),
+                   min(min(c0.y, c1.y), min(c2.y, c3.y)),
+                   max(max(c0.x, c1.x), max(c2.x, c3.x)),
+                   max(max(c0.y, c1.y), max(c2.y, c3.y)),
+                   extraMarginPx, countDrawn = true)
+
+proc visible2dPrecheck*(bounds: Rectangle,
+                        extraMarginPx: float32 = 0): bool =
+  ## Composite-draw precheck (whole circle/spline/text/string):
+  ## false counts one culled draw and skips all part work;
+  ## true counts nothing — the parts gate and count themselves,
+  ## so a partially visible composite still culls its parts.
+  if culling2dSuppressDepth > 0:
+    return true
+  let c0 = toScreen(vec2(bounds.x, bounds.y))
+  let c1 = toScreen(vec2(bounds.x + bounds.width, bounds.y))
+  let c2 = toScreen(vec2(bounds.x + bounds.width,
+                         bounds.y + bounds.height))
+  let c3 = toScreen(vec2(bounds.x, bounds.y + bounds.height))
+  if not (c0.x == c0.x and c0.y == c0.y and c1.x == c1.x and
+          c1.y == c1.y and c2.x == c2.x and c2.y == c2.y and
+          c3.x == c3.x and c3.y == c3.y):
+    return true
+  gate2dScreenAabb(min(min(c0.x, c1.x), min(c2.x, c3.x)),
+                   min(min(c0.y, c1.y), min(c2.y, c3.y)),
+                   max(max(c0.x, c1.x), max(c2.x, c3.x)),
+                   max(max(c0.y, c1.y), max(c2.y, c3.y)),
+                   extraMarginPx, countDrawn = false)
+
+proc visible2dPoints*(points: openArray[Vector2],
+                      expandWorld: float32 = 0): bool =
+  ## Gate one 2D draw by the AABB of its world-space points,
+  ## expanded by `expandWorld` world units on every side
+  ## (thick lines/splines pass thick/2). Empty or non-finite
+  ## input draws.
+  if culling2dSuppressDepth > 0 or points.len == 0:
+    if points.len > 0 and culling2dSuppressDepth == 0 and ready:
+      record2DCulling(true)
+    return true
+  var lo = points[0]
+  var hi = points[0]
+  for p in points:
+    if not (p.x == p.x and p.y == p.y):
+      if ready: record2DCulling(true)
+      return true
+    lo = vec2(min(lo.x, p.x), min(lo.y, p.y))
+    hi = vec2(max(hi.x, p.x), max(hi.y, p.y))
+  let e = if expandWorld == expandWorld:
+            max(expandWorld, 0.0'f32) else: 0.0'f32
+  visible2d(rect(lo.x - e, lo.y - e,
+                 (hi.x - lo.x) + 2 * e, (hi.y - lo.y) + 2 * e))
+
+proc visible2dPointsPrecheck*(points: openArray[Vector2],
+                              expandWorld: float32 = 0): bool =
+  ## Composite precheck over a point set (strip/fan/spline
+  ## hull): see visible2dPrecheck for the counting rule.
+  if culling2dSuppressDepth > 0 or points.len == 0:
+    return true
+  var lo = points[0]
+  var hi = points[0]
+  for p in points:
+    if not (p.x == p.x and p.y == p.y):
+      return true
+    lo = vec2(min(lo.x, p.x), min(lo.y, p.y))
+    hi = vec2(max(hi.x, p.x), max(hi.y, p.y))
+  let e = if expandWorld == expandWorld:
+            max(expandWorld, 0.0'f32) else: 0.0'f32
+  visible2dPrecheck(rect(lo.x - e, lo.y - e,
+                         (hi.x - lo.x) + 2 * e,
+                         (hi.y - lo.y) + 2 * e))
+
+proc begin2DCullingGate*(bounds: Rectangle): bool =
+  ## Gate a composite draw as ONE counted draw (aseprite
+  ## frame/slice, SDF shape): on true, inner gates are
+  ## suppressed until end2DCullingGate; pair with `defer`.
+  result = visible2d(bounds)
+  if result:
+    inc culling2dSuppressDepth
+
+proc begin2DCullingGateCorners*(corners: array[4, Vector2]): bool =
+  ## begin2DCullingGate for a rotated destination quad.
+  result = visible2dPoints(corners)
+  if result:
+    inc culling2dSuppressDepth
+
+proc end2DCullingGate*() =
+  ## Close a begin2DCullingGate* section.
+  if culling2dSuppressDepth > 0:
+    dec culling2dSuppressDepth
+
 proc identityMat*(): Mat4 =
   result[0] = 1; result[5] = 1; result[10] = 1; result[15] = 1
 
@@ -2805,7 +2957,9 @@ proc endFrame*() =
   defer: frameSubmitMs =
     (getTicksNS() - submitStartNS).float32 / 1.0e6'f32
   inFrame = false
-  if cmdBuf == nil: return
+  if cmdBuf == nil:
+    finish2DCullingFrame()
+    return
   runBeforeBatchHook() # flush pending rlgl vertices into the frame
   flushVrPending()
   applyClearQuads()
@@ -2893,6 +3047,7 @@ proc endFrame*() =
   if frameSkipped:
     discard cancelGPUCommandBuffer(cmdBuf)
     cmdBuf = nil
+    finish2DCullingFrame()
     return
   # Upload all of the frame's vertices at once (full batch, then
   # the slim 2D batch's vertices + indices). Buffers only grow;
@@ -3569,6 +3724,7 @@ proc endFrame*() =
   frameCmdSkinBones.setLen(0)
   segments.setLen(0)
   depthClearedTargets.setLen(0)
+  finish2DCullingFrame()
 
 proc captureScreenImage*(): Image =
   ## Outside the frame: downloads the last presented frame's
@@ -3612,6 +3768,8 @@ type FrameStats* = object
   pipelineSwitches*, textureBinds*, renderPasses*, segments*: int
   vertexUploadBytes*, boneUploadBytes*, uniformBytes*: int
   opaqueNoBlendDraws*: int
+  culling2dDrawn*, culling2dCulled*: int ## gated 2D draws
+    ## drawn/culled in the last completed frame
   blit*, directSwapchain*: bool
   cpuRecordMs*, submitMs*: float32
   staticBufferCount*, staticBufferBytes*: int
@@ -3630,6 +3788,8 @@ proc frameStats*(): FrameStats =
     boneUploadBytes: frameBoneUploadBytes,
     uniformBytes: frameUniformBytes,
     opaqueNoBlendDraws: frameOpaqueNoBlendDraws,
+    culling2dDrawn: Get2DDrawnCount(),
+    culling2dCulled: Get2DCulledCount(),
     blit: frameBlit, directSwapchain: frameDirectSwapchain,
     cpuRecordMs: frameCpuRecordMs, submitMs: frameSubmitMs,
     pipelineCount: pipelines.len, samplerCount: samplers.len,
