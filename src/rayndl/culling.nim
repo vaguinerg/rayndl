@@ -1,4 +1,5 @@
-## culling.nim — opt-in frustum culling (rayndl extension, not raylib).
+## culling.nim — frustum culling + opaque no-blend switches
+## (rayndl extensions, not raylib).
 ##
 ## Pure math + a small amount of global state. This module imports
 ## only `types` and `std/math`: no SDL, no backend, no GPU. It can be
@@ -7,15 +8,20 @@
 ##
 ## Extension commands (re-exported by the top-level `rayndl.nim`):
 ##
-##   rlEnableFrustumCulling()        ## turn culling on (default: off)
-##   rlDisableFrustumCulling()       ## turn culling off
+##   rlEnableFrustumCulling()        ## turn culling on (default)
+##   rlDisableFrustumCulling()       ## opt out of culling
+##   rlDisableOpaqueNoBlend()        ## opt out of no-blend opaque
+##   rlEnableOpaqueNoBlend()         ## turn it back on (default)
 ##   rlIsFrustumCullingEnabled()     ## query the switch
 ##   rlSetFrustumCullingMargin(m)    ## extra world-space slack, >= 0
 ##   rlGetFrustumCullingMargin()
 ##
-## Culling is OFF by default and stays off until explicitly enabled:
-## enabling it must never change what is drawn, only skip draws whose
-## bounding sphere is provably outside the current frustum. Every
+## Culling is ON by default: it must never change what is drawn,
+## only skip draws whose bounding sphere is provably outside the
+## current frustum. rlDisableFrustumCulling() opts out (vertex-
+## displacing custom shaders are already excluded by the draw
+## paths; animated meshes, VR and billboards are never culled).
+## Every
 ## degenerate input (invalid frustum, unknown/NaN sphere, NaN margin)
 ## resolves to "visible", never to "culled".
 ##
@@ -53,7 +59,15 @@
 ##     return                                # culled
 ##
 ## `sphereVisibleNow` returns true immediately while culling is
-## disabled, so the disabled path costs one boolean check.
+## disabled, so the opt-out path costs one boolean check.
+##
+## Opaque no-blend is also ON by default: a draw whose fragment
+## alpha is proven 1 everywhere (opaque tint/material/vertex
+## colors/texture, alpha blending, default or lights shader)
+## uses a pipeline with blending disabled — pixel-identical at
+## alpha 1, and it keeps the Mali forward pixel kill working.
+## FLAG_OPAQUE_NO_BLEND_HINT remains accepted as a no-op for
+## compatibility; rlDisableOpaqueNoBlend() opts out.
 
 import std/math
 import ./types
@@ -391,24 +405,38 @@ proc boxInFrustum*(f: Frustum, box: BoundingBox,
 # ------------------------------------------------- enable/disable state
 
 var
-  cullingEnabled: bool          # opt-in: default off
+  cullingEnabled = true         # default on; rlDisable* opts out
+  opaqueNoBlendEnabled = true   # default on; rlDisable* opts out
   cullingMargin: float32 = 0
   current: Frustum              # valid=false until first update
   testedCount: int
   culledCount: int
 
 proc rlEnableFrustumCulling*() =
-  ## rayndl extension: enable frustum culling in the 3D draw paths.
-  ## Draws whose bounding sphere is fully outside the current
-  ## frustum are skipped. Off by default; enabling it must not
-  ## change the rendered image (see module doc for the exceptions
-  ## the integration guards: VR, instancing, billboards, animated
-  ## meshes and vertex-displacing shaders need margin or exclusion).
+  ## rayndl extension: enable frustum culling in the 3D draw paths
+  ## (the default). Draws whose bounding sphere is fully outside
+  ## the current frustum are skipped; it must not change the
+  ## rendered image (see module doc for the exceptions the
+  ## integration guards: VR, billboards, animated meshes and
+  ## vertex-displacing custom shaders are excluded).
   cullingEnabled = true
 
 proc rlDisableFrustumCulling*() =
-  ## rayndl extension: disable frustum culling (the default).
+  ## rayndl extension: opt out of frustum culling (on by default).
   cullingEnabled = false
+
+proc rlEnableOpaqueNoBlend*() =
+  ## rayndl extension: proven-opaque draws use a no-blend pipeline
+  ## (the default; see module doc).
+  opaqueNoBlendEnabled = true
+
+proc rlDisableOpaqueNoBlend*() =
+  ## rayndl extension: opt out of opaque no-blend pipelines.
+  opaqueNoBlendEnabled = false
+
+proc rlIsOpaqueNoBlendEnabled*(): bool {.inline.} =
+  ## rayndl extension: true while opaque no-blend is enabled.
+  opaqueNoBlendEnabled
 
 proc rlIsFrustumCullingEnabled*(): bool {.inline.} =
   ## rayndl extension: true while frustum culling is enabled.

@@ -857,6 +857,7 @@ proc lightsShadowSlotCount*(): int =
 
 var savedNear, savedFar: float64
 var savedBlendMode: int
+var savedCullingMargin: float32
 var savedScissorStack: seq[array[4, int]]
 
 proc lightsSaveState*() =
@@ -865,11 +866,18 @@ proc lightsSaveState*() =
   ## (or the body) does to it leaks into later draws/scenes.
   savedBlendMode = blendMode
   savedScissorStack = scissorStack
+  # Wind displaces vertices in the lit/depth shaders; widen
+  # the frustum-culling margin by its reach for both passes
+  # (culling is on by default now) and restore it after.
+  savedCullingMargin = rlGetFrustumCullingMargin()
+  if windStrength > 0:
+    rlSetFrustumCullingMargin(savedCullingMargin + windStrength * 2)
 
 proc lightsRestoreState*() =
   ## Internal: DrawWithLights helper.
   blendMode = savedBlendMode
   scissorStack = savedScissorStack
+  rlSetFrustumCullingMargin(savedCullingMargin)
   viewportOverrideOn = false
 
 var uploadDoneForLitPass = false

@@ -54,7 +54,7 @@
 ##   See customshaders.nim for the static shader variants and
 ##   which shaders qualify. DrawMeshInstanced is one indexed
 ##   instanced draw call from the same buffers, uploading only
-##   the instance matrices (64 bytes each) as instanceTransform
+##   the instance data (80 bytes each: transform + tint) as instanceTransform
 ##   attributes. Animated meshes skin on the GPU from the full
 ##   layout: the default material, fragment-only shaders and
 ##   attached-variant shaders use internal skinning (boneMatrices
@@ -1201,7 +1201,7 @@ var
   scratchPos, scratchNor, scratchRawNor: seq[Vector3]
   scratchExtra: seq[ShaderTexBinding]
   scratchBones: seq[Mat4]
-  scratchInstances: seq[Mat4]
+  scratchInstances: seq[InstanceData]
 
 proc ensureAnimVertices(mesh: var Mesh)
   ## Forward: CPU-deform animVertices/animNormals if dirty
@@ -1219,22 +1219,40 @@ proc drawMeshInternal(meshIn: Mesh, material: Material,
   var mesh = meshIn
   var instances = instances
   if mesh.vertexCount == 0 or mesh.vertices.len == 0: return
-  # Opt-in frustum culling gate (rlEnableFrustumCulling, off by
-  # default; sphereVisibleNow is then one boolean check). Only
-  # plain DrawMesh/DrawModel inside BeginMode3D: instanced draws
-  # (per-instance transforms), VR (two eye frustums), animated
-  # meshes (pose may leave the bind-pose sphere) and draws
-  # outside BeginMode3D are never frustum-culled. Billboards
-  # and rlgl draws do not pass through here at all.
-  # The shadow cast goes through BeginMode3D with the light
-  # camera, so casters test against the light frustum. A custom
-  # vertex shader that displaces vertices beyond the sphere
-  # needs rlSetFrustumCullingMargin (or culling left off).
+  let diffuse = if material.maps.len > MATERIAL_MAP_DIFFUSE.ord:
+      material.maps[MATERIAL_MAP_DIFFUSE.ord]
+    else:
+      MaterialMap(color: WHITE)
+  let baseColor = mulColor(diffuse.color, tint)
+  let tex = resolveTexture(diffuse.texture)
+  # Material shader (raylib material.shader): activated for the
+  # draw unless a BeginShaderMode shader is active, which wins.
+  let materialShader =
+    if material.shaderId > 0:
+      shaderById.getOrDefault(material.shaderId.uint32)
+    else:
+      nil
+  let effectiveShader =
+    if activeShader != nil: activeShader else: materialShader
+  # Frustum culling gate (on by default; rlDisableFrustumCulling
+  # opts out). Only plain DrawMesh/DrawModel inside BeginMode3D:
+  # explicit instanced draws (per-instance transforms), VR (two
+  # eye frustums), animated meshes (pose may leave the bind-pose
+  # sphere) and draws outside BeginMode3D are never culled.
+  # A custom vertex shader may displace vertices beyond the
+  # sphere, so it is excluded too — except the lights passes,
+  # whose shader displacement is only wind (the lights module
+  # widens the margin by the wind strength). The shadow cast
+  # goes through BeginMode3D with the light camera, so casters
+  # test against the light frustum.
   let animatedMesh =
     mesh.animVertices.len >= mesh.vertexCount * 3 and
     mesh.boneWeights.len > 0
+  let customVertexShader = effectiveShader != nil and
+    effectiveShader.vertShader != nil and not lightsOpaquePass
   if inMode3d and not vrActive and not instanced and
-     instances.len == 0 and not animatedMesh:
+     instances.len == 0 and not animatedMesh and
+     not customVertexShader:
     if not sphereVisibleNow(transformBoundingSphere(
         meshCacheEntry(mesh).sphere, transform)):
       return
@@ -1259,22 +1277,6 @@ proc drawMeshInternal(meshIn: Mesh, material: Material,
         meshCacheEntry(mesh).sphere, transform)):
       return
   let wantInstanced = instances.len > 0
-  let instancedSemantics = instanced or wantInstanced
-  let diffuse = if material.maps.len > MATERIAL_MAP_DIFFUSE.ord:
-      material.maps[MATERIAL_MAP_DIFFUSE.ord]
-    else:
-      MaterialMap(color: WHITE)
-  let baseColor = mulColor(diffuse.color, tint)
-  let tex = resolveTexture(diffuse.texture)
-  # Material shader (raylib material.shader): activated for the
-  # draw unless a BeginShaderMode shader is active, which wins.
-  let materialShader =
-    if material.shaderId > 0:
-      shaderById.getOrDefault(material.shaderId.uint32)
-    else:
-      nil
-  let effectiveShader =
-    if activeShader != nil: activeShader else: materialShader
   let useTex = mode == dmSolid and
     (tex.internalTex != nil or effectiveShader != nil)
   let animated = mesh.animVertices.len >= mesh.vertexCount * 3 and
@@ -1305,7 +1307,33 @@ proc drawMeshInternal(meshIn: Mesh, material: Material,
     mesh.boneMatrices.len <= userBoneCapacity
   let internalSkin = animated and hasBoneData and not gpuSkinning and
     userBoneCapacity == 0 and mesh.boneMatrices.len <= MaxGpuBones
-  let variantIdx = (if wantInstanced: SV_INSTANCED else: 0) +
+  # Auto-instancing: a plain opaque DrawMesh/DrawModel of an
+  # uploaded static mesh is recorded as a one-instance instanced
+  # draw, so adjacent repeats of the same mesh/material/state
+  # merge into a single GPU draw in batchBeginEx (transform and
+  # tint ride per instance; nothing reorders). Only combinations
+  # whose instanced shader semantics are known qualify: default
+  # material, fragment-only custom shader (embedded passthrough
+  # variant) and the lights passes. A custom vertex shader
+  # keeps the plain static draw (its matModel/instanceTransform
+  # expectations are the caller's), as do animated, translucent,
+  # dynamic and unuploaded meshes.
+  let provenOpaque = baseColor.a == 255 and
+    meshCacheEntry(mesh).colorsOpaque and
+    (tex.internalTex == nil or tex.internalOpaque)
+  let autoInstanced = not wantInstanced and not instanced and
+    mode == dmSolid and not vrActive and not animated and
+    not mesh.internalDynamic and mesh.vaoId > 0 and
+    blendMode == BLEND_ALPHA.ord and provenOpaque and
+    not customVertexShader
+  let instancedSemantics = instanced or wantInstanced or autoInstanced
+  # Per-instance tint attribute: embedded default and lights
+  # instanced shaders input it; fragment-only custom shaders
+  # keep colDiffuse as the tint (merging then requires it equal).
+  let instanceColor = instancedSemantics and
+    (effectiveShader == nil or lightsOpaquePass)
+  let variantIdx = (if wantInstanced or autoInstanced:
+                      SV_INSTANCED else: 0) +
                    (if internalSkin: SV_SKINNED else: 0)
   proc fillShaderState(st: var BatchState) =
     ## Auto uniforms (mvp/matModel/matNormal/view/proj, bone
@@ -1320,24 +1348,27 @@ proc drawMeshInternal(meshIn: Mesh, material: Material,
       var need: array[5, bool] # mvp, matModel, matNormal, view, proj
       for au in effectiveShader.autoUniforms:
         if au.kind >= 0 and au.kind < 5: need[au.kind] = true
+      if need[0] or need[1] or need[2] or need[3] or need[4]:
+        new st.autoMats
       if instancedSemantics:
         # raylib DrawMeshInstanced: mvp = proj*view, the instance
         # transform arrives as the instanceTransform attribute.
-        if need[0]: st.autoMvp = viewProj
-        if need[1]: st.autoModel = identityMat()
-        if need[2]: st.autoNormal = identityMat()
+        if need[0]: st.autoMats[0] = viewProj
+        if need[1]: st.autoMats[1] = identityMat()
+        if need[2]: st.autoMats[2] = identityMat()
       else:
-        if need[0]: st.autoMvp = mulMat(viewProj, matToArray(transform))
-        if need[1]: st.autoModel = matToArray(transform)
+        if need[0]:
+          st.autoMats[0] = mulMat(viewProj, matToArray(transform))
+        if need[1]: st.autoMats[1] = matToArray(transform)
         if need[2]:
           let inv = matToArray(matInvert(transform))
           for col in 0 ..< 4:
             for row in 0 ..< 4:
-              st.autoNormal[col * 4 + row] = inv[row * 4 + col]
+              st.autoMats[2][col * 4 + row] = inv[row * 4 + col]
       if need[3] or need[4]:
         let (view, proj) = viewProjMatrices() # per-frame cache
-        if need[3]: st.autoView = view
-        if need[4]: st.autoProj = proj
+        if need[3]: st.autoMats[3] = view
+        if need[4]: st.autoMats[4] = proj
       if shaderSkins:
         scratchBones.setLen(0)
         for bm in mesh.boneMatrices:
@@ -1372,17 +1403,17 @@ proc drawMeshInternal(meshIn: Mesh, material: Material,
               break
       st.extraTex = scratchExtra
       st.useExtraTex = true
-  # FLAG_OPAQUE_NO_BLEND_HINT (opt-in, off by default): this draw
+  # Opaque no-blend (on by default; rlDisableOpaqueNoBlend opts
+  # out, FLAG_OPAQUE_NO_BLEND_HINT is a legacy no-op): this draw
   # may use a no-blend pipeline only when its fragment alpha is
   # proven 1 everywhere — default shader only (a custom shader
   # could output any alpha), BLEND_ALPHA (other modes use the
   # destination color/alpha even at alpha 1), material diffuse
   # color and tint alpha 255 (baseColor), vertex colors proven
   # opaque at upload, and the diffuse texture proven opaque at
-  # load (or no texture). DrawMesh/DrawModel only in v1: no
-  # instancing, no VR, uploaded static mesh (the CPU/dynamic
-  # paths keep blending, as does everything while the flag is
-  # off). With alpha 1, BLEND_ALPHA is src*1 + dst*0, so
+  # load (or no texture). Instanced and auto-instanced draws
+  # qualify too; VR and the CPU/dynamic paths keep blending.
+  # With alpha 1, BLEND_ALPHA is src*1 + dst*0, so
   # disabling blend is pixel-identical and skips the destination
   # read on tile GPUs.
   # Inside the lights shadow/lit passes the same proof applies
@@ -1390,9 +1421,8 @@ proc drawMeshInternal(meshIn: Mesh, material: Material,
   # alpha is tex * vertex * colDiffuse, all proven 1 here), and
   # the draw also culls back faces.
   let opaqueNoBlend =
-    ((configFlags and FLAG_OPAQUE_NO_BLEND_HINT.ord.uint32) != 0 or
-     lightsOpaquePass) and
-    mode == dmSolid and not instancedSemantics and
+    rlIsOpaqueNoBlendEnabled() and
+    mode == dmSolid and
     (effectiveShader == nil or lightsOpaquePass) and
     blendMode == BLEND_ALPHA.ord and
     baseColor.a == 255 and not vrActive and
@@ -1418,8 +1448,9 @@ proc drawMeshInternal(meshIn: Mesh, material: Material,
   # combination (see customshaders.nim) all draw indexed from the
   # persistent buffers — basic layout, or full layout when the
   # variant inputs tangent/uv2/bone data — in one draw call,
-  # instanced when `instances` is non-empty (only the instance
-  # matrices upload, 64 bytes each). An animated mesh only
+  # instanced when `instances` is non-empty or the draw
+  # auto-instanced (only instance data uploads, 80 bytes each).
+  # An animated mesh only
   # qualifies with GPU skinning (user boneMatrices uniform or
   # internal variant skinning); otherwise the CPU path's
   # animVertices would be ignored. Order inside the segment is
@@ -1460,9 +1491,9 @@ proc drawMeshInternal(meshIn: Mesh, material: Material,
         runBeforeBatchHook()
         # Instanced: mvp is proj*view and each instance matrix is
         # the model transform (raylib semantics).
-        let mvp = if wantInstanced: viewProj
+        let mvp = if instancedSemantics: viewProj
                   else: mulMat(viewProj, matToArray(transform))
-        let model = if wantInstanced: identityMat()
+        let model = if instancedSemantics: identityMat()
                     else: matToArray(transform)
         var uniforms: array[160, uint8] # stack, no per-draw alloc
         copyMem(addr uniforms[0], unsafeAddr mvp[0], 64)
@@ -1471,7 +1502,12 @@ proc drawMeshInternal(meshIn: Mesh, material: Material,
                   baseColor.g.float32 / 255,
                   baseColor.b.float32 / 255,
                   baseColor.a.float32 / 255]
-        copyMem(addr uniforms[128], unsafeAddr cd[0], 16)
+        # With per-instance tint the uniform stays white and the
+        # color rides the instance attribute, so differently
+        # tinted repeats still merge into one draw.
+        let uniformCd = if instanceColor:
+                          [1.0'f32, 1, 1, 1] else: cd
+        copyMem(addr uniforms[128], unsafeAddr uniformCd[0], 16)
         # params.x: 1 = CPU-style lighting + colDiffuse (default
         # material), 0 = passthrough raw vertex color
         # (fragment-only custom shader).
@@ -1491,19 +1527,26 @@ proc drawMeshInternal(meshIn: Mesh, material: Material,
           shader: materialShader,
           useShaderOverride: materialShader != nil,
           hasAuto: effectiveShader != nil,
-          colDiffuse: cd, hasColDiffuse: effectiveShader != nil,
+          colDiffuse: uniformCd,
+          hasColDiffuse: effectiveShader != nil,
           staticBuf: buf,
           staticIndexBuf: if full: sb.fullIndexBuf
                           else: sb.indexBuf,
           staticIndex32: if full: sb.fullIndex32 else: sb.index32,
           staticCount: if full: sb.fullIndexCount
                        else: sb.indexCount,
-          staticUniforms: uniforms, staticFull: full,
+          staticUniforms: addr uniforms, staticFull: full,
+          instanceColor: instanceColor,
           variant: variantIdx)
-        if wantInstanced:
+        if wantInstanced or autoInstanced:
           scratchInstances.setLen(0)
-          for t in instances:
-            scratchInstances.add matToArray(t)
+          if autoInstanced:
+            scratchInstances.add InstanceData(
+              mat: matToArray(transform), color: cd)
+          else:
+            for t in instances:
+              scratchInstances.add InstanceData(
+                mat: matToArray(t), color: cd)
           st.instances = scratchInstances
         if internalSkin:
           scratchBones.setLen(0)
@@ -1668,7 +1711,7 @@ proc DrawMeshInstanced*(mesh: Mesh, material: Material,
   ## vertex attribute, and mvp is proj*view (raylib semantics).
   ## Uploaded meshes draw as one indexed instanced draw call from
   ## the persistent static buffers, uploading only the instance
-  ## matrices (64 bytes each); dynamic meshes, VR and shaders
+  ## data (80 bytes each); dynamic meshes, VR and shaders
   ## without an instanced variant keep the per-instance CPU path.
   if transforms.len == 0: return
   var mats = newSeq[Matrix](transforms.len)

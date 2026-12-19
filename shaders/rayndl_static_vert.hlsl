@@ -21,6 +21,7 @@ struct VSInput {
     float4 inst1 : TEXCOORD10;
     float4 inst2 : TEXCOORD11;
     float4 inst3 : TEXCOORD12;
+    float4 instColor : TEXCOORD13;
 #endif
 };
 struct VSOutput {
@@ -62,13 +63,24 @@ VSOutput main(VSInput input) {
     float4x4 model = matModel;
     output.pos = mul(mvp, float4(pos, 1.0));
 #endif
-    float3 wn = mul((float3x3)model, nor);
+    float3 wn = cross(model[1].xyz, model[2].xyz) * nor.x +
+                cross(model[2].xyz, model[0].xyz) * nor.y +
+                cross(model[0].xyz, model[1].xyz) * nor.z;
     float nl = length(wn);
     float3 n = nl > 1e-6 ? wn / nl : float3(0.0, 0.0, 0.0);
     float lit = 0.45 + 0.55 * max(dot(n, normalize(float3(0.35, 0.85, 0.4))), 0.0);
-    float4 litColor = float4(colDiffuse.rgb * input.color.rgb * lit,
-                             colDiffuse.a * input.color.a);
-    output.color = lerp(input.color, litColor, params.x);
+    float4 instColor = float4(1.0, 1.0, 1.0, 1.0);
+#ifdef INSTANCED
+    instColor = input.instColor;
+#endif
+    float4 litColor = float4(colDiffuse.rgb * input.color.rgb *
+                                 instColor.rgb * lit,
+                             colDiffuse.a * input.color.a *
+                                 instColor.a);
+    output.color = params.x > 1.5
+        ? float4(colDiffuse.rgb * input.color.rgb * instColor.rgb,
+                 colDiffuse.a * input.color.a * instColor.a)
+        : lerp(input.color, litColor, params.x);
     output.uv = input.uv;
     return output;
 }

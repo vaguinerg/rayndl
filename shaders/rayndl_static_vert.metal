@@ -22,6 +22,7 @@ struct VSIn {
     float4 inst1 [[attribute(10)]];
     float4 inst2 [[attribute(11)]];
     float4 inst3 [[attribute(12)]];
+    float4 instColor [[attribute(13)]];
 #endif
 };
 struct Uniforms {
@@ -64,13 +65,24 @@ vertex VSOut main0(VSIn in [[stage_in]],
     float4x4 model = u.matModel;
     out.pos = u.mvp * float4(pos, 1.0);
 #endif
-    float3 wn = (model * float4(nor, 0.0)).xyz;
+    float3 wn = cross(model[1].xyz, model[2].xyz) * nor.x +
+                cross(model[2].xyz, model[0].xyz) * nor.y +
+                cross(model[0].xyz, model[1].xyz) * nor.z;
     float nl = length(wn);
     float3 n = nl > 1e-6 ? wn / nl : float3(0.0);
     float lit = 0.45 + 0.55 * max(dot(n, normalize(float3(0.35, 0.85, 0.4))), 0.0);
-    float4 litColor = float4(u.colDiffuse.rgb * in.color.rgb * lit,
-                             u.colDiffuse.a * in.color.a);
-    out.color = mix(in.color, litColor, u.params.x);
+    float4 instColor = float4(1.0);
+#ifdef INSTANCED
+    instColor = in.instColor;
+#endif
+    float4 litColor = float4(u.colDiffuse.rgb * in.color.rgb *
+                                 instColor.rgb * lit,
+                             u.colDiffuse.a * in.color.a *
+                                 instColor.a);
+    out.color = u.params.x > 1.5
+        ? float4(u.colDiffuse.rgb * in.color.rgb * instColor.rgb,
+                 u.colDiffuse.a * in.color.a * instColor.a)
+        : mix(in.color, litColor, u.params.x);
     out.uv = in.uv;
     out.pointSize = 1.0;
     return out;

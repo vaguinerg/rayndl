@@ -17,7 +17,7 @@
 ##   exist per shader (SV_* below): static, instanced (real GPU
 ##   instancing: one indexed draw, per-instance mat4 attributes
 ##   at locations 9..12 from an instance-rate buffer uploaded
-##   per frame, 64 bytes per instance), skinned (GPU skinning
+##   per frame, 80 bytes per instance), skinned (GPU skinning
 ##   from the full layout + a boneMatrices uniform array pushed
 ##   per draw, MaxGpuBones bones max) and instanced+skinned.
 ##   The default material and fragment-only shaders use the
@@ -73,6 +73,16 @@ const
 
 type
   Mat4* = array[16, float32] ## column-major
+  InstanceData* = object
+    ## One GPU instance: model transform + tint. The tint is an
+    ## instance-rate attribute (location 13) for the embedded
+    ## default and lights instanced shaders, which is what lets
+    ## adjacent DrawModel/primitive calls with different colors
+    ## merge into one instanced draw. Custom vertex shaders keep
+    ## their colDiffuse uniform semantics and only merge when it
+    ## is identical (the attribute is simply not declared then).
+    mat*: Mat4
+    color*: array[4, float32]
   Vert* = object
     ## One batched vertex. Attribute locations: 0 clip position,
     ## 1 color, 2 uv, 3 uv2 (xy) + padding, 4 model position,
@@ -242,7 +252,7 @@ type
                         ## variant's vertex uniform block
     boneCount*: int     ## internal-skinning bone capacity
   DrawCmd* = object
-    first*, count*: int ## full batch: vertex range in `verts`;
+    first*, count*: int32 ## full batch: vertex range in `verts`;
                         ## slim batch: index range in `slimIndices`
                         ## (indices are absolute into `slimVerts`)
     slim*: bool         ## draw from the slim indexed 2D batch
@@ -253,37 +263,42 @@ type
     depthTest*, depthWrite*: bool
     noBlend*: bool ## pipeline with blending disabled (proven-opaque
                    ## mesh draw, FLAG_OPAQUE_NO_BLEND_HINT)
-    blend*: int
-    blendFactors*: array[6, int] ## GL srcRGB,dstRGB,srcA,dstA,eqRGB,eqA
+    blend*: int32
+    blendFactors*: array[6, int32] ## GL srcRGB,dstRGB,srcA,dstA,eqRGB,eqA
     scissorOn*: bool
-    scissor*: array[4, int]
+    scissor*: array[4, int32]
     # rlgl state (see rlgl.nim); defaults are the zero values below
     # except colorMask, which batchBegin/batchBeginEx always set.
-    cullMode*: int               ## 0 = none, 1 = front, 2 = back
+    cullMode*: int32              ## 0 = none, 1 = front, 2 = back
     colorMask*: uint8            ## RGBA write mask bits (0xF = all)
     viewportOn*: bool
-    viewport*: array[4, int]     ## SDL coords (origin top-left)
+    viewport*: array[4, int32]     ## SDL coords (origin top-left)
     shader*: CustomShader        ## nil = default shaders
     vertUniforms*, fragUniforms*: UniformSnapshot ## at draw time
     staticBuf*: pointer ## persistent GPU vertex buffer (static mesh);
                         ## nil = CPU batch buffer, first/count index it
     staticIndexBuf*: pointer ## its index buffer (nil = non-indexed)
     staticIndex32*: bool
-    staticUniforms*: array[160, uint8] ## mvp/matModel/colDiffuse/
-                        ## params (embedded default VS family)
+    staticUniformIndex*: int32 ## into frameStaticUniforms (-1 =
+                        ## none); pooling the 160-byte block out of
+                        ## DrawCmd keeps the command itself small
     staticFull*: bool   ## static buffer is StaticVertFull layout
-    variant*: int       ## SV_* variant this static draw uses
-    instanceFirst*: int ## first instance matrix in the frame
+    variant*: int32      ## SV_* variant this static draw uses
+    instanceFirst*: int32 ## first instance matrix in the frame
                         ## instance buffer (instanced draws)
-    instanceCount*: int ## instances to draw; 0 = not instanced
-    skinBones*: seq[Mat4] ## bone matrices for internal GPU
-                        ## skinning (empty = none); pushed into the
-                        ## variant uniform block at skinBoneOffset,
-                        ## zero-padded to skinBoneCapacity
-    skinBoneOffset*: int
-    skinBoneCapacity*: int
-    extraTex*: seq[ShaderTexBinding]
-    vertStorage*, fragStorage*: seq[pointer] ## SSBOs bound at draw time
+    instanceCount*: int32 ## instances to draw; 0 = not instanced
+    skinBoneIndex*: int32 ## into frameCmdSkinBones (-1 = none):
+                        ## bone matrices for internal GPU skinning,
+                        ## pushed into the variant uniform block at
+                        ## skinBoneOffset, zero-padded to capacity
+    skinBoneOffset*: int32
+    skinBoneCapacity*: int32
+    extraTexIndex*: int32 ## into frameCmdExtras (-1 = none)
+    vertStorageIndex*: int32 ## into frameCmdStorage (-1 = none)
+    fragStorageIndex*: int32 ## SSBOs bound at draw time
+    instanceColor*: bool ## shader inputs location 13 (instance tint)
+    mergeKey*: uint64 ## hash of merge-relevant state; exact
+                        ## comparison still runs on a key hit
   GpuAction* = proc(cmdBuf: GPUCommandBuffer) {.closure.}
     ## A raw GPU operation queued between draw segments (rlgl blits,
     ## compute dispatches, buffer/texture updates). It runs inside
@@ -404,8 +419,8 @@ var
   scissorStack*: seq[array[4, int]] ## w<0 = disabled
   blendMode*: int
   # Custom blend factors in OpenGL constants (rlgl rlSetBlendFactors*).
-  customBlendSingle*: array[3, int] = [0x0302, 0x0303, 0x8006]
-  customBlendSeparate*: array[6, int] =
+  customBlendSingle*: array[3, int32] = [0x0302, 0x0303, 0x8006]
+  customBlendSeparate*: array[6, int32] =
     [0x0302, 0x0303, 0x0302, 0x0303, 0x8006, 0x8006]
   activeShader*: CustomShader
   shaderStack*: seq[CustomShader]
@@ -475,8 +490,12 @@ var
                         ## family by SV_* index (MVP on GPU;
                         ## params.x selects lighting/passthrough)
   pushScratch: seq[uint8] ## reused uniform-push buffer (skinning)
-  frameInstances: seq[Mat4] ## this frame's instance matrices
-                        ## (64 bytes each, uploaded in endFrame)
+  frameInstances: seq[InstanceData] ## this frame's instances
+                        ## (80 bytes each, uploaded in endFrame)
+  frameStaticUniforms: seq[array[160, uint8]]
+  frameCmdExtras: seq[seq[ShaderTexBinding]]
+  frameCmdStorage: seq[seq[pointer]]
+  frameCmdSkinBones: seq[seq[Mat4]]
   instanceBuffer: GPUBuffer
   instanceTransfer: GPUTransferBuffer
   instanceCapacity: int
@@ -760,17 +779,17 @@ proc releaseShaderPipelines*(shaderId: uint32) =
     releaseGPUGraphicsPipeline(device, pipelines[key])
     pipelines.del(key)
 
-proc blendFactorsForMode*(mode: int): array[6, int] =
+proc blendFactorsForMode*(mode: int): array[6, int32] =
   ## Resolves a raylib BlendMode to GL factors
   ## [srcRGB, dstRGB, srcAlpha, dstAlpha, eqRGB, eqAlpha], exactly as
   ## rlgl's rlSetBlendMode does (glBlendFunc applies to both channels).
   const
-    ONE = 1
-    SRC_ALPHA = 0x0302
-    ONE_MINUS_SRC_ALPHA = 0x0303
-    DST_COLOR = 0x0306
-    ADD = 0x8006
-    SUBTRACT = 0x800A
+    ONE = 1'i32
+    SRC_ALPHA = 0x0302'i32
+    ONE_MINUS_SRC_ALPHA = 0x0303'i32
+    DST_COLOR = 0x0306'i32
+    ADD = 0x8006'i32
+    SUBTRACT = 0x800A'i32
   case mode
   of BLEND_ADDITIVE.ord:
     [SRC_ALPHA, ONE, SRC_ALPHA, ONE, ADD, ADD]
@@ -792,7 +811,7 @@ proc blendFactorsForMode*(mode: int): array[6, int] =
     [SRC_ALPHA, ONE_MINUS_SRC_ALPHA, SRC_ALPHA, ONE_MINUS_SRC_ALPHA,
      ADD, ADD]
 
-proc glBlendFactor(f: int): GPUBlendFactor =
+proc glBlendFactor(f: int32): GPUBlendFactor =
   case f
   of 0: GPU_BLENDFACTOR_ZERO
   of 1: GPU_BLENDFACTOR_ONE
@@ -811,7 +830,7 @@ proc glBlendFactor(f: int): GPUBlendFactor =
     logMsg("unknown GL blend factor " & $f & "; using ONE")
     GPU_BLENDFACTOR_ONE
 
-proc glBlendOp(eq: int): GPUBlendOp =
+proc glBlendOp(eq: int32): GPUBlendOp =
   case eq
   of 0x8006: GPU_BLENDOP_ADD
   of 0x8007: GPU_BLENDOP_MIN
@@ -824,12 +843,12 @@ proc glBlendOp(eq: int): GPUBlendOp =
 
 proc setCustomBlendFactors*(srcFactor, dstFactor, equation: int) =
   ## Backend hook for rlSetBlendFactors (BLEND_CUSTOM).
-  customBlendSingle = [srcFactor, dstFactor, equation]
+  customBlendSingle = [srcFactor.int32, dstFactor.int32, equation.int32]
 
 proc setCustomBlendFactorsSeparate*(srcRGB, dstRGB, srcAlpha, dstAlpha,
                                     eqRGB, eqAlpha: int) =
   ## Backend hook for rlSetBlendFactorsSeparate (BLEND_CUSTOM_SEPARATE).
-  customBlendSeparate = [srcRGB, dstRGB, srcAlpha, dstAlpha, eqRGB, eqAlpha]
+  customBlendSeparate = [srcRGB.int32, dstRGB.int32, srcAlpha.int32, dstAlpha.int32, eqRGB.int32, eqAlpha.int32]
 
 proc pipelineFor(cmd: DrawCmd, seg: Segment): GPUGraphicsPipeline =
   let shaderId = if cmd.shader != nil: cmd.shader.id else: 0'u32
@@ -852,7 +871,9 @@ proc pipelineFor(cmd: DrawCmd, seg: Segment): GPUGraphicsPipeline =
                        (if cmd.variant >= SV_SKINNED:
                           0b110000000'u32 else: 0'u32) or
                        (if cmd.instanceCount > 0:
-                          0b1111'u32 shl 9 else: 0'u32)
+                          0b1111'u32 shl 9 else: 0'u32) or
+                       (if cmd.instanceColor:
+                          1'u32 shl 13 else: 0'u32)
                    elif cmd.shader != nil and
                       cmd.shader.vertShader != nil and
                       cmd.shader.attribMask != 0:
@@ -875,7 +896,8 @@ proc pipelineFor(cmd: DrawCmd, seg: Segment): GPUGraphicsPipeline =
     ((if cmd.slim: 1'u64 else: 0) shl 29) or
     ((if cmd.instanceCount > 0: 1'u64 else: 0) shl 30) or
     (cmd.variant.uint64 shl 31) or
-    ((if cmd.noBlend: 1'u64 else: 0) shl 33)
+    ((if cmd.noBlend: 1'u64 else: 0) shl 33) or
+    ((if cmd.instanceColor: 1'u64 else: 0) shl 34)
   var blendKey: array[6, int32]
   for i in 0 ..< 6: blendKey[i] = cmd.blendFactors[i].int32
   let key: PipelineKey = (packed: packed, shaderId: shaderId,
@@ -897,7 +919,7 @@ proc pipelineFor(cmd: DrawCmd, seg: Segment): GPUGraphicsPipeline =
             else: sizeof(Vert)).uint32,
     inputRate: GPU_VERTEXINPUTRATE_VERTEX)
   bufDescs[1] = GPUVertexBufferDescription(slot: 1,
-    pitch: sizeof(Mat4).uint32, # one mat4 per instance
+    pitch: sizeof(InstanceData).uint32, # mat4 + tint per instance
     inputRate: GPU_VERTEXINPUTRATE_INSTANCE)
   var attrs: seq[GPUVertexAttribute]
   if isStatic:
@@ -922,8 +944,8 @@ proc pipelineFor(cmd: DrawCmd, seg: Segment): GPUGraphicsPipeline =
           bufferSlot: 0, format: staticAttrs[loc].fmt,
           offset: staticAttrs[loc].off)
     # Instance transform columns (locations 9..12) live in the
-    # instance-rate buffer at slot 1, 64 bytes per instance.
-    for loc in 9 .. 12:
+    # instance-rate buffer at slot 1, 80 bytes per instance.
+    for loc in 9 .. 13:
       if (attribMask and (1'u32 shl loc)) != 0:
         attrs.add GPUVertexAttribute(location: loc.uint32,
           bufferSlot: 1, format: GPU_VERTEXELEMENTFORMAT_FLOAT4,
@@ -1713,7 +1735,7 @@ type BatchState* = object
   depthWrite*: bool
   noBlend*: bool ## proven-opaque draw: pipeline without blending
                  ## (FLAG_OPAQUE_NO_BLEND_HINT, models.nim decides)
-  blendFactors*: array[6, int] ## all zero = current blend mode
+  blendFactors*: array[6, int32] ## all zero = current blend mode
   scissor*: array[4, int]
   cullMode*: int
   colorMask*: uint8
@@ -1730,7 +1752,11 @@ type BatchState* = object
                         ## patch mvp/matModel/matNormal/matView/
                         ## matProjection unconditionally, like
                         ## raylib's DrawMesh
-  autoMvp*, autoModel*, autoNormal*, autoView*, autoProj*: Mat4
+  autoMats*: ref array[5, Mat4] ## mvp/model/normal/view/proj,
+                        ## allocated only for custom-shader mesh
+                        ## draws that declare auto uniforms (the
+                        ## five inline matrices used to dominate
+                        ## BatchState's size and copy cost)
   colDiffuse*: array[4, float32]
   hasColDiffuse*: bool
   boneMatrices*: seq[Mat4] ## mesh bone matrices (GPU skinning);
@@ -1739,21 +1765,26 @@ type BatchState* = object
   staticIndexBuf*: pointer ## its index buffer
   staticIndex32*: bool
   staticCount*: int ## index count to draw from the static buffers
-  staticUniforms*: array[160, uint8] ## mvp/matModel/colDiffuse/params
+  staticUniforms*: ptr array[160, uint8] ## mvp/matModel/
+                        ## colDiffuse/params; borrowed for the
+                        ## batchBeginEx call, copied into the frame
+                        ## pool there (nil = zero block)
   staticFull*: bool ## static buffer is StaticVertFull layout
   variant*: int ## SV_* variant (static draws)
-  instances*: seq[Mat4] ## per-instance transforms (instanced
+  instances*: seq[InstanceData] ## per-instance data (instanced
                         ## static draws; copied into the frame
                         ## instance buffer by batchBeginEx)
   skinBones*: seq[Mat4] ## internal-skinning bone matrices
   skinBoneOffset*: int  ## their offset in the variant uniform block
   skinBoneCapacity*: int
+  instanceColor*: bool ## instanced shader inputs the tint
+                        ## attribute (embedded default / lights)
   slim2d*: bool ## caller emits 2D clip vertices (vert2d/quad2dUv)
                 ## and wants the slim indexed batch when eligible:
                 ## default shader, no depth test/write, no cull,
                 ## no VR duplication. Otherwise the full batch.
 
-proc autoMatsFor(sh: CustomShader, st: BatchState): array[5, Mat4] =
+proc autoMatsFor(sh: CustomShader, st: var BatchState): array[5, Mat4] =
   ## The matrices patchAutoUniforms feeds (mvp, matModel,
   ## matNormal, matView, matProjection). Mesh draws pass explicit
   ## matrices; generic draws get viewProj/identity in 3D mode and
@@ -1761,16 +1792,15 @@ proc autoMatsFor(sh: CustomShader, st: BatchState): array[5, Mat4] =
   ## batchBeginEx can compare them before copying any uniform
   ## block. All-zero when the shader declares no auto uniforms.
   if sh == nil or sh.autoUniforms.len == 0: return
-  if st.hasAuto:
-    result = [st.autoMvp, st.autoModel, st.autoNormal, st.autoView,
-              st.autoProj]
+  if st.hasAuto and st.autoMats != nil:
+    result = st.autoMats[]
   elif inMode3d:
     let (view, proj) = viewProjMatrices()
     result = [viewProj, identityMat(), identityMat(), view, proj]
   else:
     for i in 0 .. 4: result[i] = identityMat()
 
-proc patchAutoUniforms(sh: CustomShader, st: BatchState,
+proc patchAutoUniforms(sh: CustomShader, st: var BatchState,
                        mats: array[5, Mat4],
                        vertU, fragU: var seq[uint8]) =
   ## Feeds the uniforms raylib sets itself (see AutoUniform) into
@@ -1811,7 +1841,7 @@ var
   snapBones: seq[Mat4]
   snapVert, snapFrag: UniformSnapshot
 
-proc uniformSnapshots(sh: CustomShader, st: BatchState):
+proc uniformSnapshots(sh: CustomShader, st: var BatchState):
     tuple[vert, frag: UniformSnapshot] =
   if sh == nil: return (nil, nil)
   let mats = autoMatsFor(sh, st)
@@ -1843,13 +1873,66 @@ proc uniformSnapshots(sh: CustomShader, st: BatchState):
   snapFrag = fragSnap
   (vertSnap, fragSnap)
 
-proc batchBeginEx*(st: BatchState) =
+proc internExtra(extra: seq[ShaderTexBinding]): int32 =
+  if extra.len == 0: return -1
+  if frameCmdExtras.len > 0 and frameCmdExtras[^1] == extra:
+    return (frameCmdExtras.len - 1).int32
+  frameCmdExtras.add extra
+  (frameCmdExtras.len - 1).int32
+
+proc internStorage(storage: seq[pointer]): int32 =
+  if storage.len == 0: return -1
+  if frameCmdStorage.len > 0 and frameCmdStorage[^1] == storage:
+    return (frameCmdStorage.len - 1).int32
+  frameCmdStorage.add storage
+  (frameCmdStorage.len - 1).int32
+
+proc internSkinBones(bones: seq[Mat4]): int32 =
+  if bones.len == 0: return -1
+  if frameCmdSkinBones.len > 0 and frameCmdSkinBones[^1] == bones:
+    return (frameCmdSkinBones.len - 1).int32
+  frameCmdSkinBones.add bones
+  (frameCmdSkinBones.len - 1).int32
+
+proc cmdExtra*(cmd: DrawCmd): seq[ShaderTexBinding] {.inline.} =
+  if cmd.extraTexIndex >= 0: frameCmdExtras[cmd.extraTexIndex.int]
+  else: @[]
+
+proc cmdVertStorage*(cmd: DrawCmd): seq[pointer] {.inline.} =
+  if cmd.vertStorageIndex >= 0:
+    frameCmdStorage[cmd.vertStorageIndex.int]
+  else: @[]
+
+proc cmdFragStorage*(cmd: DrawCmd): seq[pointer] {.inline.} =
+  if cmd.fragStorageIndex >= 0:
+    frameCmdStorage[cmd.fragStorageIndex.int]
+  else: @[]
+
+proc cmdSkinBones*(cmd: DrawCmd): seq[Mat4] {.inline.} =
+  if cmd.skinBoneIndex >= 0: frameCmdSkinBones[cmd.skinBoneIndex.int]
+  else: @[]
+
+proc cmdStaticUniforms*(cmd: DrawCmd): array[160, uint8] {.inline.} =
+  if cmd.staticUniformIndex >= 0:
+    frameStaticUniforms[cmd.staticUniformIndex.int]
+  else:
+    result
+
+proc batchBeginEx*(st: sink BatchState) =
   ## batchBegin with explicit state (rlgl, models). Does not run
   ## the rlgl hook: rlgl calls it while flushing its own batch,
   ## and models calls batchBegin (which runs the hook) first.
+  ##
+  ## Adjacent compatible draws merge here, in recording order:
+  ## CPU batch draws extend the previous command, and static
+  ## instanced draws (explicit DrawMeshInstanced, auto-instanced
+  ## DrawModel/DrawMesh and unit primitives) append their
+  ## instances to it. Nothing is ever reordered, so transparency
+  ## and layering keep their exact order; a different state, a
+  ## segment/target switch or any intervening draw is a barrier.
   flushVrPending()
   var seg = addr curSegment()
-  let bf = if st.blendFactors == [0, 0, 0, 0, 0, 0]:
+  let bf = if st.blendFactors == [0'i32, 0, 0, 0, 0, 0]:
              blendFactorsForMode(blendMode)
            else: st.blendFactors
   let mask = if st.colorMask == 0: 0xF'u8 else: st.colorMask
@@ -1884,52 +1967,136 @@ proc batchBeginEx*(st: BatchState) =
   let slim = st.slim2d and sh == nil and st.staticBuf == nil and
     not st.depthTest and not st.depthWrite and st.cullMode == 0 and
     not vrActive
-  if seg.cmds.len > 0 and st.staticBuf == nil and
-     st.instances.len == 0:
-    let last = seg.cmds[^1]
-    if last.slim == slim and
+  let scissorI = if st.scissor[2] >= 0: st.scissor
+                 else: [-1, -1, -1, -1]
+  let viewportOn = st.viewportOn or viewportOverrideOn
+  let viewportI = if st.viewportOn: st.viewport
+                  elif viewportOverrideOn: viewportOverride
+                  else: [0, 0, 0, 0]
+  var bf32: array[6, int32]
+  var scissor: array[4, int32]
+  var viewport: array[4, int32]
+  for i in 0 ..< 6: bf32[i] = bf[i].int32
+  for i in 0 ..< 4:
+    scissor[i] = scissorI[i].int32
+    viewport[i] = viewportI[i].int32
+  # Merge key: FNV-1a over every merge-relevant field. A key
+  # mismatch skips the exact comparison entirely (the common
+  # case for alternating states); a hit still compares exactly,
+  # so collisions can only cost time, never merge wrongly.
+  var key = 14695981039346656037'u64
+  proc mix(v: uint64) =
+    key = (key xor v) * 1099511628211'u64
+  mix(st.prim.ord.uint64); mix(st.texKind.ord.uint64)
+  mix(cast[uint](st.tex).uint64); mix(cast[uint](st.sampler).uint64)
+  mix(if st.depthTest: 1 else: 0); mix(if st.depthWrite: 1 else: 0)
+  mix(if st.noBlend: 1 else: 0); mix(mask.uint64)
+  mix(st.cullMode.uint64); mix(if slim: 1 else: 0)
+  mix(if viewportOn: 1 else: 0); mix(if st.instanceColor: 1 else: 0)
+  for v in bf: mix(v.uint64)
+  for v in scissor: mix(v.uint64)
+  for v in viewport: mix(v.uint64)
+  mix(cast[uint](sh).uint64)
+  mix(cast[uint](vertU).uint64); mix(cast[uint](fragU).uint64)
+  mix(cast[uint](st.staticBuf).uint64)
+  mix(cast[uint](st.staticIndexBuf).uint64)
+  mix(if st.staticIndex32: 1 else: 0); mix(st.staticCount.uint64)
+  mix(if st.staticFull: 1 else: 0); mix(st.variant.uint64)
+  mix(st.skinBoneOffset.uint64); mix(st.skinBoneCapacity.uint64)
+  for e in extra:
+    mix(e.slot.uint64); mix(if e.vertex: 1 else: 0)
+    mix(cast[uint](e.tex).uint64); mix(cast[uint](e.sampler).uint64)
+  for b in vertStorage: mix(cast[uint](b).uint64)
+  for b in fragStorage: mix(cast[uint](b).uint64)
+  for m in st.skinBones:
+    for v in m: mix(cast[uint32](v).uint64)
+  if seg.cmds.len > 0:
+    let last = addr seg.cmds[^1]
+    if last.mergeKey == key and
+       last.slim == slim and
        last.prim == st.prim and last.texKind == st.texKind and
        last.tex == st.tex and last.sampler == st.sampler and
        last.depthTest == st.depthTest and
        last.depthWrite == st.depthWrite and
        last.noBlend == st.noBlend and
-       last.blendFactors == bf and last.scissor == st.scissor and
+       last.blendFactors == bf32 and last.scissor == scissor and
        last.cullMode == st.cullMode and last.colorMask == mask and
-       last.viewportOn == st.viewportOn and
-       last.viewport == st.viewport and last.shader == sh and
-       last.extraTex == extra and
+       last.viewportOn == viewportOn and
+       last.viewport == viewport and last.shader == sh and
+       cmdExtra(last[]) == extra and
        last.vertUniforms == vertU and last.fragUniforms == fragU and
-       last.vertStorage == vertStorage and
-       last.fragStorage == fragStorage and
-       last.first + last.count ==
-         (if slim: slimIndices.len else: verts.len):
-      return
+       cmdVertStorage(last[]) == vertStorage and
+       cmdFragStorage(last[]) == fragStorage:
+      if st.staticBuf == nil and st.instances.len == 0 and
+         last.staticBuf == nil and last.instanceCount == 0 and
+         last.first + last.count ==
+           (if slim: slimIndices.len else: verts.len):
+        return # extend the previous CPU batch command
+      if st.staticBuf != nil and st.instances.len > 0 and
+         last.staticBuf == st.staticBuf and
+         last.staticIndexBuf == st.staticIndexBuf and
+         last.staticIndex32 == st.staticIndex32 and
+         last.staticFull == st.staticFull and
+         last.variant == st.variant and
+         last.count == st.staticCount and
+         last.instanceColor == st.instanceColor and
+         last.instanceCount > 0 and
+         last.instanceFirst + last.instanceCount ==
+           frameInstances.len and
+         last.skinBoneOffset == st.skinBoneOffset and
+         last.skinBoneCapacity == st.skinBoneCapacity and
+         cmdSkinBones(last[]) == st.skinBones:
+        # Static uniforms must match, except the colDiffuse word
+        # when the tint rides per instance instead.
+        let lastU = cmdStaticUniforms(last[])
+        var uniformsMatch = true
+        if st.staticUniforms != nil:
+          for i in 0 ..< 160:
+            if st.instanceColor and i >= 128 and i < 144: continue
+            if lastU[i] != st.staticUniforms[i]:
+              uniformsMatch = false; break
+        elif lastU != default(array[160, uint8]):
+          uniformsMatch = false
+        if uniformsMatch:
+          frameInstances.add st.instances
+          last.instanceCount += st.instances.len.int32
+          return # append instances to the previous draw
   let instanceFirst = frameInstances.len
-  for m in st.instances:
-    frameInstances.add m
+  frameInstances.add st.instances
+  var staticUniformIndex = -1'i32
+  if st.staticBuf != nil:
+    frameStaticUniforms.add(
+      if st.staticUniforms != nil: st.staticUniforms[]
+      else: default(array[160, uint8]))
+    staticUniformIndex = (frameStaticUniforms.len - 1).int32
   seg.cmds.add DrawCmd(
-    first: if slim: slimIndices.len else: verts.len,
+    first: (if slim: slimIndices.len else: verts.len).int32,
     slim: slim,
-    count: if st.staticBuf != nil: st.staticCount else: 0,
+    count: (if st.staticBuf != nil: st.staticCount else: 0).int32,
     staticBuf: st.staticBuf, staticIndexBuf: st.staticIndexBuf,
     staticIndex32: st.staticIndex32,
-    staticUniforms: st.staticUniforms, staticFull: st.staticFull,
-    variant: st.variant, instanceFirst: instanceFirst,
-    instanceCount: st.instances.len,
-    skinBones: st.skinBones, skinBoneOffset: st.skinBoneOffset,
-    skinBoneCapacity: st.skinBoneCapacity,
+    staticUniformIndex: staticUniformIndex,
+    staticFull: st.staticFull,
+    variant: st.variant.int32, instanceFirst: instanceFirst.int32,
+    instanceCount: st.instances.len.int32,
+    skinBoneIndex: internSkinBones(st.skinBones),
+    skinBoneOffset: st.skinBoneOffset.int32,
+    skinBoneCapacity: st.skinBoneCapacity.int32,
+    extraTexIndex: internExtra(extra),
+    vertStorageIndex: internStorage(vertStorage),
+    fragStorageIndex: internStorage(fragStorage),
+    instanceColor: st.instanceColor,
+    mergeKey: key,
     prim: st.prim,
     texKind: st.texKind, tex: st.tex, sampler: st.sampler,
     depthTest: st.depthTest, depthWrite: st.depthWrite,
     noBlend: st.noBlend,
-    blend: blendMode, blendFactors: bf,
-    scissorOn: st.scissor[2] >= 0, scissor: st.scissor,
-    cullMode: st.cullMode, colorMask: mask,
-    viewportOn: st.viewportOn or viewportOverrideOn,
-    viewport: if st.viewportOn: st.viewport else: viewportOverride,
+    blend: blendMode.int32, blendFactors: bf32,
+    scissorOn: scissor[2] >= 0, scissor: scissor,
+    cullMode: st.cullMode.int32, colorMask: mask,
+    viewportOn: viewportOn, viewport: viewport,
     shader: sh,
-    vertUniforms: vertU, fragUniforms: fragU, extraTex: extra,
-    vertStorage: vertStorage, fragStorage: fragStorage)
+    vertUniforms: vertU, fragUniforms: fragU)
 
 proc batchBegin*(prim: PrimKind, texKind: TexKind = tkNone,
                  tex: pointer = nil, sampler: pointer = nil,
@@ -2016,7 +2183,7 @@ proc ensureFullCmd() =
   if seg.cmds.len > 0 and seg.cmds[^1].slim:
     var cmd = seg.cmds[^1]
     cmd.slim = false
-    cmd.first = verts.len
+    cmd.first = verts.len.int32
     cmd.count = 0
     seg.cmds.add cmd
 
@@ -2482,8 +2649,8 @@ proc applyClearQuads() =
       # Drop cmds before this one and the quad itself; keep the rest
       # of this cmd (drawn after the clear) as a new first cmd.
       var rest = cmd
-      rest.first = cmd.first + found + 6
-      rest.count = cmd.count - found - 6
+      rest.first = cmd.first + found.int32 + 6
+      rest.count = cmd.count - found.int32 - 6
       seg.cmds = seg.cmds[i + 1 .. ^1]
       if rest.count > 0: seg.cmds.insert(rest, 0)
       i = 0 # a later clear in the same segment wins over this one
@@ -2505,48 +2672,46 @@ proc endFrame*() =
   # target merge into one pass. This is what turned a lit frame
   # from 4 passes (clear, shadow, empty, lit) into 2.
   block:
+    # Move semantics throughout: segments (and their cmd seqs)
+    # are transferred, never copied, between the prune stages.
     var kept: seq[Segment]
-    for seg in segments:
+    for i in 0 ..< segments.len:
+      var seg = move(segments[i])
       if seg.action != nil:
-        kept.add seg
+        kept.add move(seg)
         continue
       var hasDraws = false
       for cmd in seg.cmds:
         if cmd.count > 0: hasDraws = true; break
       if not hasDraws and not seg.doClear:
         continue # empty segment: no pass at all
-      if not hasDraws and seg.doClear:
-        # Defer the clear to the next segment on this target if
-        # one exists later in the frame; keep it standalone only
-        # when nothing else draws there (clear is the result).
-        kept.add seg
-        continue
-      kept.add seg
+      kept.add move(seg)
     # Transfer clear-only segments into the next same-target
     # segment with draws, then drop the clear-only segment.
     var merged: seq[Segment]
-    for i, seg in kept:
+    for i in 0 ..< kept.len:
       var hasDraws = false
-      for cmd in seg.cmds:
+      for cmd in kept[i].cmds:
         if cmd.count > 0: hasDraws = true; break
-      if seg.action == nil and not hasDraws and seg.doClear:
+      if kept[i].action == nil and not hasDraws and kept[i].doClear:
         var targetIdx = -1
         for j in i + 1 ..< kept.len:
           if kept[j].action == nil and
-             kept[j].targetTex == seg.targetTex:
+             kept[j].targetTex == kept[i].targetTex:
             targetIdx = j
             break
         if targetIdx >= 0:
           if not kept[targetIdx].doClear:
             kept[targetIdx].doClear = true
-            kept[targetIdx].clearColor = seg.clearColor
+            kept[targetIdx].clearColor = kept[i].clearColor
             kept[targetIdx].clearDepth =
-              kept[targetIdx].clearDepth or seg.clearDepth
+              kept[targetIdx].clearDepth or kept[i].clearDepth
           continue # clear folded into the later pass
-      merged.add seg
+      merged.add move(kept[i])
     # Merge consecutive same-target segments into one pass.
     var final: seq[Segment]
-    for seg in merged:
+    for i in 0 ..< merged.len:
+      var seg = move(merged[i])
       if final.len > 0 and seg.action == nil and
          final[^1].action == nil and
          final[^1].targetTex == seg.targetTex and
@@ -2558,17 +2723,17 @@ proc endFrame*() =
          final[^1].isScreen == seg.isScreen:
         if seg.doClear:
           # Clear after earlier draws: earlier draws are erased.
-          final[^1].cmds = seg.cmds
+          final[^1].cmds = move(seg.cmds)
           final[^1].doClear = true
           final[^1].clearColor = seg.clearColor
           final[^1].clearDepth = seg.clearDepth
         else:
-          final[^1].cmds.add seg.cmds
+          final[^1].cmds.add move(seg.cmds)
         final[^1].depthDontCare =
           final[^1].depthDontCare and seg.depthDontCare
       else:
-        final.add seg
-    segments = final
+        final.add move(seg)
+    segments = move(final)
   if directFrame and (screenshotPath.len > 0 or screenshotToImage or
                       forceOffscreenFrame):
     # Screenshot download / screen blit cannot touch the
@@ -2592,7 +2757,7 @@ proc endFrame*() =
   frameVertexUploadBytes = verts.len * sizeof(Vert) +
     slimVerts.len * sizeof(SlimVert) +
     slimIndices.len * sizeof(uint32) +
-    frameInstances.len * sizeof(Mat4)
+    frameInstances.len * sizeof(InstanceData)
   frameBoneUploadBytes = 0
   frameDrawCalls = 0
   frameTriangles = 0
@@ -2609,6 +2774,17 @@ proc endFrame*() =
     for cmd in seg.cmds:
       if cmd.noBlend and cmd.count > 0:
         inc frameOpaqueNoBlendDraws
+  # One copy pass for every frame upload (full verts, slim
+  # verts + indices, instances): capacities and transfer-buffer
+  # fills first, then a single pass enqueues all copies.
+  var uploads: seq[tuple[transfer, buffer: pointer, size: uint32]]
+  proc stageUpload(transfer, buffer: pointer, data: pointer,
+                   size: uint32) =
+    let mapped = mapGPUTransferBuffer(device,
+      cast[GPUTransferBuffer](transfer), true)
+    copyMem(mapped, data, size.int)
+    unmapGPUTransferBuffer(device, cast[GPUTransferBuffer](transfer))
+    uploads.add (transfer, buffer, size)
   if verts.len > 0:
     if verts.len > vertCapacity:
       discard waitForGPUIdle(device)
@@ -2623,17 +2799,8 @@ proc endFrame*() =
         usage: GPU_TRANSFERBUFFERUSAGE_UPLOAD,
         size: (vertCapacity * sizeof(Vert)).uint32)
       vertTransfer = createGPUTransferBuffer(device, addr tInfo)
-    let size = (verts.len * sizeof(Vert)).uint32
-    let mapped = mapGPUTransferBuffer(device, vertTransfer, true)
-    copyMem(mapped, addr verts[0], size.int)
-    unmapGPUTransferBuffer(device, vertTransfer)
-    let copy = beginGPUCopyPass(cmdBuf)
-    var src = GPUTransferBufferLocation(
-      transferBuffer: cast[ptr GPUTransferBuffer](vertTransfer))
-    var dst = GPUBufferRegion(buffer: cast[ptr GPUBuffer](vertBuffer),
-                              size: size)
-    uploadToGPUBuffer(copy, addr src, addr dst, true)
-    endGPUCopyPass(copy)
+    stageUpload(cast[pointer](vertTransfer), cast[pointer](vertBuffer),
+                addr verts[0], (verts.len * sizeof(Vert)).uint32)
   if slimVerts.len > 0:
     if slimVerts.len > slimVertCapacity:
       discard waitForGPUIdle(device)
@@ -2664,30 +2831,16 @@ proc endFrame*() =
         usage: GPU_TRANSFERBUFFERUSAGE_UPLOAD,
         size: (slimIndexCapacity * sizeof(uint32)).uint32)
       slimIndexTransfer = createGPUTransferBuffer(device, addr tInfo)
-    let vSize = (slimVerts.len * sizeof(SlimVert)).uint32
-    var mapped = mapGPUTransferBuffer(device, slimVertTransfer, true)
-    copyMem(mapped, addr slimVerts[0], vSize.int)
-    unmapGPUTransferBuffer(device, slimVertTransfer)
-    let iSize = (slimIndices.len * sizeof(uint32)).uint32
-    mapped = mapGPUTransferBuffer(device, slimIndexTransfer, true)
-    copyMem(mapped, addr slimIndices[0], iSize.int)
-    unmapGPUTransferBuffer(device, slimIndexTransfer)
-    let copy = beginGPUCopyPass(cmdBuf)
-    var src = GPUTransferBufferLocation(
-      transferBuffer: cast[ptr GPUTransferBuffer](slimVertTransfer))
-    var dst = GPUBufferRegion(
-      buffer: cast[ptr GPUBuffer](slimVertBuffer), size: vSize)
-    uploadToGPUBuffer(copy, addr src, addr dst, true)
-    src = GPUTransferBufferLocation(
-      transferBuffer: cast[ptr GPUTransferBuffer](slimIndexTransfer))
-    dst = GPUBufferRegion(
-      buffer: cast[ptr GPUBuffer](slimIndexBuffer), size: iSize)
-    uploadToGPUBuffer(copy, addr src, addr dst, true)
-    endGPUCopyPass(copy)
+    stageUpload(cast[pointer](slimVertTransfer),
+                cast[pointer](slimVertBuffer), addr slimVerts[0],
+                (slimVerts.len * sizeof(SlimVert)).uint32)
+    stageUpload(cast[pointer](slimIndexTransfer),
+                cast[pointer](slimIndexBuffer), addr slimIndices[0],
+                (slimIndices.len * sizeof(uint32)).uint32)
   if frameInstances.len > 0:
-    # Instance matrices for real GPU instancing: 64 bytes per
-    # instance, uploaded once per frame (buffer only grows and
-    # cycles, like the slim batch buffers).
+    # Instance data for GPU instancing: 80 bytes per instance
+    # (transform + tint), uploaded once per frame (buffer only
+    # grows and cycles, like the slim batch buffers).
     if frameInstances.len > instanceCapacity:
       discard waitForGPUIdle(device)
       if instanceBuffer != nil:
@@ -2697,24 +2850,41 @@ proc endFrame*() =
       instanceCapacity = max(frameInstances.len, 1024)
       var bInfo = GPUBufferCreateInfo(
         usage: GPU_BUFFERUSAGE_VERTEX.uint32,
-        size: (instanceCapacity * sizeof(Mat4)).uint32)
+        size: (instanceCapacity * sizeof(InstanceData)).uint32)
       instanceBuffer = createGPUBuffer(device, addr bInfo)
       var tInfo = GPUTransferBufferCreateInfo(
         usage: GPU_TRANSFERBUFFERUSAGE_UPLOAD,
-        size: (instanceCapacity * sizeof(Mat4)).uint32)
+        size: (instanceCapacity * sizeof(InstanceData)).uint32)
       instanceTransfer = createGPUTransferBuffer(device, addr tInfo)
-    let iSize = (frameInstances.len * sizeof(Mat4)).uint32
-    let mapped = mapGPUTransferBuffer(device, instanceTransfer, true)
-    copyMem(mapped, addr frameInstances[0], iSize.int)
-    unmapGPUTransferBuffer(device, instanceTransfer)
+    stageUpload(cast[pointer](instanceTransfer),
+                cast[pointer](instanceBuffer), addr frameInstances[0],
+                (frameInstances.len * sizeof(InstanceData)).uint32)
+  if uploads.len > 0:
     let copy = beginGPUCopyPass(cmdBuf)
-    var src = GPUTransferBufferLocation(
-      transferBuffer: cast[ptr GPUTransferBuffer](instanceTransfer))
-    var dst = GPUBufferRegion(
-      buffer: cast[ptr GPUBuffer](instanceBuffer), size: iSize)
-    uploadToGPUBuffer(copy, addr src, addr dst, true)
+    for up in uploads:
+      var src = GPUTransferBufferLocation(
+        transferBuffer: cast[ptr GPUTransferBuffer](up.transfer))
+      var dst = GPUBufferRegion(
+        buffer: cast[ptr GPUBuffer](up.buffer), size: up.size)
+      uploadToGPUBuffer(copy, addr src, addr dst, true)
     endGPUCopyPass(copy)
   # Segments (screen / render textures) in the order they were drawn.
+  # Depth store decision needs "does a later segment reuse this
+  # depth target": precompute suffix flags in one reverse pass
+  # instead of slicing/copying the segment seq per segment.
+  var laterScreen = newSeq[bool](segments.len)
+  var laterSameDepth = newSeq[bool](segments.len)
+  block:
+    var seenScreen = false
+    var seenDepths: seq[pointer]
+    for i in countdown(segments.len - 1, 0):
+      laterScreen[i] = seenScreen
+      laterSameDepth[i] = segments[i].targetDepth in seenDepths
+      if segments[i].action == nil:
+        if segments[i].isScreen: seenScreen = true
+        if segments[i].targetDepth != nil and
+           segments[i].targetDepth notin seenDepths:
+          seenDepths.add segments[i].targetDepth
   var lastPipeline: pointer
   var lastTex: pointer
   for segIdx, seg in segments:
@@ -2768,14 +2938,11 @@ proc endFrame*() =
               else: GPU_LOADOP_LOAD,
       # Screen depth is never sampled after the frame; storing it
       # writes the full depth buffer to memory on tile GPUs.
-      storeOp: if seg.depthDontCare or (seg.isScreen and
-                   not segments[segIdx + 1 .. ^1].anyIt(
-                     it.isScreen and it.action == nil)) or
-                  (sceneDepthTex != nil and
-                   seg.targetDepth == cast[pointer](sceneDepthTex) and
-                   not segments[segIdx + 1 .. ^1].anyIt(
-                     it.targetDepth == seg.targetDepth and
-                     it.action == nil)):
+      storeOp: if seg.depthDontCare or
+                   (seg.isScreen and not laterScreen[segIdx]) or
+                   (sceneDepthTex != nil and
+                    seg.targetDepth == cast[pointer](sceneDepthTex) and
+                    not laterSameDepth[segIdx]):
                  GPU_STOREOP_DONT_CARE
                else: GPU_STOREOP_STORE,
       stencilLoadOp: GPU_LOADOP_DONT_CARE,
@@ -2784,6 +2951,33 @@ proc endFrame*() =
     inc frameRenderPasses
     lastPipeline = nil
     lastTex = nil
+    # Submit state dedupe, reset every render pass (state does
+    # not carry across passes, actions or target switches):
+    # pipeline, viewport, scissor, vertex/index bindings,
+    # sampler/storage bindings and uniform pushes are only
+    # re-issued when they actually change.
+    var boundViewport: array[4, int]
+    var boundViewportValid = false
+    var boundScissor: array[4, int]
+    var boundScissorValid = false
+    var boundVertBuf: array[2, pointer]
+    var boundVertOff: array[2, uint32]
+    var boundVertCount = 0
+    var boundIndexBuf: pointer
+    var boundIndexOff: uint32
+    var boundIndex32 = false
+    var boundIndexValid = false
+    var boundFragTex, boundFragSampler: pointer
+    var boundFragValid = false
+    var boundCustomFrag: tuple[shader, tex, sampler: pointer,
+                               extra: int32]
+    var boundCustomFragValid = false
+    var boundCustomVert: tuple[shader: pointer, extra: int32]
+    var boundCustomVertValid = false
+    var boundVertStorage, boundFragStorage: int32 = -2
+    var pushedVertUniforms, pushedFragUniforms: pointer
+    var pushedStaticUniforms: array[160, uint8]
+    var pushedStaticValid = false
     let pass = beginGPURenderPass(cmdBuf, addr color, 1, addr depth)
     if pass == nil:
       logMsg("beginGPURenderPass failed: " & $getError())
@@ -2798,59 +2992,64 @@ proc endFrame*() =
       frameVertices += cmd.count * inst
       if cmd.prim == pkTri:
         frameTriangles += (cmd.count div 3) * inst
-      if cmd.tex != lastTex:
-        inc frameTextureBinds
-        lastTex = cmd.tex
-      if cmd.vertUniforms != nil:
-        frameUniformBytes += cmd.vertUniforms[].len
-      if cmd.fragUniforms != nil:
-        frameUniformBytes += cmd.fragUniforms[].len
-      if cmd.staticBuf != nil:
-        frameUniformBytes += cmd.staticUniforms.len
+      lastTex = cmd.tex
       let pipe = pipelineFor(cmd, seg)
       if cast[pointer](pipe) != lastPipeline:
         inc framePipelineSwitches
         lastPipeline = cast[pointer](pipe)
-      bindGPUGraphicsPipeline(pass, pipe)
-      if cmd.viewportOn:
-        # Clamp to the target: SDL asserts on oversized viewports
-        # (e.g. a screen-sized rlViewport while rendering to a
-        # smaller framebuffer).
-        let vx = clamp(cmd.viewport[0], 0, seg.targetW)
-        let vy = clamp(cmd.viewport[1], 0, seg.targetH)
-        var vp = GPUViewport(x: vx.cfloat, y: vy.cfloat,
-          w: clamp(cmd.viewport[2], 0, seg.targetW - vx).cfloat,
-          h: clamp(cmd.viewport[3], 0, seg.targetH - vy).cfloat,
+        bindGPUGraphicsPipeline(pass, pipe)
+      # Clamp to the target: SDL asserts on oversized viewports
+      # (e.g. a screen-sized rlViewport while rendering to a
+      # smaller framebuffer).
+      let vpRect = if cmd.viewportOn:
+          let vx = clamp(cmd.viewport[0].int, 0, seg.targetW)
+          let vy = clamp(cmd.viewport[1].int, 0, seg.targetH)
+          [vx, vy, clamp(cmd.viewport[2].int, 0, seg.targetW - vx),
+           clamp(cmd.viewport[3].int, 0, seg.targetH - vy)]
+        else:
+          [0, 0, seg.targetW, seg.targetH]
+      if not boundViewportValid or boundViewport != vpRect:
+        boundViewport = vpRect
+        boundViewportValid = true
+        var vp = GPUViewport(x: vpRect[0].cfloat, y: vpRect[1].cfloat,
+          w: vpRect[2].cfloat, h: vpRect[3].cfloat,
           minDepth: 0, maxDepth: 1)
         setGPUViewport(pass, addr vp)
-      else:
-        var vp = GPUViewport(x: 0, y: 0, w: seg.targetW.cfloat,
-          h: seg.targetH.cfloat, minDepth: 0, maxDepth: 1)
-        setGPUViewport(pass, addr vp)
-      if cmd.scissorOn:
-        let sx = clamp(cmd.scissor[0], 0, seg.targetW)
-        let sy = clamp(cmd.scissor[1], 0, seg.targetH)
-        var r = Rect(x: sx.cint, y: sy.cint,
-          w: clamp(cmd.scissor[2], 0, seg.targetW - sx).cint,
-          h: clamp(cmd.scissor[3], 0, seg.targetH - sy).cint)
-        setGPUScissor(pass, addr r)
-      else:
-        var r = Rect(x: 0, y: 0, w: seg.targetW.cint, h: seg.targetH.cint)
+      let scRect = if cmd.scissorOn:
+          let sx = clamp(cmd.scissor[0].int, 0, seg.targetW)
+          let sy = clamp(cmd.scissor[1].int, 0, seg.targetH)
+          [sx, sy, clamp(cmd.scissor[2].int, 0, seg.targetW - sx),
+           clamp(cmd.scissor[3].int, 0, seg.targetH - sy)]
+        else:
+          [0, 0, seg.targetW, seg.targetH]
+      if not boundScissorValid or boundScissor != scRect:
+        boundScissor = scRect
+        boundScissorValid = true
+        var r = Rect(x: scRect[0].cint, y: scRect[1].cint,
+          w: scRect[2].cint, h: scRect[3].cint)
         setGPUScissor(pass, addr r)
       # Internal GPU skinning: the bone matrices are appended to
       # the variant's vertex uniform block (zero-padded to its
       # capacity, so out-of-range bone ids contribute nothing,
       # like the CPU path). Pushed below instead of the plain
       # vertex uniform snapshot / static uniforms.
-      let skinPush = cmd.staticBuf != nil and cmd.skinBones.len > 0 and
+      let skinBones = cmdSkinBones(cmd)
+      let skinPush = cmd.staticBuf != nil and skinBones.len > 0 and
                      cmd.skinBoneCapacity > 0
       if cmd.shader != nil:
         if not skinPush and cmd.vertUniforms != nil and
-           cmd.vertUniforms[].len > 0:
+           cmd.vertUniforms[].len > 0 and
+           pushedVertUniforms != cast[pointer](cmd.vertUniforms):
+          pushedVertUniforms = cast[pointer](cmd.vertUniforms)
+          pushedStaticValid = false
+          frameUniformBytes += cmd.vertUniforms[].len
           pushGPUVertexUniformData(cmdBuf, 0,
             unsafeAddr cmd.vertUniforms[][0],
             cmd.vertUniforms[].len.uint32)
-        if cmd.fragUniforms != nil and cmd.fragUniforms[].len > 0:
+        if cmd.fragUniforms != nil and cmd.fragUniforms[].len > 0 and
+           pushedFragUniforms != cast[pointer](cmd.fragUniforms):
+          pushedFragUniforms = cast[pointer](cmd.fragUniforms)
+          frameUniformBytes += cmd.fragUniforms[].len
           pushGPUFragmentUniformData(cmdBuf, 0,
             unsafeAddr cmd.fragUniforms[][0],
             cmd.fragUniforms[].len.uint32)
@@ -2859,13 +3058,30 @@ proc endFrame*() =
         # from SetShaderValueTexture / material maps / rlgl units,
         # gaps get a 1x1 white dummy (a cube dummy for samplerCube)
         # so the pipeline never sees an unbound sampler or a
-        # descriptor type mismatch.
+        # descriptor type mismatch. Identical signatures skip the
+        # rebuild + bind (the common case inside the lights
+        # passes and repeated material draws).
         let dummySampler = samplerFor(TEXTURE_FILTER_POINT.ord,
                                       TEXTURE_WRAP_CLAMP.ord)
         for vertexStage in [false, true]:
           let nSamplers = if vertexStage: cmd.shader.vertSamplers
                           else: cmd.shader.fragSamplers
           if nSamplers <= 0: continue
+          if vertexStage:
+            let sig = (cast[pointer](cmd.shader), cmd.extraTexIndex)
+            if boundCustomVertValid and boundCustomVert == sig:
+              continue
+            boundCustomVert = sig
+            boundCustomVertValid = true
+          else:
+            let sig = (cast[pointer](cmd.shader), cmd.tex,
+                       cmd.sampler, cmd.extraTexIndex)
+            if boundCustomFragValid and boundCustomFrag == sig:
+              continue
+            boundCustomFrag = sig
+            boundCustomFragValid = true
+            boundFragValid = false
+            inc frameTextureBinds
           let cubeMask = if vertexStage: cmd.shader.vertCubeMask
                          else: cmd.shader.fragCubeMask
           var bindings = newSeq[GPUTextureSamplerBinding](nSamplers)
@@ -2883,7 +3099,7 @@ proc endFrame*() =
               sampler: cast[ptr GPUSampler](
                 if cmd.sampler != nil: cmd.sampler
                 else: dummySampler))
-          for extra in cmd.extraTex:
+          for extra in cmdExtra(cmd):
             if extra.vertex == vertexStage and extra.slot >= 0 and
                extra.slot < nSamplers and extra.tex != nil:
               bindings[extra.slot] = GPUTextureSamplerBinding(
@@ -2901,9 +3117,12 @@ proc endFrame*() =
         # buffers rlBindShaderBuffer bound, by GLSL binding index;
         # unbound blocks get a zeroed dummy instead of a missing
         # descriptor.
-        if cmd.vertStorage.len > 0:
-          var bufs = newSeq[GPUBuffer](cmd.vertStorage.len)
-          for i, b in cmd.vertStorage:
+        let vertStorage = cmdVertStorage(cmd)
+        if vertStorage.len > 0 and
+           boundVertStorage != cmd.vertStorageIndex:
+          boundVertStorage = cmd.vertStorageIndex
+          var bufs = newSeq[GPUBuffer](vertStorage.len)
+          for i, b in vertStorage:
             if b == nil and not dummyStorageWarned:
               dummyStorageWarned = true
               logMsg("WARNING: vertex shader storage block has no " &
@@ -2913,9 +3132,12 @@ proc endFrame*() =
               if b != nil: b else: cast[pointer](dummyStorageBuf))
           bindGPUVertexStorageBuffers(pass, 0, addr bufs[0],
                                       bufs.len.uint32)
-        if cmd.fragStorage.len > 0:
-          var bufs = newSeq[GPUBuffer](cmd.fragStorage.len)
-          for i, b in cmd.fragStorage:
+        let fragStorage = cmdFragStorage(cmd)
+        if fragStorage.len > 0 and
+           boundFragStorage != cmd.fragStorageIndex:
+          boundFragStorage = cmd.fragStorageIndex
+          var bufs = newSeq[GPUBuffer](fragStorage.len)
+          for i, b in fragStorage:
             if b == nil and not dummyStorageWarned:
               dummyStorageWarned = true
               logMsg("WARNING: fragment shader storage block has " &
@@ -2926,14 +3148,54 @@ proc endFrame*() =
           bindGPUFragmentStorageBuffers(pass, 0, addr bufs[0],
                                         bufs.len.uint32)
       elif cmd.texKind != tkNone and cmd.tex != nil:
-        var sb = GPUTextureSamplerBinding(
-          texture: cast[ptr GPUTexture](cmd.tex),
-          sampler: cast[ptr GPUSampler](cmd.sampler))
-        bindGPUFragmentSamplers(pass, 0, addr sb, 1)
+        if not boundFragValid or boundFragTex != cmd.tex or
+           boundFragSampler != cmd.sampler:
+          boundFragTex = cmd.tex
+          boundFragSampler = cmd.sampler
+          boundFragValid = true
+          boundCustomFragValid = false
+          inc frameTextureBinds
+          var sb = GPUTextureSamplerBinding(
+            texture: cast[ptr GPUTexture](cmd.tex),
+            sampler: cast[ptr GPUSampler](cmd.sampler))
+          bindGPUFragmentSamplers(pass, 0, addr sb, 1)
+      # Vertex/index binding dedupe helpers (closures over the
+      # per-pass bound state declared above).
+      proc bindVerts(buf0: pointer, off0: uint32,
+                     buf1: pointer = nil, off1: uint32 = 0) =
+        let count = if buf1 != nil: 2 else: 1
+        if boundVertCount == count and boundVertBuf[0] == buf0 and
+           boundVertOff[0] == off0 and
+           (count == 1 or (boundVertBuf[1] == buf1 and
+                           boundVertOff[1] == off1)):
+          return
+        boundVertCount = count
+        boundVertBuf = [buf0, buf1]
+        boundVertOff = [off0, off1]
+        var bindings: array[2, GPUBufferBinding]
+        bindings[0] = GPUBufferBinding(
+          buffer: cast[ptr GPUBuffer](buf0), offset: off0)
+        bindings[1] = GPUBufferBinding(
+          buffer: cast[ptr GPUBuffer](buf1), offset: off1)
+        bindGPUVertexBuffers(pass, 0, addr bindings[0], count.uint32)
+      proc bindIndex(buf: pointer, off: uint32, is32: bool) =
+        if boundIndexValid and boundIndexBuf == buf and
+           boundIndexOff == off and boundIndex32 == is32:
+          return
+        boundIndexValid = true
+        boundIndexBuf = buf
+        boundIndexOff = off
+        boundIndex32 = is32
+        var indexBinding = GPUBufferBinding(
+          buffer: cast[ptr GPUBuffer](buf), offset: off)
+        bindGPUIndexBuffer(pass, addr indexBinding,
+          if is32: GPU_INDEXELEMENTSIZE_32BIT
+          else: GPU_INDEXELEMENTSIZE_16BIT)
       if cmd.staticBuf != nil:
         let variantShader = if cmd.shader != nil:
               cmd.shader.variants[cmd.variant].shader
             else: nil
+        let staticUniforms = cmdStaticUniforms(cmd)
         if skinPush:
           # Uniform block prefix (the shader snapshot for a custom
           # variant, the embedded static uniforms otherwise) plus
@@ -2941,7 +3203,7 @@ proc endFrame*() =
           let prefixLen = if variantShader != nil and
                                cmd.vertUniforms != nil:
                             cmd.vertUniforms[].len
-                          else: cmd.staticUniforms.len
+                          else: 160
           let total = cmd.skinBoneOffset + cmd.skinBoneCapacity * 64
           pushScratch.setLen(total)
           for i in 0 ..< total: pushScratch[i] = 0
@@ -2952,12 +3214,15 @@ proc endFrame*() =
                     min(prefixLen, total))
           else:
             copyMem(addr pushScratch[0],
-                    unsafeAddr cmd.staticUniforms[0],
+                    unsafeAddr staticUniforms[0],
                     min(prefixLen, total))
-          let nBones = min(cmd.skinBones.len, cmd.skinBoneCapacity)
+          let nBones = min(skinBones.len, cmd.skinBoneCapacity)
           copyMem(addr pushScratch[cmd.skinBoneOffset],
-                  unsafeAddr cmd.skinBones[0], nBones * 64)
+                  unsafeAddr skinBones[0], nBones * 64)
           frameBoneUploadBytes += cmd.skinBoneCapacity * 64
+          frameUniformBytes += total
+          pushedVertUniforms = nil
+          pushedStaticValid = false
           pushGPUVertexUniformData(cmdBuf, 0,
             unsafeAddr pushScratch[0], total.uint32)
         elif variantShader == nil:
@@ -2966,46 +3231,37 @@ proc endFrame*() =
           # mvp/matModel/colDiffuse/params block. A custom variant
           # instead reads the shader's own uniform snapshot,
           # already pushed above (pushing this too would clobber
-          # vertex uniform slot 0).
-          pushGPUVertexUniformData(cmdBuf, 0,
-            unsafeAddr cmd.staticUniforms[0],
-            cmd.staticUniforms.len.uint32)
-        var bindings: array[2, GPUBufferBinding]
-        bindings[0] = GPUBufferBinding(
-          buffer: cast[ptr GPUBuffer](cmd.staticBuf))
+          # vertex uniform slot 0). Identical blocks (the merged
+          # auto-instanced case) push once.
+          if not pushedStaticValid or
+             pushedStaticUniforms != staticUniforms:
+            pushedStaticUniforms = staticUniforms
+            pushedStaticValid = true
+            pushedVertUniforms = nil
+            frameUniformBytes += 160
+            pushGPUVertexUniformData(cmdBuf, 0,
+              unsafeAddr staticUniforms[0], 160)
         let numInstances = max(cmd.instanceCount, 1).uint32
         if cmd.instanceCount > 0:
-          bindings[1] = GPUBufferBinding(
-            buffer: cast[ptr GPUBuffer](instanceBuffer),
-            offset: (cmd.instanceFirst * sizeof(Mat4)).uint32)
-          bindGPUVertexBuffers(pass, 0, addr bindings[0], 2)
+          bindVerts(cmd.staticBuf, 0, cast[pointer](instanceBuffer),
+                    (cmd.instanceFirst * sizeof(InstanceData)).uint32)
         else:
-          bindGPUVertexBuffers(pass, 0, addr bindings[0], 1)
+          bindVerts(cmd.staticBuf, 0)
         if cmd.staticIndexBuf != nil:
-          var indexBinding = GPUBufferBinding(
-            buffer: cast[ptr GPUBuffer](cmd.staticIndexBuf))
-          bindGPUIndexBuffer(pass, addr indexBinding,
-            if cmd.staticIndex32: GPU_INDEXELEMENTSIZE_32BIT
-            else: GPU_INDEXELEMENTSIZE_16BIT)
+          bindIndex(cmd.staticIndexBuf, 0, cmd.staticIndex32)
           drawGPUIndexedPrimitives(pass, cmd.count.uint32,
                                    numInstances, 0, 0, 0)
         else:
           drawGPUPrimitives(pass, cmd.count.uint32, numInstances,
                             0, 0)
       elif cmd.slim:
-        binding.buffer = cast[ptr GPUBuffer](slimVertBuffer)
-        binding.offset = 0
-        bindGPUVertexBuffers(pass, 0, addr binding, 1)
-        var indexBinding = GPUBufferBinding(
-          buffer: cast[ptr GPUBuffer](slimIndexBuffer),
-          offset: (cmd.first * sizeof(uint32)).uint32)
-        bindGPUIndexBuffer(pass, addr indexBinding,
-                           GPU_INDEXELEMENTSIZE_32BIT)
+        bindVerts(cast[pointer](slimVertBuffer), 0)
+        bindIndex(cast[pointer](slimIndexBuffer),
+                  (cmd.first * sizeof(uint32)).uint32, true)
         drawGPUIndexedPrimitives(pass, cmd.count.uint32, 1, 0, 0, 0)
       else:
-        binding.buffer = cast[ptr GPUBuffer](vertBuffer)
-        binding.offset = (cmd.first * sizeof(Vert)).uint32
-        bindGPUVertexBuffers(pass, 0, addr binding, 1)
+        bindVerts(cast[pointer](vertBuffer),
+                  (cmd.first * sizeof(Vert)).uint32)
         drawGPUPrimitives(pass, cmd.count.uint32, 1, 0, 0)
     endGPURenderPass(pass)
   # Blit offscreen -> swapchain (skipped when rendering direct).
@@ -3068,6 +3324,10 @@ proc endFrame*() =
   slimVerts.setLen(0)
   slimIndices.setLen(0)
   frameInstances.setLen(0)
+  frameStaticUniforms.setLen(0)
+  frameCmdExtras.setLen(0)
+  frameCmdStorage.setLen(0)
+  frameCmdSkinBones.setLen(0)
   segments.setLen(0)
   depthClearedTargets.setLen(0)
 
@@ -3137,7 +3397,7 @@ proc frameStats*(): FrameStats =
     batchBufferBytes: vertCapacity * sizeof(Vert) +
       slimVertCapacity * sizeof(SlimVert) +
       slimIndexCapacity * sizeof(uint32) +
-      instanceCapacity * sizeof(Mat4))
+      instanceCapacity * sizeof(InstanceData))
   for _, buf in staticBuffers:
     inc result.staticBufferCount
     result.staticBufferBytes += buf.bytes + buf.fullBytes

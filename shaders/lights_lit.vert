@@ -21,6 +21,7 @@ layout(location = 9) in vec4 instanceCol0;
 layout(location = 10) in vec4 instanceCol1;
 layout(location = 11) in vec4 instanceCol2;
 layout(location = 12) in vec4 instanceCol3;
+layout(location = 13) in vec4 instanceColor;
 #endif
 layout(location = 0) out mediump vec4 fragColor;
 layout(location = 1) out mediump vec2 fragTexCoord;
@@ -85,7 +86,12 @@ void main() {
     }
 #ifdef INSTANCED
     gl_Position = u.mvp * world;
-    vec3 n = mat3(model) * vertexNormal.xyz;
+    // Cofactor matrix = det * inverse-transpose: correct
+    // normals under non-uniform instance scale (mat3(model)
+    // would tilt them toward the longest axis).
+    vec3 n = cross(model[1].xyz, model[2].xyz) * vertexNormal.x +
+             cross(model[2].xyz, model[0].xyz) * vertexNormal.y +
+             cross(model[0].xyz, model[1].xyz) * vertexNormal.z;
 #else
     gl_Position = u.mvp * vec4(pos, 1.0);
     vec3 n = mat3(u.matNormal) * vertexNormal.xyz;
@@ -93,7 +99,20 @@ void main() {
     float nl = length(n);
     fragNormal = nl > 1e-6 ? n / nl : vec3(0.0, 1.0, 0.0);
     fragWorldPos = world.xyz;
+#ifdef INSTANCED
+    fragColor = vertexColor * instanceColor;
+#else
     fragColor = vertexColor;
+#endif
+    // Unit-capsule marker (normal w = 1): the CPU capsule baked
+    // its fixed-light diffuse into the vertex color before the
+    // lights pass shaded it again; reproduce that factor here
+    // from the world normal so the look is unchanged.
+    if (vertexNormal.w > 0.5) {
+        float lit = 0.45 + 0.55 * max(dot(fragNormal,
+            normalize(vec3(0.35, 0.85, 0.4))), 0.0);
+        fragColor.rgb *= lit;
+    }
     fragTexCoord = vertexTexCoord;
     // Shadow clip is computed per shadow light in the fragment
     // shader from fragWorldPos (multiple shadow maps, one atlas).

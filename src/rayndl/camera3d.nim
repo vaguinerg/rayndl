@@ -30,14 +30,16 @@ proc triBegin(color: Color, cullBack = true) =
   ## Opaque primitives (alpha 255, normal alpha blending) cull
   ## back faces by default, like raylib; rlDisableBackfaceCulling
   ## turns that off. Inside the lights shadow/lit passes they
-  ## also skip blending: pixel-identical at alpha 1, and it keeps
-  ## the Mali forward pixel kill working. Open user triangles
+  ## skip blending (opaque no-blend is on by default;
+  ## rlDisableOpaqueNoBlend opts out): pixel-identical at
+  ## alpha 1, and it keeps the Mali forward pixel kill working.
+  ## Open user triangles
   ## pass cullBack = false: their winding is the caller's, so
   ## they stay double-sided.
   if color.a == 255 and blendMode == 0:
     runBeforeBatchHook() # batchBeginEx does not run it (rlgl order)
     batchBeginEx(BatchState(prim: pkTri, depthTest: true,
-      depthWrite: true, noBlend: lightsOpaquePass,
+      depthWrite: true, noBlend: rlIsOpaqueNoBlendEnabled(),
       cullMode: if cullBack: currentCullMode() else: 0,
       scissor: if scissorStack.len > 0: scissorStack[^1]
                else: [-1, -1, -1, -1]))
@@ -65,6 +67,224 @@ proc quad3dN(a, b, c, d: Vector3, color: Color, n: Vector3) =
 proc line3d(a, b: Vector3, color: Color) =
   batchBegin(pkLine, depth = true)
   vert3d(a, color); vert3d(b, color)
+
+proc cubeCorners(position, size: Vector3): array[8, Vector3]
+proc spherePoint(center: Vector3, radius, theta, phi: float32): Vector3
+
+# ------------------------------------------------- unit primitives
+# Solid primitives draw from cached unit geometry in persistent
+# GPU buffers, one instance per call (transform + tint, 80
+# bytes), instead of expanding every triangle into the 192-byte
+# CPU batch each frame. Adjacent calls of the same primitive
+# merge into one instanced draw in batchBeginEx. The baked
+# per-face shade factors ride the vertex color exactly as the
+# CPU path shaded them (params.x = 2 in the static shader);
+# the capsule keeps white vertices and shades by world normal
+# (params.x = 1), matching its CPU litColor. Fallback to the
+# CPU expansion: VR (per-eye duplication), a custom vertex
+# shader outside the lights passes (it expects world-space
+# vertexPosition from the batch), or a failed buffer upload.
+type PrimBuilder = object
+  verts: seq[StaticVert]
+  indices: seq[uint32]
+  normalW: int8 ## marker written to normal w (capsule lit factor)
+
+proc pbTri(b: var PrimBuilder, a, c, d: Vector3, gray: float32,
+           normal: Vector3) =
+  let g = uint8(clamp(gray, 0.0'f32, 1.0'f32) * 255.0'f32 + 0.5'f32)
+  let n = normalize(normal)
+  for p in [a, c, d]:
+    b.indices.add b.verts.len.uint32
+    b.verts.add StaticVert(x: p.x, y: p.y, z: p.z,
+      nx: int8(clamp(n.x * 127.0'f32, -127.0'f32, 127.0'f32)),
+      ny: int8(clamp(n.y * 127.0'f32, -127.0'f32, 127.0'f32)),
+      nz: int8(clamp(n.z * 127.0'f32, -127.0'f32, 127.0'f32)),
+      nw: b.normalW,
+      r: g, g: g, b: g, a: 255)
+
+proc pbTriN(b: var PrimBuilder, a, c, d: Vector3, gray: float32,
+            na, nc, nd: Vector3) =
+  ## pbTri with per-vertex normals (capsule smooth shading).
+  let g = uint8(clamp(gray, 0.0'f32, 1.0'f32) * 255.0'f32 + 0.5'f32)
+  for (p, n0) in [(a, na), (c, nc), (d, nd)]:
+    let n = normalize(n0)
+    b.indices.add b.verts.len.uint32
+    b.verts.add StaticVert(x: p.x, y: p.y, z: p.z,
+      nx: int8(clamp(n.x * 127.0'f32, -127.0'f32, 127.0'f32)),
+      ny: int8(clamp(n.y * 127.0'f32, -127.0'f32, 127.0'f32)),
+      nz: int8(clamp(n.z * 127.0'f32, -127.0'f32, 127.0'f32)),
+      nw: b.normalW,
+      r: g, g: g, b: g, a: 255)
+
+proc pbQuad(b: var PrimBuilder, a, c, d, e: Vector3, gray: float32) =
+  let n = cross(c - a, d - a)
+  b.pbTri(a, c, d, gray, n)
+  b.pbTri(a, d, e, gray, n)
+
+var primCache: seq[tuple[key: string, id: uint32]]
+var nextPrimId = 0xF0000000'u32
+
+proc primUnitId(key: string, build: proc(b: var PrimBuilder)): uint32 =
+  for e in primCache:
+    if e.key == key:
+      if staticMeshBuffer(e.id).buf != nil: return e.id
+      break
+  var b: PrimBuilder
+  build(b)
+  if b.verts.len == 0: return 0
+  var id = 0'u32
+  for e in primCache:
+    if e.key == key: id = e.id; break
+  if id == 0:
+    id = nextPrimId
+    inc nextPrimId
+    primCache.add (key, id)
+  if uploadStaticMesh(id, b.verts, addr b.indices[0],
+                      b.indices.len, true):
+    id
+  else:
+    0
+
+proc primUnitOk(): bool {.inline.} =
+  not vrActive and
+    (activeShader == nil or lightsOpaquePass or
+     activeShader.vertShader == nil)
+
+proc primMat(col0, col1, col2, origin: Vector3): Mat4 =
+  [col0.x, col0.y, col0.z, 0, col1.x, col1.y, col1.z, 0,
+   col2.x, col2.y, col2.z, 0, origin.x, origin.y, origin.z, 1]
+
+proc drawPrimUnit(id: uint32, mat: Mat4, color: Color,
+                  baked: bool): bool =
+  if id == 0: return false
+  let sb = staticMeshBuffer(id)
+  if sb.buf == nil: return false
+  runBeforeBatchHook() # batchBeginEx does not run it (rlgl order)
+  var uniforms: array[160, uint8]
+  copyMem(addr uniforms[0], unsafeAddr viewProj[0], 64)
+  let identity = identityMat()
+  copyMem(addr uniforms[64], unsafeAddr identity[0], 64)
+  let white = [1.0'f32, 1, 1, 1]
+  copyMem(addr uniforms[128], unsafeAddr white[0], 16)
+  let params = [(if baked: 2.0'f32 else: 1.0'f32), 0, 0, 0]
+  copyMem(addr uniforms[144], unsafeAddr params[0], 16)
+  let opaque = color.a == 255 and blendMode == 0
+  batchBeginEx(BatchState(prim: pkTri, depthTest: true,
+    depthWrite: true,
+    noBlend: opaque and rlIsOpaqueNoBlendEnabled(),
+    cullMode: if opaque: currentCullMode() else: 0,
+    scissor: if scissorStack.len > 0: scissorStack[^1]
+             else: [-1, -1, -1, -1],
+    staticBuf: sb.buf, staticIndexBuf: sb.indexBuf,
+    staticIndex32: sb.index32, staticCount: sb.indexCount,
+    staticUniforms: addr uniforms, variant: SV_INSTANCED,
+    instanceColor: true,
+    instances: @[InstanceData(mat: mat, color: [
+      color.r.float32 / 255, color.g.float32 / 255,
+      color.b.float32 / 255, color.a.float32 / 255])]))
+  true
+
+proc cubeUnitId(): uint32 =
+  primUnitId("cube", proc(b: var PrimBuilder) =
+    let c = cubeCorners(vec3(0, 0, 0), vec3(1, 1, 1))
+    b.pbQuad(c[4], c[5], c[6], c[7], 0.85) # front +Z
+    b.pbQuad(c[1], c[0], c[3], c[2], 0.55) # back -Z
+    b.pbQuad(c[5], c[1], c[2], c[6], 0.7)  # right +X
+    b.pbQuad(c[0], c[4], c[7], c[3], 0.7)  # left -X
+    b.pbQuad(c[7], c[6], c[2], c[3], 1.0)  # top +Y
+    b.pbQuad(c[0], c[1], c[5], c[4], 0.4)) # bottom -Y
+
+proc planeUnitId(): uint32 =
+  primUnitId("plane", proc(b: var PrimBuilder) =
+    # Front-face-up winding, explicit up normal (see DrawPlane).
+    b.pbTri(vec3(-0.5, 0, -0.5), vec3(-0.5, 0, 0.5),
+            vec3(0.5, 0, 0.5), 1.0, vec3(0, 1, 0))
+    b.pbTri(vec3(-0.5, 0, -0.5), vec3(0.5, 0, 0.5),
+            vec3(0.5, 0, -0.5), 1.0, vec3(0, 1, 0)))
+
+proc sphereUnitId(rings, slices: int): uint32 =
+  primUnitId("sphere:" & $rings & ":" & $slices,
+    proc(b: var PrimBuilder) =
+      for i in 0 ..< rings:
+        let phi0 = PI_F * i.float32 / rings.float32
+        let phi1 = PI_F * (i + 1).float32 / rings.float32
+        let f = 0.55'f32 + 0.45'f32 * (1 - i.float32 / rings.float32)
+        for j in 0 ..< slices:
+          let th0 = 2 * PI_F * j.float32 / slices.float32
+          let th1 = 2 * PI_F * (j + 1).float32 / slices.float32
+          b.pbQuad(spherePoint(vec3(0, 0, 0), 1, th0, phi0),
+                   spherePoint(vec3(0, 0, 0), 1, th1, phi0),
+                   spherePoint(vec3(0, 0, 0), 1, th1, phi1),
+                   spherePoint(vec3(0, 0, 0), 1, th0, phi1), f))
+
+proc cylinderUnitId(sides: int, ratio: float32): uint32 =
+  primUnitId("cyl:" & $sides & ":" & $ratio,
+    proc(b: var PrimBuilder) =
+      # Unit: start ring radius 1 at y = 0, end ring radius
+      # `ratio` at y = 1. The cylinderBasis frame (u, axis, v)
+      # is left-handed (v = axis x u), so the unit ring runs
+      # z = -sin(t) and the instance matrix carries -v: the
+      # composed transform is a proper rotation and winding /
+      # culling match the CPU expansion.
+      proc ring(radius, y, t: float32): Vector3 =
+        vec3(cos(t) * radius, y, -sin(t) * radius)
+      for j in 0 ..< sides:
+        let t0 = 2 * PI_F * j.float32 / sides.float32
+        let t1 = 2 * PI_F * (j + 1).float32 / sides.float32
+        let f = 0.6'f32 + 0.4'f32 * (0.5'f32 + 0.5'f32 * cos(t0))
+        b.pbQuad(ring(1, 0, t0), ring(1, 0, t1),
+                 ring(ratio, 1, t1), ring(ratio, 1, t0), f)
+        b.pbTri(vec3(0, 0, 0), ring(1, 0, t1), ring(1, 0, t0),
+                0.5, vec3(0, -1, 0))
+        if ratio > 0:
+          b.pbTri(vec3(0, 1, 0), ring(ratio, 1, t0),
+                  ring(ratio, 1, t1), 0.9, vec3(0, 1, 0)))
+
+proc capsuleUnitId(slices, rings: int, lenRatio: float32): uint32 =
+  primUnitId("capsule:" & $slices & ":" & $rings & ":" & $lenRatio,
+    proc(b: var PrimBuilder) =
+      b.normalW = 127 # lights shader applies the CPU lit factor
+      # Unit radius 1, cap centers at y = 0 and y = lenRatio,
+      # white vertices with smooth normals (world-normal
+      # shading happens in the shader, as the CPU litColor did).
+      proc capPoint(centerY, capSign, a, t: float32):
+          tuple[pos, normal: Vector3] =
+        # z negated for the left-handed basis, as in the
+        # cylinder unit geometry above.
+        let n = vec3(cos(a) * cos(t), capSign * sin(a),
+                     -cos(a) * sin(t))
+        (vec3(n.x, centerY + n.y, n.z), n)
+      for (centerY, capSign) in [(lenRatio, 1.0'f32), (0.0'f32, -1.0'f32)]:
+        for i in 0 ..< rings:
+          let a0 = (PI_F / 2) * i.float32 / rings.float32
+          let a1 = (PI_F / 2) * (i + 1).float32 / rings.float32
+          for j in 0 ..< slices:
+            let t0 = 2 * PI_F * j.float32 / slices.float32
+            let t1 = 2 * PI_F * (j + 1).float32 / slices.float32
+            let p00 = capPoint(centerY, capSign, a0, t0)
+            let p01 = capPoint(centerY, capSign, a0, t1)
+            let p10 = capPoint(centerY, capSign, a1, t0)
+            let p11 = capPoint(centerY, capSign, a1, t1)
+            if capSign > 0:
+              b.pbTriN(p00.pos, p01.pos, p10.pos, 1.0,
+                       p00.normal, p01.normal, p10.normal)
+              b.pbTriN(p01.pos, p11.pos, p10.pos, 1.0,
+                       p01.normal, p11.normal, p10.normal)
+            else:
+              b.pbTriN(p00.pos, p10.pos, p01.pos, 1.0,
+                       p00.normal, p10.normal, p01.normal)
+              b.pbTriN(p01.pos, p10.pos, p11.pos, 1.0,
+                       p01.normal, p10.normal, p11.normal)
+      if lenRatio > 0:
+        for j in 0 ..< slices:
+          let t0 = 2 * PI_F * j.float32 / slices.float32
+          let t1 = 2 * PI_F * (j + 1).float32 / slices.float32
+          let n0 = vec3(cos(t0), 0, -sin(t0))
+          let n1 = vec3(cos(t1), 0, -sin(t1))
+          b.pbTriN(vec3(n0.x, 0, n0.z), vec3(n1.x, 0, n1.z),
+                   vec3(n0.x, lenRatio, n0.z), 1.0, n0, n1, n0)
+          b.pbTriN(vec3(n1.x, 0, n1.z), vec3(n1.x, lenRatio, n1.z),
+                   vec3(n0.x, lenRatio, n0.z), 1.0, n1, n1, n0))
 
 # ------------------------------------------------------------ clip planes
 # rlgl commands (raylib exposes these through rlgl.h, not raylib.h).
@@ -122,6 +342,10 @@ proc cubeCorners(position, size: Vector3): array[8, Vector3] =
 
 proc DrawCubeV*(position, size: Vector3, color: Color) =
   if not primVisible(position, size.length * 0.5'f32): return
+  if primUnitOk() and drawPrimUnit(cubeUnitId(),
+      primMat(vec3(size.x, 0, 0), vec3(0, size.y, 0),
+              vec3(0, 0, size.z), position), color, baked = true):
+    return
   let c = cubeCorners(position, size)
   quad3d(c[4], c[5], c[6], c[7], shade(color, 0.85)) # front +Z
   quad3d(c[1], c[0], c[3], c[2], shade(color, 0.55)) # back -Z
@@ -151,6 +375,10 @@ proc DrawSphereEx*(centerPos: Vector3, radius: float32, rings, slices: int,
   if not primVisible(centerPos, abs(radius)): return
   let r = max(rings, 2)
   let s = max(slices, 3)
+  if primUnitOk() and drawPrimUnit(sphereUnitId(r, s),
+      primMat(vec3(radius, 0, 0), vec3(0, radius, 0),
+              vec3(0, 0, radius), centerPos), color, baked = true):
+    return
   for i in 0 ..< r:
     let phi0 = PI_F * i.float32 / r.float32
     let phi1 = PI_F * (i + 1).float32 / r.float32
@@ -198,6 +426,12 @@ proc DrawCylinderEx*(startPos, endPos: Vector3, startRadius, endRadius: float32,
   let axis = normalize(endPos - startPos)
   let (u, v) = cylinderBasis(axis)
   let s = max(sides, 3)
+  if primUnitOk() and startRadius > 0 and endRadius >= 0 and
+     (endPos - startPos).length > 1e-9 and drawPrimUnit(
+      cylinderUnitId(s, endRadius / startRadius),
+      primMat(u * startRadius, endPos - startPos, v * -startRadius,
+              startPos), color, baked = true):
+    return
   proc ringPoint(center: Vector3, radius, t: float32): Vector3 =
     center + u * (cos(t) * radius) + v * (sin(t) * radius)
   for j in 0 ..< s:
@@ -242,6 +476,10 @@ proc DrawCylinderWires*(position: Vector3, radiusTop, radiusBottom,
 proc DrawPlane*(centerPos: Vector3, size: Vector2, color: Color) =
   if not primVisible(centerPos,
       sqrt(size.x * size.x + size.y * size.y) * 0.5'f32): return
+  if primUnitOk() and drawPrimUnit(planeUnitId(),
+      primMat(vec3(size.x, 0, 0), vec3(0, 1, 0),
+              vec3(0, 0, size.y), centerPos), color, baked = true):
+    return
   let hx = size.x / 2
   let hz = size.y / 2
   # Winding front-face-up (cross product +Y), matching raylib:
@@ -410,6 +648,12 @@ proc DrawCapsule*(startPos, endPos: Vector3, radius: float32,
   let s = max(slices, 3)
   let r = max(rings, 1)
   let (axis, u, v, sphereCase) = capsuleBasis(startPos, endPos)
+  if primUnitOk() and radius > 0 and drawPrimUnit(
+      capsuleUnitId(s, r,
+        (endPos - startPos).length / radius),
+      primMat(u * radius, axis * radius, v * -radius, startPos),
+      color, baked = false):
+    return
   # Cap point: center + radius*(sin(a)*capAxis + cos(a)*(cos t*u + sin t*v))
   # with a in [0, PI/2] from the equator to the pole.
   proc capPoint(center, capAxis: Vector3, a, t: float32):

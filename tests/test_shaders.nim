@@ -597,7 +597,7 @@ if IsShaderValid(fragOnlyShader):
     EndMode3D())
   check(pixelAt(img, 400, 225).r > 200 and
         pixelAt(img, 400, 225).g < 60 and
-        backend.frameVertexUploadBytes == 0,
+        backend.frameVertexUploadBytes == 80, # auto-instanced
         "fragment-only shader static red via colDiffuse: " &
         $pixelAt(img, 400, 225))
   staticMat.maps[MATERIAL_MAP_DIFFUSE.ord].color = WHITE
@@ -763,7 +763,7 @@ if IsShaderValid(presetShader):
     EndMode3D())
   check(pixelAt(img, 250, 225).r > 200 and
         pixelAt(img, 550, 225).g > 200 and
-        backend.frameVertexUploadBytes == 2 * 64 and
+        backend.frameVertexUploadBytes == 2 * 80 and
         backend.frameDrawCalls == 1,
         "DrawMeshInstanced GPU preset+instanceTransform: " &
         $pixelAt(img, 250, 225) & " " & $pixelAt(img, 550, 225) &
@@ -851,7 +851,7 @@ if IsShaderValid(instShader):
     BeginMode3D(staticCam)
     DrawMeshInstanced(staticCube, staticMat, gridMats)
     EndMode3D())
-  check(backend.frameVertexUploadBytes == 1000 * 64 and
+  check(backend.frameVertexUploadBytes == 1000 * 80 and
         backend.frameDrawCalls == 1,
         "custom shader 1000 instances: upload " &
         $backend.frameVertexUploadBytes & " bytes, " &
@@ -879,7 +879,7 @@ if IsShaderValid(basicShader):
     EndMode3D())
   check(pixelAt(img, 400, 225).r > 200 and
         pixelAt(img, 250, 225).r < 60 and
-        backend.frameVertexUploadBytes == 2 * 64,
+        backend.frameVertexUploadBytes == 2 * 80,
         "instancing shader ignoring instanceTransform overlaps " &
         "at origin (CPU semantics): " & $pixelAt(img, 400, 225))
 
@@ -925,7 +925,7 @@ if IsShaderValid(skinInstShader):
   check(pixelAt(img, 300, 225).g > 200 and
         pixelAt(img, 500, 225).g > 200 and
         pixelAt(img, 400, 225).g < 60 and
-        backend.frameVertexUploadBytes == 2 * 64 and
+        backend.frameVertexUploadBytes == 2 * 80 and
         backend.frameDrawCalls == 1,
         "custom skinning+instancing: " & $pixelAt(img, 300, 225) &
         " " & $pixelAt(img, 500, 225))
@@ -961,7 +961,7 @@ if IsShaderValid(fragInstShader):
     EndMode3D())
   check(pixelAt(img, 250, 225).r > 200 and
         pixelAt(img, 550, 225).r > 200 and
-        backend.frameVertexUploadBytes == 2 * 64,
+        backend.frameVertexUploadBytes == 2 * 80,
         "fragment-only instancing passthrough: " &
         $pixelAt(img, 250, 225) & " " & $pixelAt(img, 550, 225))
   var fragSkinCube = GenMeshCube(2, 2, 2)

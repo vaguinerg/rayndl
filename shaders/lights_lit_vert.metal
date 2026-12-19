@@ -17,6 +17,7 @@ struct VSIn {
     float4 inst1 [[attribute(10)]];
     float4 inst2 [[attribute(11)]];
     float4 inst3 [[attribute(12)]];
+    float4 instColor [[attribute(13)]];
 #endif
 };
 struct RayndlUniforms {
@@ -78,7 +79,9 @@ vertex VSOut main0(VSIn in [[stage_in]],
     }
 #ifdef INSTANCED
     out.pos = u.mvp * world;
-    float3 n = (model * float4(in.normal.xyz, 0.0)).xyz;
+    float3 n = cross(model[1].xyz, model[2].xyz) * in.normal.x +
+               cross(model[2].xyz, model[0].xyz) * in.normal.y +
+               cross(model[0].xyz, model[1].xyz) * in.normal.z;
 #else
     out.pos = u.mvp * float4(pos, 1.0);
     float3 n = (u.matNormal * float4(in.normal.xyz, 0.0)).xyz;
@@ -87,7 +90,16 @@ vertex VSOut main0(VSIn in [[stage_in]],
     float3 nn = nl > 1e-6 ? n / nl : float3(0.0, 1.0, 0.0);
     out.normal = half3(nn);
     out.worldPos = world.xyz;
+#ifdef INSTANCED
+    out.color = half4(in.color * in.instColor);
+#else
     out.color = half4(in.color);
+#endif
+    if (in.normal.w > 0.5) {
+        float lit = 0.45 + 0.55 * max(dot(float3(out.normal),
+            normalize(float3(0.35, 0.85, 0.4))), 0.0);
+        out.color.rgb *= half(lit);
+    }
     out.uv = half2(in.uv);
     // Shadow clip is computed per shadow light in the fragment
     // shader from worldPos (multiple shadow maps, one atlas).

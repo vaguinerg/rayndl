@@ -125,9 +125,13 @@ optimizations came out of profiling on a Galaxy A17 (Mali-G68,
   transparency and HUD layering included — is preserved exactly;
   `BeginShaderMode` in the middle of a HUD switches to the full
   batch for those draws and back afterwards. The full 192-byte
-  batch remains for custom shaders, rlgl, 3D immediate geometry
-  (`DrawCube`/`DrawGrid`/3D lines/billboards), wires/points and
-  VR. Indices are uint32, so there is no 64k-vertex flush
+  batch remains for custom shaders, rlgl, 3D lines/billboards,
+  wires/points and VR. Solid 3D primitives
+  (`DrawCube`/`DrawSphere`/`DrawCylinder`/`DrawPlane`/
+  `DrawCapsule`) draw from cached unit geometry in persistent
+  GPU buffers, one instance (transform + tint, 80 bytes) per
+  call, merging adjacent repeats into one instanced draw —
+  no per-frame triangle expansion or vertex upload. Indices are uint32, so there is no 64k-vertex flush
   boundary: the slim vertex/index buffers simply grow to the
   largest frame and cycle per frame like the full batch.
   `DrawText`/`DrawTextEx`/`DrawFPS`/`MeasureText` also scan
@@ -139,8 +143,14 @@ optimizations came out of profiling on a Galaxy A17 (Mali-G68,
 - **Real GPU instancing and GPU skinning**: `DrawMeshInstanced`
   on an uploaded mesh is one indexed instanced draw call from the
   static buffers; the only per-frame upload is the instance
-  matrices (64 bytes each — 1,000 instances = 64,000 bytes and 1
-  draw call, `gl_InstanceID` is the real instance index).
+  data (80 bytes each: transform + tint — 1,000 instances =
+  80,000 bytes and 1 draw call, `gl_InstanceID` is the real
+  instance index). Adjacent opaque `DrawModel`/`DrawMesh`
+  repeats of the same mesh/material/state auto-instance the
+  same way (tint rides per instance, nothing reorders, so
+  transparency and layering keep their exact order); custom
+  vertex shaders, animated, translucent, dynamic and
+  unuploaded meshes keep their previous paths.
   Animated meshes skin in the vertex shader from the full layout:
   custom shaders declaring `boneMatrices` skin themselves with
   the auto-fed matrices, while the default material, fragment-only
@@ -156,36 +166,38 @@ optimizations came out of profiling on a Galaxy A17 (Mali-G68,
   over the bone capacity keep the per-instance / CPU-skinning
   paths with identical semantics.
 
-- **Opt-in frustum culling** (`rlEnableFrustumCulling()`, off by
-  default): `BeginMode3D` stores the current frustum (nested
-  blocks save/restore it, so a shadow cast tests against the
-  light frustum) and `DrawMesh`/`DrawModel` skip
-  draws whose cached bind-pose bounding sphere (computed at
-  `UploadMesh`, recomputed by `UpdateMeshBuffer` index 0) is
-  fully outside it — before any vertex work. Instanced draws,
-  VR, animated meshes, billboards, 3D primitives and rlgl draws
-  are never culled. Enabling it must not change the image
-  (verified pixel-identical, shadow scene included); the one
-  exception is a custom vertex shader that displaces vertices
-  beyond the bounding sphere (wind, explosions) — add slack with
-  `rlSetFrustumCullingMargin(worldUnits)` or leave culling off
-  for that content. `frustumCullingStats()` reports
-  tested/culled counts for on-device verification. There is no
-  mesh LOD; culling plus mipmaps are the distance tools.
+- **Frustum culling on by default**
+  (`rlDisableFrustumCulling()` opts out): `BeginMode3D` stores
+  the current frustum (nested blocks save/restore it, so a
+  shadow cast tests against the light frustum) and
+  `DrawMesh`/`DrawModel`/solid primitives skip draws whose
+  bounding sphere is fully outside it — before any vertex
+  work. Explicit instanced draws, VR, animated meshes,
+  billboards, rlgl draws and custom vertex shaders (which may
+  displace vertices beyond the sphere) are never culled; the
+  lights passes cull casters against the light frustum and
+  widen the margin by the wind reach. It must not change the
+  image; add slack for displaced content with
+  `rlSetFrustumCullingMargin(worldUnits)`.
+  `frustumCullingStats()` reports tested/culled counts for
+  on-device verification. There is no mesh LOD; culling plus
+  mipmaps are the distance tools.
 
-- **Opt-in opaque no-blend** (`FLAG_OPAQUE_NO_BLEND_HINT`, off by
-  default): a `DrawMesh`/`DrawModel` draw whose fragment alpha
-  is *proven* 1 — default shader only, `BLEND_ALPHA`, material
-  diffuse color and tint alpha 255, vertex colors proven opaque
-  at upload, diffuse texture proven opaque at load (or none) —
-  uses a pipeline with blending disabled, skipping the
-  destination read on tile GPUs. At alpha 1, alpha blending is
-  `src*1 + dst*0`, so this is pixel-identical (verified);
-  anything unproven (custom shader, other blend modes,
-  translucent tint/texture, instancing, VR, dynamic/CPU path)
-  keeps the normal blended pipeline. `UpdateTexture` drops a
-  texture's opaque proof. Without the flag, behavior is exactly
-  as before.
+- **Opaque no-blend on by default**
+  (`rlDisableOpaqueNoBlend()` opts out;
+  `FLAG_OPAQUE_NO_BLEND_HINT` remains accepted as a no-op): a
+  draw whose fragment alpha is *proven* 1 — default or lights
+  shader, `BLEND_ALPHA`, material diffuse color and tint alpha
+  255, vertex colors proven opaque at upload, diffuse texture
+  proven opaque at load (or none); solid primitives with alpha
+  255 included, instanced and auto-instanced draws too — uses
+  a pipeline with blending disabled, skipping the destination
+  read on tile GPUs and keeping the Mali forward pixel kill
+  working. At alpha 1, alpha blending is `src*1 + dst*0`, so
+  this is pixel-identical; anything unproven (custom shader,
+  other blend modes, translucent tint/texture, VR,
+  dynamic/CPU path) keeps the normal blended pipeline.
+  `UpdateTexture` drops a texture's opaque proof.
 
 - **Opt-in render scale** (`SetRenderScale(scale)`,
   `SetDynamicRenderScale(targetFps, minScale = 0.5)`): the 3D
@@ -247,10 +259,10 @@ normals/tangents on the static path are normalized snorm8
 static path; `animVertices`/`animNormals` deform lazily (see
 GPU skinning above); GPU skinning caps at 128 bones with weights
 in 1/255 steps; `gl_InstanceID` is the real instance index;
-frustum culling, opaque no-blend and render scale are opt-in
-and off by default (culling needs margin for vertex-displacing
-shaders, render scale trades scene sharpness and composites
-premultiplied); ASTC has no general decoder/encoder and KTX2
+frustum culling and opaque no-blend are on by default with
+opt-outs (custom vertex shaders are excluded from culling;
+render scale stays opt-in, trades scene sharpness and
+composites premultiplied); ASTC has no general decoder/encoder and KTX2
 supercompression is unsupported; and mipmaps are now actually
 sampled (`maxLod` fix), so minified textures can look different
 — better — than before.

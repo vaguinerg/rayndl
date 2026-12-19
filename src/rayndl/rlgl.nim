@@ -953,9 +953,9 @@ proc texEntry(id: uint32): TexEntry =
                         internalSampler: reg.sampler))
   textures[id] = result
 
-proc currentBlendFactors(): array[6, int] =
+proc currentBlendFactors(): array[6, int32] =
   if S.blendEnabled: blendFactorsForMode(blendMode)
-  else: [1, 0, 1, 0, 0x8006, 0x8006] # ONE, ZERO: replace
+  else: [1'i32, 0, 1, 0, 0x8006, 0x8006] # ONE, ZERO: replace
 
 proc emitState(prim: PrimKind, texId: uint32): BatchState =
   let t = curTarget()

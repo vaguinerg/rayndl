@@ -1,6 +1,6 @@
 ## test_perf_final — pixel checks for the final performance
-## consolidation: opt-in frustum culling,
-## FLAG_OPAQUE_NO_BLEND_HINT, render scale (fixed +
+## consolidation: frustum culling and opaque no-blend
+## (both on by default, with opt-outs), render scale (fixed +
 ## dynamic governor) and sampler maxLod (backend + rlgl).
 ## Run headless like test_rayndl (Xvfb + SwiftShader Vulkan).
 
@@ -19,10 +19,14 @@ proc check(cond: bool, name: string) =
     echo "  FAILED: ", name
 
 # CPU-only API surface (also exercised without a GPU).
-check(not rlIsFrustumCullingEnabled(), "culling off by default")
-rlEnableFrustumCulling()
-check(rlIsFrustumCullingEnabled(), "rlEnableFrustumCulling")
+check(rlIsFrustumCullingEnabled(), "culling on by default")
 rlDisableFrustumCulling()
+check(not rlIsFrustumCullingEnabled(), "rlDisableFrustumCulling opt-out")
+rlEnableFrustumCulling()
+check(rlIsOpaqueNoBlendEnabled(), "opaque no-blend on by default")
+rlDisableOpaqueNoBlend()
+check(not rlIsOpaqueNoBlendEnabled(), "rlDisableOpaqueNoBlend opt-out")
+rlEnableOpaqueNoBlend()
 rlSetFrustumCullingMargin(2.5)
 check(abs(rlGetFrustumCullingMargin() - 2.5'f32) < 0.001,
       "culling margin set/get")
@@ -123,18 +127,18 @@ check(frustumCullingStats().culled == 1 and
 rlDisableFrustumCulling()
 
 # ------------------------------------------------- opaque no-blend
-echo "== FLAG_OPAQUE_NO_BLEND_HINT =="
+echo "== opaque no-blend (default on) =="
 proc blendScene(tint: Color): Image =
   capture(proc() =
     ClearBackground(SKYBLUE)
     BeginMode3D(cam)
     DrawModel(cube, vec3(0, 0, 0), 1, tint)
     EndMode3D())
-SetConfigFlags(0)
+rlDisableOpaqueNoBlend()
 let opaqueOff = blendScene(RED)
 check(backend.frameOpaqueNoBlendDraws == 0,
-      "no-blend path off without the flag")
-SetConfigFlags(FLAG_OPAQUE_NO_BLEND_HINT)
+      "no-blend path off after opt-out")
+rlEnableOpaqueNoBlend()
 let opaqueOn = blendScene(RED)
 check(sameImage(opaqueOff, opaqueOn),
       "opaque scene identical with no-blend pipeline")
@@ -142,12 +146,12 @@ check(backend.frameOpaqueNoBlendDraws == 1,
       "no-blend path fired for opaque cube: " &
       $backend.frameOpaqueNoBlendDraws)
 let translucentTint = Color(r: 255, g: 0, b: 0, a: 128)
-SetConfigFlags(0)
+rlDisableOpaqueNoBlend()
 let transOff = blendScene(translucentTint)
-SetConfigFlags(FLAG_OPAQUE_NO_BLEND_HINT)
+rlEnableOpaqueNoBlend()
 let transOn = blendScene(translucentTint)
 check(sameImage(transOff, transOn),
-      "translucent tint unchanged with the flag")
+      "translucent tint unchanged with no-blend on")
 check(backend.frameOpaqueNoBlendDraws == 0,
       "translucent tint does not take no-blend path")
 

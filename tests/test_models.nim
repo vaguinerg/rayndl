@@ -840,7 +840,7 @@ proc frameOf(body: proc() {.closure.}): Image =
   GetScreenshotImage()
 
 # 1000 instances of a cube: one draw call, only the instance
-# matrices upload (1000 * 64 = 64000 bytes, vs 1000 * 36 verts *
+# matrices upload (1000 * 80 = 64000 bytes, vs 1000 * 36 verts *
 # 192 bytes = 6,912,000 on the CPU expansion path).
 var instCube = GenMeshCube(0.18, 0.18, 0.18)
 var grid: seq[Matrix]
@@ -849,8 +849,8 @@ for gy in 0 ..< 25:
     grid.add translatedM(-5 + gx.float32 * 0.256,
                          -3 + gy.float32 * 0.25)
 img = frameOf(proc() = DrawMeshInstanced(instCube, blueMat, grid))
-check(backend.frameVertexUploadBytes == 1000 * 64,
-      "1000 instances upload only matrices: " &
+check(backend.frameVertexUploadBytes == 1000 * 80,
+      "1000 instances upload only instance data: " &
       $backend.frameVertexUploadBytes & " bytes (CPU path: " &
       $(1000 * 36 * 192) & ")")
 check(backend.frameDrawCalls == 1,
@@ -944,7 +944,7 @@ check(gpuNorPx.r.int > 200 and
       " vs " & $cpuNorPx)
 UnloadMesh(skinQuad)
 # Instanced + skinned: bone +1X, instances at -2.5/+0.5 land at
-# -1.5/+1.5, one draw call, 2 * 64 bytes uploaded.
+# -1.5/+1.5, one draw call, 2 * 80 bytes uploaded.
 var skinInstCube = skinnedMesh(translatedM(1, 0))
 img = frameOf(proc() =
   DrawMeshInstanced(skinInstCube, redMat,
@@ -952,7 +952,7 @@ img = frameOf(proc() =
 check(pixelAt(img, 400 - 100, 225).r.int > 100 and
       pixelAt(img, 400 + 100, 225).r.int > 100 and
       pixelAt(img, 400, 225).r.int < 40 and
-      backend.frameVertexUploadBytes == 2 * 64 and
+      backend.frameVertexUploadBytes == 2 * 80 and
       backend.frameDrawCalls == 1,
       "instanced+skinned default: " & $pixelAt(img, 300, 225) &
       " " & $pixelAt(img, 500, 225))

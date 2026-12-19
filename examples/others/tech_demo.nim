@@ -18,8 +18,8 @@
 ## is allocated/drawn on the first frame (an earlier full-blast
 ## version reset the Android GUI on a Galaxy A17, likely GPU
 ## memory/watchdog). No MSAA (it forced a full-screen multisample
-## offscreen + resolve on mobile); fixed flags:
-## FLAG_OPAQUE_NO_BLEND_HINT (direct swapchain is the default).
+## offscreen + resolve on mobile). Direct swapchain, frustum
+## culling and opaque no-blend are library defaults.
 ##
 ## Scene changes and a 5-second heartbeat are written with
 ## TraceLog, which rayndl also appends to its log.txt (on Android:
@@ -51,7 +51,7 @@ const SceneCount = 7
 const SceneNames = [
   "Instanced Forest",
   "Smoke",
-  "Frustum-Culled City",
+  "Auto-Instanced City",
   "GPU-Skinned Creatures",
   "Heavy 2D HUD",
   "Mipmapped Spheres",
@@ -59,7 +59,7 @@ const SceneNames = [
 const SceneTech = [
   "DrawMeshInstanced: thousands of trees, 2 draw calls",
   "thousands of transparent billboards (lean 2D batch)",
-  "rlEnableFrustumCulling: off-screen buildings skipped",
+  "DrawModel auto-instancing + frustum culling by default",
   "GPU skinning: bone matrices only, no CPU vertex deformation",
   "lean indexed 2D batch: thousands of shapes and texts",
   "GenTextureMipmaps: checker spheres near and far, scale 1.0",
@@ -548,9 +548,6 @@ proc enterScene(d: var Demo, scene: int) =
   d.fpsEma = 0
   d.curCount = 0
   d.maxReached = 0
-  # The only per-scene library switch; everything else is fixed.
-  if scene == 2: rlEnableFrustumCulling()
-  else: rlDisableFrustumCulling()
   TraceLog(LOG_INFO, "tech demo: scene %i/%i %s at t=%.1fs frame %i",
            $(scene + 1), $SceneCount, SceneNames[scene],
            formatFloat(GetTime(), ffDecimal, 1), $d.totalFrames)
@@ -580,7 +577,6 @@ proc run() =
   # No MSAA: on mobile it forces a full-screen multisample
   # offscreen + resolve (large GPU memory, and it disables the
   # direct-swapchain path).
-  SetConfigFlags(FLAG_OPAQUE_NO_BLEND_HINT)
   InitWindow(1280, 720, "rayndl tech demo")
   var d = Demo(sceneSeconds: 15.0'f32)
   let secs = getEnv("RAYNDL_TECH_DEMO_SCENE_SECONDS")

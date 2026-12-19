@@ -2624,7 +2624,7 @@ proc buildStage(input: StageInput, fragment: bool,
     result.storage = reflected.storage
     for (aname, loc) in reflected.attribs:
       result.attribs.add VaryingInfo(name: aname, glslType: "vec4")
-      if loc >= 0 and loc < 13:
+      if loc >= 0 and loc < 14: # 13 = instance tint
         result.attribMask = result.attribMask or (1'u32 shl loc)
         result.actualAttribMask =
           result.actualAttribMask or (1'u32 shl loc)
@@ -2652,7 +2652,7 @@ proc buildStage(input: StageInput, fragment: bool,
     result.storage = reflected.storage
     for (aname, loc) in reflected.attribs:
       result.attribs.add VaryingInfo(name: aname, glslType: "vec4")
-      if loc >= 0 and loc < 13:
+      if loc >= 0 and loc < 14: # 13 = instance tint
         result.attribMask = result.attribMask or (1'u32 shl loc)
         result.actualAttribMask =
           result.actualAttribMask or (1'u32 shl loc)
@@ -2915,7 +2915,10 @@ proc attachStaticVertexShaderVariant*(shader: Shader, vsCode: string,
                       boneOffset + boneCount * 64
                   else:
                     built.uniformSize == gpu.vertUniformSize
-  let inputsOk = (mask and not 0b1111111111110'u32) == 0 and
+  # Locations 1..13: 13 is the instance tint attribute, only
+  # meaningful on the instanced variant (lights lit shader).
+  let inputsOk = (mask and not 0b11111111111110'u32) == 0 and
+    (instanced or (mask and (1'u32 shl 13)) == 0) and
     (instanced or (mask and (0b1111'u32 shl 9)) == 0) and
     (not instanced or (mask and (0b1111'u32 shl 9)) != 0) and
     (not skinned or (mask and 0b110000000'u32) == 0b110000000'u32)

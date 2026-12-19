@@ -37,6 +37,7 @@ layout(location = 9) in vec4 inInst0;
 layout(location = 10) in vec4 inInst1;
 layout(location = 11) in vec4 inInst2;
 layout(location = 12) in vec4 inInst3;
+layout(location = 13) in vec4 inInstColor;
 #endif
 layout(location = 0) out vec4 vColor;
 layout(location = 1) out vec2 vUV;
@@ -79,12 +80,26 @@ void main() {
     mat4 model = u.matModel;
     gl_Position = u.mvp * vec4(pos, 1.0);
 #endif
-    vec3 wn = mat3(model) * nor;
+    // Cofactor matrix: correct normals under non-uniform scale.
+    vec3 wn = cross(model[1].xyz, model[2].xyz) * nor.x +
+              cross(model[2].xyz, model[0].xyz) * nor.y +
+              cross(model[0].xyz, model[1].xyz) * nor.z;
     float nl = length(wn);
     vec3 n = nl > 1e-6 ? wn / nl : vec3(0.0);
     float lit = 0.45 + 0.55 * max(dot(n, normalize(vec3(0.35, 0.85, 0.4))), 0.0);
-    vec4 litColor = vec4(u.colDiffuse.rgb * inColor.rgb * lit,
-                         u.colDiffuse.a * inColor.a);
-    vColor = mix(inColor, litColor, u.params.x);
+    vec4 instColor = vec4(1.0);
+#ifdef INSTANCED
+    instColor = inInstColor;
+#endif
+    vec4 litColor = vec4(u.colDiffuse.rgb * inColor.rgb *
+                             instColor.rgb * lit,
+                         u.colDiffuse.a * inColor.a * instColor.a);
+    // params.x: 0 passthrough, 1 CPU-style lighting, 2 baked
+    // primitive shading (vertex color already carries the face
+    // shade; only colDiffuse/instance tint multiply it).
+    vColor = u.params.x > 1.5
+        ? vec4(u.colDiffuse.rgb * inColor.rgb * instColor.rgb,
+               u.colDiffuse.a * inColor.a * instColor.a)
+        : mix(inColor, litColor, u.params.x);
     vUV = inUV;
 }

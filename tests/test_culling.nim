@@ -100,8 +100,9 @@ let vpPersp = matMul(perspVk(90, 1, 1, 100),
                      lookAt(vec3(0, 0, 0), vec3(0, 0, -1), vec3(0, 1, 0)))
 let frustum = frustumFromViewProj(vpPersp)
 
-echo "== enable/disable state (default off) =="
-check(not rlIsFrustumCullingEnabled(), "culling disabled by default")
+echo "== enable/disable state (default on) =="
+check(rlIsFrustumCullingEnabled(), "culling enabled by default")
+rlDisableFrustumCulling() # unit tests below opt out explicitly
 check(rlGetFrustumCullingMargin() == 0, "margin defaults to 0")
 check(sphereVisibleNow(sphere(0, 0, 10, 1)),
       "disabled: sphere behind camera still 'visible' (no culling)")
