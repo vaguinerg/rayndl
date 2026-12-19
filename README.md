@@ -134,6 +134,18 @@ optimizations came out of profiling on a Galaxy A17 (Mali-G68,
   no per-frame triangle expansion or vertex upload. Indices are uint32, so there is no 64k-vertex flush
   boundary: the slim vertex/index buffers simply grow to the
   largest frame and cycle per frame like the full batch.
+  Axis-aligned quads (rectangles, glyphs, sprites) go further:
+  one 64-byte instanced quad (dest/uv rects, color, SDF params)
+  against a persistent unit quad, and filled circles, ellipses,
+  full rings and rounded rectangles render as analytic SDF in
+  that same quad — no tessellation, antialiased edges at any
+  zoom (rotated/custom-shader/VR shapes keep the tessellated
+  path, whose segment count now adapts to on-screen radius
+  with a low cap). Repeated `DrawTextEx` strings hit a layout
+  cache (glyph quads keyed by font/text/size/spacing), tilemap
+  layers draw from cached 16x16 chunks invalidated on cell
+  edits, and runs of proven-opaque quad draws are stable-sorted
+  by texture so interleaved opaque HUD layers bind once.
   `DrawText`/`DrawTextEx`/`DrawFPS`/`MeasureText` also scan
   UTF-8 inline with an ASCII fast path — no codepoint sequence
   (or, for `DrawFPS`, string) is allocated per call; codepoints

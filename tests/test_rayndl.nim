@@ -161,7 +161,7 @@ if img.width > 0:
 
 # Slim indexed 2D batch: default-shader shapes/sprites/text/
 # raygui draw as 20-byte indexed vertices (quads 4 verts + 6
-# uint32 indices = 104 bytes, vs 6 x 192 = 1152 before), in the
+# uint32 indices = 64 bytes, vs 6 x 192 = 1152 before), in the
 # exact same order; custom shaders keep the full batch.
 echo "== slim 2D batch =="
 check(sizeof(backend.SlimVert) == 20, "SlimVert is 20 bytes")
@@ -216,13 +216,13 @@ if img.width > 0:
   check(nearColor(pixelAt(img, 400, 435), BLACK, 12),
         "slim scissor outside")
 
-# One slim quad uploads exactly 4*20 + 6*4 = 104 bytes.
+# One slim quad uploads exactly 4*20 + 6*4 = 64 bytes.
 BeginDrawing()
 ClearBackground(BLACK)
 DrawRectangle(10, 10, 50, 50, RED)
 EndDrawing()
-check(backend.frameVertexUploadBytes == 104,
-      "one slim quad uploads 104 bytes (was 1152): " &
+check(backend.frameVertexUploadBytes == 64,
+      "one slim quad uploads 64 bytes (was 1152): " &
       $backend.frameVertexUploadBytes)
 
 # HUD scenario: 100-char text + 10 rectangles.
@@ -237,8 +237,8 @@ EndDrawing()
 let hudBytes = backend.frameVertexUploadBytes
 echo "  HUD upload: ", hudBytes, " bytes (full batch would be ",
      (100 + 10) * 6 * 192, ")"
-check(hudBytes == 110 * 104,
-      "HUD slim upload is 110 quads x 104 bytes")
+check(hudBytes == 110 * 64,
+      "HUD slim upload is 110 quads x 64 bytes")
 
 # Custom shader in the middle: slim -> full -> slim, order kept.
 let greenFs = """
@@ -285,7 +285,7 @@ for i in 0 ..< 30000:
                 if i == 29999: MAGENTA else: DARKGRAY)
 discard LoadImageFromScreen()
 EndDrawing()
-check(backend.frameVertexUploadBytes == 30000 * 104,
+check(backend.frameVertexUploadBytes == 30000 * 64,
       "30000 slim quads upload " & $backend.frameVertexUploadBytes &
       " bytes")
 img = GetScreenshotImage()

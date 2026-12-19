@@ -34,6 +34,8 @@ echo "glslc: $GLSLC"
 "$GLSLC" -fshader-stage=frag shaders/rayndl_tex.frag   -o build/shaders/tex.spv
 "$GLSLC" -fshader-stage=frag shaders/rayndl_alpha.frag -o build/shaders/alpha.spv
 "$GLSLC" -fshader-stage=frag shaders/rayndl_vr.frag    -o build/shaders/vr.spv
+"$GLSLC" -fshader-stage=vert shaders/rayndl_quad.vert  -o build/shaders/quad_vert.spv
+"$GLSLC" -fshader-stage=frag shaders/rayndl_quad.frag  -o build/shaders/quad_frag.spv
 
 # Resolve the static template's #ifdef INSTANCED / #ifdef SKINNED
 # blocks for MSL (embedded per variant) and HLSL (fed to dxc).
@@ -82,10 +84,12 @@ if [ -n "$DXC" ]; then
   "$DXC" -T ps_6_0 -E main shaders/rayndl_tex.hlsl   -Fo build/shaders/tex.dxil
   "$DXC" -T ps_6_0 -E main shaders/rayndl_alpha.hlsl -Fo build/shaders/alpha.dxil
   "$DXC" -T ps_6_0 -E main shaders/rayndl_vr.hlsl    -Fo build/shaders/vr.dxil
+  "$DXC" -T vs_6_0 -E main shaders/rayndl_quad_vert.hlsl -Fo build/shaders/quad_vert.dxil
+  "$DXC" -T ps_6_0 -E main shaders/rayndl_quad_frag.hlsl -Fo build/shaders/quad_frag.dxil
 else
   echo "WARNING: dxc not found; DXIL blobs empty (Windows uses Vulkan)."
   for f in vert static_vert static_instanced_vert static_skinned_vert \
-           static_instanced_skinned_vert slim_vert color tex alpha vr; do
+           static_instanced_skinned_vert slim_vert color tex alpha vr quad_vert quad_frag; do
     : > "build/shaders/$f.dxil"
   done
 fi
@@ -125,6 +129,8 @@ with open("src/rayndl/shaders.nim", "w") as out:
                     ("texSpirv", "tex.spv"), ("alphaSpirv", "alpha.spv"),
                     ("vrSpirv", "vr.spv"),
                     ("slimVertSpirv", "slim_vert.spv"),
+                    ("quadVertSpirv", "quad_vert.spv"),
+                    ("quadFragSpirv", "quad_frag.spv"),
                     ("vertDxil", "vert.dxil"),
                     ("staticVertDxil", "static_vert.dxil"),
                     ("staticInstancedVertDxil",
@@ -136,7 +142,9 @@ with open("src/rayndl/shaders.nim", "w") as out:
                     ("colorDxil", "color.dxil"),
                     ("texDxil", "tex.dxil"), ("alphaDxil", "alpha.dxil"),
                     ("vrDxil", "vr.dxil"),
-                    ("slimVertDxil", "slim_vert.dxil")]:
+                    ("slimVertDxil", "slim_vert.dxil"),
+                    ("quadVertDxil", "quad_vert.dxil"),
+                    ("quadFragDxil", "quad_frag.dxil")]:
         emit_escaped(name, "build/shaders/" + f, out)
     for name, f in [("vertMsl", "shaders/rayndl_vert.metal"),
                     ("staticVertMsl",
@@ -151,7 +159,9 @@ with open("src/rayndl/shaders.nim", "w") as out:
                     ("texMsl", "shaders/rayndl_tex.metal"),
                     ("alphaMsl", "shaders/rayndl_alpha.metal"),
                     ("vrMsl", "shaders/rayndl_vr.metal"),
-                    ("slimVertMsl", "shaders/rayndl_slim_vert.metal")]:
+                    ("slimVertMsl", "shaders/rayndl_slim_vert.metal"),
+                    ("quadVertMsl", "shaders/rayndl_quad_vert.metal"),
+                    ("quadFragMsl", "shaders/rayndl_quad_frag.metal")]:
         emit_msl(name, f, out)
 print("src/rayndl/shaders.nim ok")
 PYEOF

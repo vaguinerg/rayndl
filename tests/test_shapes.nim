@@ -220,6 +220,34 @@ if img.width > 0:
   check(nearColor(pixelAt(img, 300, 150), WHITE, 4),
         "rectangle plain white after shapes texture reset")
 UnloadTexture(greenTex)
+
+# Frame 3: SDF shapes + instanced quads (circle center filled,
+# corner empty, ring hole empty, rounded corner cut, text and
+# rectangle through the quad stream).
+for frame in 0 ..< 3:
+  BeginDrawing()
+  ClearBackground(RAYWHITE)
+  DrawCircle(80, 80, 40, RED)
+  DrawRing(vec2(200, 80), 15, 35, 0, 360, 0, BLUE)
+  DrawRectangleRounded(rect(280, 40, 90, 70), 0.5, 6, GREEN)
+  DrawRectangle(40, 180, 120, 40, PURPLE)
+  DrawText("HUD", 200, 180, 30, BLACK)
+  discard LoadImageFromScreen()
+  EndDrawing()
+img = GetScreenshotImage()
+if img.width > 0:
+  check(nearColor(pixelAt(img, 80, 80), RED, 16), "SDF circle center")
+  check(nearColor(pixelAt(img, 45, 45), RAYWHITE, 16),
+        "SDF circle corner empty")
+  check(nearColor(pixelAt(img, 200, 80), RAYWHITE, 16),
+        "SDF ring hole empty")
+  check(nearColor(pixelAt(img, 200, 52), BLUE, 16), "SDF ring band")
+  check(nearColor(pixelAt(img, 325, 75), GREEN, 16),
+        "SDF rounded center")
+  check(nearColor(pixelAt(img, 282, 42), RAYWHITE, 16),
+        "SDF rounded corner cut")
+  check(nearColor(pixelAt(img, 100, 200), PURPLE, 16),
+        "instanced quad rectangle")
 CloseWindow()
 echo fmt"result: {checks - failures}/{checks} checks passed"
 quit(if failures == 0: 0 else: 1)

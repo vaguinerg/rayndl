@@ -23,7 +23,7 @@
 ## first char 32). `fontSize` / `codepoints` only apply to the
 ## TrueType path; BMFont and sprite fonts carry their own metrics.
 
-import std/[algorithm, math, os, sequtils, strutils]
+import std/[algorithm, hashes, math, os, sequtils, strutils, tables]
 import ./types
 import sdl3 except Color, GamepadButton, GamepadAxis, Texture, BlendMode, PixelFormat
 import ./backend
@@ -1376,7 +1376,7 @@ template drawGlyphRun(font: Font, position: Vector2,
     # from LoadFontFromImage) sample as RGBA multiplied by the tint.
     batchBegin(pkTri, if f.internalAlphaTex: tkAlpha else: tkColor,
                f.texture.internalTex, f.texture.internalSampler,
-               slim = true)
+               slim = true, quad = true)
     var prevCp = -1
     for cp in source:
       if cp == '\n'.ord:
@@ -1409,13 +1409,72 @@ proc drawCodepoints(font: Font, codepoints: openArray[int],
                     tint: Color) =
   drawGlyphRun(font, position, fontSize, spacing, tint, codepoints)
 
+type GlyphQuad = tuple[x0, y0, x1, y1, u0, v0, u1, v1: float32]
+var textLayoutCache: Table[Hash, seq[GlyphQuad]]
+  ## Layout cache: (font atlas, baseSize, glyphCount, text,
+  ## fontSize, spacing, lineSpacing) -> glyph quads relative to
+  ## the draw position. Repeated HUD strings skip UTF-8 scan,
+  ## glyph lookup and kerning entirely; only quad emission
+  ## remains. Capped: cleared wholesale at 512 entries (HUD
+  ## working sets are small; dynamic strings like FPS use the
+  ## uncached codepoint path in DrawFPS).
+
 proc DrawTextEx*(font: Font, text: string, position: Vector2,
                  fontSize, spacing: float32, tint: Color) =
-  ## Draw text using font and additional parameters. The UTF-8
-  ## scan is inline (ASCII fast path): no codepoint seq is
-  ## allocated per call.
-  drawGlyphRun(font, position, fontSize, spacing, tint,
-               codepointsOf(text))
+  ## Draw text using font and additional parameters, through
+  ## the layout cache above.
+  let f = if font.glyphCount > 0: font else: GetFontDefault()
+  if f.baseSize == 0 or f.texture.internalTex == nil:
+    drawGlyphRun(font, position, fontSize, spacing, tint,
+                 codepointsOf(text))
+    return
+  var h: Hash = 0
+  h = h !& hash(cast[uint](f.texture.internalTex))
+  h = h !& hash(f.baseSize) !& hash(f.glyphCount) !&
+      hash(f.texture.width) !& hash(f.texture.height) !&
+      hash(text) !& hash(fontSize) !& hash(spacing) !&
+      hash(textLineSpacing)
+  h = !$h
+  var quads = textLayoutCache.getOrDefault(h)
+  if quads.len == 0 and text.len > 0:
+    let scale = fontSize / f.baseSize.float32
+    let tw = f.texture.width.float32
+    let th = f.texture.height.float32
+    var cx = 0.0'f32
+    var baseline = f.internalAscent * scale
+    var prevCp = -1
+    for cp in codepointsOf(text):
+      if cp == '\n'.ord:
+        cx = 0
+        baseline += fontSize + textLineSpacing.float32
+        prevCp = -1
+        continue
+      if prevCp >= 0:
+        cx += kernAmount(f, prevCp, cp).float32 * scale
+      prevCp = cp
+      let g = glyphFor(f, cp)
+      let rec = g.internalRec
+      if rec.width > 0 and rec.height > 0:
+        let x0 = cx + g.offsetX.float32 * scale
+        let y0 = baseline + g.offsetY.float32 * scale
+        quads.add (x0, y0, x0 + rec.width * scale,
+                   y0 + rec.height * scale,
+                   rec.x / tw, rec.y / th,
+                   (rec.x + rec.width) / tw,
+                   (rec.y + rec.height) / th)
+      cx += g.internalAdvance * scale + spacing
+    if textLayoutCache.len >= 512: textLayoutCache.clear()
+    textLayoutCache[h] = quads
+  batchBegin(pkTri, if f.internalAlphaTex: tkAlpha else: tkColor,
+             f.texture.internalTex, f.texture.internalSampler,
+             slim = true, quad = true)
+  for q in quads:
+    quad2dUv(vec2(position.x + q.x0, position.y + q.y0),
+             vec2(position.x + q.x1, position.y + q.y0),
+             vec2(position.x + q.x1, position.y + q.y1),
+             vec2(position.x + q.x0, position.y + q.y1), tint,
+             [vec2(q.u0, q.v0), vec2(q.u1, q.v0),
+              vec2(q.u1, q.v1), vec2(q.u0, q.v1)])
 
 proc DrawText*(text: string, posX, posY, fontSize: int, color: Color) =
   ## Draw text (using default font).

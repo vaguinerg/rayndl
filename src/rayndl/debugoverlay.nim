@@ -38,6 +38,8 @@ import ./text
 import sdl3 except Color, GamepadButton, GamepadAxis, Texture,
   BlendMode, PixelFormat
 
+export backend.FrameStats, backend.frameStats
+
 var
   shown = true
   history: array[120, float32] ## frame ms, ring buffer

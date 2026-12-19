@@ -158,6 +158,21 @@ type SlimVert* = object
 static:
   doAssert sizeof(SlimVert) == 20
 
+type QuadInst* = object
+  ## One instanced 2D quad (64 bytes vs 104 for 4 SlimVerts +
+  ## 6 indices): clip dest rect, uv rect, color, SDF params
+  ## (kind, a, b, aspect). Axis-aligned quads only (rects,
+  ## glyphs, sprites, SDF circle/ring/rounded); rotated quads
+  ## keep the slim path. Kind: 0 color, 1 texture, 2 alpha
+  ## texture, 3 circle/ellipse, 4 ring, 5 rounded rect.
+  dest*: array[4, cfloat] ## clip x, y(top), w, -h
+  uv*: array[4, cfloat]   ## u, v, uw, vh
+  r*, g*, b*, a*: uint8
+  pad*: array[12, uint8]
+  params*: array[4, cfloat]
+static:
+  doAssert sizeof(QuadInst) == 64
+
 type
   StaticMeshBuffer* = object
     ## Persistent GPU buffers of one static mesh (by vaoId).
@@ -256,6 +271,8 @@ type
                         ## slim batch: index range in `slimIndices`
                         ## (indices are absolute into `slimVerts`)
     slim*: bool         ## draw from the slim indexed 2D batch
+    quadInst*: bool     ## instanced 2D quads: first/count index
+                        ## frameQuadInsts (count = instances)
     prim*: PrimKind
     texKind*: TexKind
     tex*: pointer
@@ -410,6 +427,7 @@ var
 
   verts*: seq[Vert]
   slimVerts*: seq[SlimVert]   ## slim 2D batch vertices (this frame)
+  frameQuadInsts*: seq[QuadInst] ## instanced 2D quads (this frame)
   slimIndices*: seq[uint32]   ## slim 2D batch indices (uint32, so
                               ## no 64k-vertex flush boundary; the
                               ## buffers simply grow and cycle)
@@ -471,6 +489,10 @@ var
   vertTransfer: GPUTransferBuffer
   vertCapacity: int
   slimVertBuffer, slimIndexBuffer: GPUBuffer
+  quadInstBuffer: GPUBuffer
+  quadInstTransfer: GPUTransferBuffer
+  quadInstCapacity: int
+  unitQuadBuffer, unitQuadIndexBuffer: GPUBuffer
   slimVertTransfer, slimIndexTransfer: GPUTransferBuffer
   slimVertCapacity, slimIndexCapacity: int
   # Pipeline/sampler caches keyed by packed integers (no string
@@ -486,6 +508,7 @@ var
   lastSamplerValid: bool
   shaderVert, shaderColor, shaderTex, shaderAlpha: GPUShader
   shaderSlimVert: GPUShader ## slim 2D batch VS (z=0, w=1)
+  shaderQuadVert, shaderQuadFrag: GPUShader ## instanced quad + SDF
   shaderStaticVert: array[4, GPUShader] ## embedded static-mesh VS
                         ## family by SV_* index (MVP on GPU;
                         ## params.x selects lighting/passthrough)
@@ -690,7 +713,7 @@ proc openLog() =
 proc loadShader(kind: int, stage: GPUShaderStage,
                 samplers: uint32, uniforms: uint32 = 0): GPUShader =
   ## kind: 0=vert 1=color 2=tex 3=alpha 4..7=static variants
-  ## (SV_* + 4) 8=slim 2D vert. Format chosen by device support.
+  ## (SV_* + 4) 8=slim 2D vert 9=quad vert 10=quad/SDF frag.
   ## SPIR-V/DXIL blobs are escaped strings (see shaders.nim).
   let formats = getGPUShaderFormats(device)
   var info: GPUShaderCreateInfo
@@ -701,7 +724,8 @@ proc loadShader(kind: int, stage: GPUShaderStage,
     let data = [vertSpirv, colorSpirv, texSpirv, alphaSpirv,
                 staticVertSpirv, staticInstancedVertSpirv,
                 staticSkinnedVertSpirv,
-                staticInstancedSkinnedVertSpirv, slimVertSpirv][kind]
+                staticInstancedSkinnedVertSpirv, slimVertSpirv,
+                quadVertSpirv, quadFragSpirv][kind]
     info.codeSize = data.len.csize_t
     info.code = cast[ptr UncheckedArray[uint8]](unsafeAddr data[0])
     info.entrypoint = "main"
@@ -709,7 +733,8 @@ proc loadShader(kind: int, stage: GPUShaderStage,
   elif (formats and GPU_SHADERFORMAT_MSL.uint32) != 0:
     let src = [vertMsl, colorMsl, texMsl, alphaMsl, staticVertMsl,
                staticInstancedVertMsl, staticSkinnedVertMsl,
-               staticInstancedSkinnedVertMsl, slimVertMsl][kind]
+               staticInstancedSkinnedVertMsl, slimVertMsl,
+               quadVertMsl, quadFragMsl][kind]
     info.codeSize = src.len.csize_t
     info.code = cast[ptr UncheckedArray[uint8]](unsafeAddr src[0])
     info.entrypoint = "main0"
@@ -719,7 +744,8 @@ proc loadShader(kind: int, stage: GPUShaderStage,
     let data = [vertDxil, colorDxil, texDxil, alphaDxil,
                 staticVertDxil, staticInstancedVertDxil,
                 staticSkinnedVertDxil,
-                staticInstancedSkinnedVertDxil, slimVertDxil][kind]
+                staticInstancedSkinnedVertDxil, slimVertDxil,
+                quadVertDxil, quadFragDxil][kind]
     info.codeSize = data.len.csize_t
     info.code = cast[ptr UncheckedArray[uint8]](unsafeAddr data[0])
     info.entrypoint = "main"
@@ -897,7 +923,8 @@ proc pipelineFor(cmd: DrawCmd, seg: Segment): GPUGraphicsPipeline =
     ((if cmd.instanceCount > 0: 1'u64 else: 0) shl 30) or
     (cmd.variant.uint64 shl 31) or
     ((if cmd.noBlend: 1'u64 else: 0) shl 33) or
-    ((if cmd.instanceColor: 1'u64 else: 0) shl 34)
+    ((if cmd.instanceColor: 1'u64 else: 0) shl 34) or
+    ((if cmd.quadInst: 1'u64 else: 0) shl 35)
   var blendKey: array[6, int32]
   for i in 0 ..< 6: blendKey[i] = cmd.blendFactors[i].int32
   let key: PipelineKey = (packed: packed, shaderId: shaderId,
@@ -913,13 +940,15 @@ proc pipelineFor(cmd: DrawCmd, seg: Segment): GPUGraphicsPipeline =
   let instanced = isStatic and cmd.instanceCount > 0
   var bufDescs: array[2, GPUVertexBufferDescription]
   bufDescs[0] = GPUVertexBufferDescription(slot: 0,
-    pitch: (if cmd.staticFull: sizeof(StaticVertFull)
+    pitch: (if cmd.quadInst: 8
+            elif cmd.staticFull: sizeof(StaticVertFull)
             elif isStatic: sizeof(StaticVert)
             elif cmd.slim: sizeof(SlimVert)
             else: sizeof(Vert)).uint32,
     inputRate: GPU_VERTEXINPUTRATE_VERTEX)
   bufDescs[1] = GPUVertexBufferDescription(slot: 1,
-    pitch: sizeof(InstanceData).uint32, # mat4 + tint per instance
+    pitch: (if cmd.quadInst: sizeof(QuadInst)
+            else: sizeof(InstanceData)).uint32,
     inputRate: GPU_VERTEXINPUTRATE_INSTANCE)
   var attrs: seq[GPUVertexAttribute]
   if isStatic:
@@ -950,6 +979,17 @@ proc pipelineFor(cmd: DrawCmd, seg: Segment): GPUGraphicsPipeline =
         attrs.add GPUVertexAttribute(location: loc.uint32,
           bufferSlot: 1, format: GPU_VERTEXELEMENTFORMAT_FLOAT4,
           offset: ((loc - 9) * 16).uint32)
+  elif cmd.quadInst:
+    attrs.add GPUVertexAttribute(location: 0, bufferSlot: 0,
+      format: GPU_VERTEXELEMENTFORMAT_FLOAT2, offset: 0)
+    attrs.add GPUVertexAttribute(location: 1, bufferSlot: 1,
+      format: GPU_VERTEXELEMENTFORMAT_FLOAT4, offset: 0)
+    attrs.add GPUVertexAttribute(location: 2, bufferSlot: 1,
+      format: GPU_VERTEXELEMENTFORMAT_FLOAT4, offset: 16)
+    attrs.add GPUVertexAttribute(location: 3, bufferSlot: 1,
+      format: GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, offset: 32)
+    attrs.add GPUVertexAttribute(location: 4, bufferSlot: 1,
+      format: GPU_VERTEXELEMENTFORMAT_FLOAT4, offset: 48)
   elif cmd.slim:
     # SlimVert layout: position float2 @0, uv float2 @8,
     # color unorm8x4 @16 (locations 0/1/2, as the slim VS inputs).
@@ -990,6 +1030,8 @@ proc pipelineFor(cmd: DrawCmd, seg: Segment): GPUGraphicsPipeline =
       # get the same variant with params.x = 0 (passthrough: raw
       # vertex color/uv, no CPU lighting).
       cast[pointer](shaderStaticVert[cmd.variant])
+    elif cmd.quadInst:
+      cast[pointer](shaderQuadVert)
     elif cmd.slim:
       cast[pointer](shaderSlimVert)
     elif cmd.shader != nil and cmd.shader.vertShader != nil:
@@ -997,7 +1039,9 @@ proc pipelineFor(cmd: DrawCmd, seg: Segment): GPUGraphicsPipeline =
     else:
       cast[pointer](shaderVert))
   info.fragmentShader = cast[ptr GPUShader](
-    if cmd.shader != nil and cmd.shader.fragShader != nil:
+    if cmd.quadInst:
+      cast[pointer](shaderQuadFrag)
+    elif cmd.shader != nil and cmd.shader.fragShader != nil:
       cmd.shader.fragShader
     else:
       cast[pointer](case cmd.texKind
@@ -1008,7 +1052,7 @@ proc pipelineFor(cmd: DrawCmd, seg: Segment): GPUGraphicsPipeline =
     vertexBufferDescriptions:
       cast[ptr UncheckedArray[GPUVertexBufferDescription]](
         addr bufDescs[0]),
-    numVertexBuffers: if instanced: 2'u32 else: 1'u32,
+    numVertexBuffers: if instanced or cmd.quadInst: 2'u32 else: 1'u32,
     vertexAttributes:
       cast[ptr UncheckedArray[GPUVertexAttribute]](addr attrs[0]),
     numVertexAttributes: attrs.len.uint32)
@@ -1432,10 +1476,13 @@ proc initBackend*(width, height: int, title: string): bool =
     shaderStaticVert[v] = loadShader(4 + v, GPU_SHADERSTAGE_VERTEX,
                                      0, 1)
   shaderSlimVert = loadShader(8, GPU_SHADERSTAGE_VERTEX, 0)
+  shaderQuadVert = loadShader(9, GPU_SHADERSTAGE_VERTEX, 0)
+  shaderQuadFrag = loadShader(10, GPU_SHADERSTAGE_FRAGMENT, 1)
   shaderColor = loadShader(1, GPU_SHADERSTAGE_FRAGMENT, 0)
   shaderTex = loadShader(2, GPU_SHADERSTAGE_FRAGMENT, 1)
   shaderAlpha = loadShader(3, GPU_SHADERSTAGE_FRAGMENT, 1)
   if shaderVert == nil or shaderSlimVert == nil or
+     shaderQuadVert == nil or shaderQuadFrag == nil or
      shaderColor == nil or shaderTex == nil or shaderAlpha == nil or
      shaderStaticVert[0] == nil or shaderStaticVert[1] == nil or
      shaderStaticVert[2] == nil or shaderStaticVert[3] == nil:
@@ -1455,6 +1502,15 @@ proc initBackend*(width, height: int, title: string): bool =
     layerCountOrDepth: 6, numLevels: 1,
     sampleCount: GPU_SAMPLECOUNT_1)
   dummyCubeTex = createGPUTexture(device, addr cubeInfo)
+  # Persistent unit quad for instanced 2D quads: 4 corners +
+  # 6 uint16 indices, uploaded once.
+  block:
+    var corners = [0'f32, 0, 1, 0, 1, 1, 0, 1]
+    var indices = [0'u16, 1, 2, 0, 2, 3]
+    unitQuadBuffer = uploadGpuBuffer(addr corners[0],
+      sizeof(corners).uint32, GPU_BUFFERUSAGE_VERTEX.uint32)
+    unitQuadIndexBuffer = uploadGpuBuffer(addr indices[0],
+      sizeof(indices).uint32, GPU_BUFFERUSAGE_INDEX.uint32)
   var bufInfo = GPUBufferCreateInfo(
     usage: GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ.uint32 or
            GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ.uint32 or
@@ -1500,6 +1556,15 @@ proc shutdownBackend*() =
   slimVertBuffer = nil; slimIndexBuffer = nil
   slimVertTransfer = nil; slimIndexTransfer = nil
   slimVertCapacity = 0; slimIndexCapacity = 0
+  if quadInstBuffer != nil: releaseGPUBuffer(device, quadInstBuffer)
+  if quadInstTransfer != nil:
+    releaseGPUTransferBuffer(device, quadInstTransfer)
+  if unitQuadBuffer != nil: releaseGPUBuffer(device, unitQuadBuffer)
+  if unitQuadIndexBuffer != nil:
+    releaseGPUBuffer(device, unitQuadIndexBuffer)
+  quadInstBuffer = nil; quadInstTransfer = nil; quadInstCapacity = 0
+  unitQuadBuffer = nil; unitQuadIndexBuffer = nil
+  frameQuadInsts.setLen(0)
   if instanceBuffer != nil: releaseGPUBuffer(device, instanceBuffer)
   if instanceTransfer != nil:
     releaseGPUTransferBuffer(device, instanceTransfer)
@@ -1536,6 +1601,8 @@ proc shutdownBackend*() =
   flushPendingStaticRelease()
   releaseGPUShader(device, shaderVert)
   releaseGPUShader(device, shaderSlimVert)
+  releaseGPUShader(device, shaderQuadVert)
+  releaseGPUShader(device, shaderQuadFrag)
   for v in 0 .. 3:
     releaseGPUShader(device, shaderStaticVert[v])
   releaseGPUShader(device, shaderColor)
@@ -1779,6 +1846,8 @@ type BatchState* = object
   skinBoneCapacity*: int
   instanceColor*: bool ## instanced shader inputs the tint
                         ## attribute (embedded default / lights)
+  quad2d*: bool ## caller emits axis-aligned quads / SDF shapes:
+                ## use the instanced quad stream when eligible
   slim2d*: bool ## caller emits 2D clip vertices (vert2d/quad2dUv)
                 ## and wants the slim indexed batch when eligible:
                 ## default shader, no depth test/write, no cull,
@@ -1967,6 +2036,8 @@ proc batchBeginEx*(st: sink BatchState) =
   let slim = st.slim2d and sh == nil and st.staticBuf == nil and
     not st.depthTest and not st.depthWrite and st.cullMode == 0 and
     not vrActive
+  let quadInst = slim and st.quad2d and st.prim == pkTri and
+    unitQuadBuffer != nil
   let scissorI = if st.scissor[2] >= 0: st.scissor
                  else: [-1, -1, -1, -1]
   let viewportOn = st.viewportOn or viewportOverrideOn
@@ -1992,6 +2063,7 @@ proc batchBeginEx*(st: sink BatchState) =
   mix(if st.depthTest: 1 else: 0); mix(if st.depthWrite: 1 else: 0)
   mix(if st.noBlend: 1 else: 0); mix(mask.uint64)
   mix(st.cullMode.uint64); mix(if slim: 1 else: 0)
+  mix(if quadInst: 1 else: 0)
   mix(if viewportOn: 1 else: 0); mix(if st.instanceColor: 1 else: 0)
   for v in bf: mix(v.uint64)
   for v in scissor: mix(v.uint64)
@@ -2013,7 +2085,7 @@ proc batchBeginEx*(st: sink BatchState) =
   if seg.cmds.len > 0:
     let last = addr seg.cmds[^1]
     if last.mergeKey == key and
-       last.slim == slim and
+       last.slim == slim and last.quadInst == quadInst and
        last.prim == st.prim and last.texKind == st.texKind and
        last.tex == st.tex and last.sampler == st.sampler and
        last.depthTest == st.depthTest and
@@ -2030,7 +2102,8 @@ proc batchBeginEx*(st: sink BatchState) =
       if st.staticBuf == nil and st.instances.len == 0 and
          last.staticBuf == nil and last.instanceCount == 0 and
          last.first + last.count ==
-           (if slim: slimIndices.len else: verts.len):
+           (if quadInst: frameQuadInsts.len
+            elif slim: slimIndices.len else: verts.len):
         return # extend the previous CPU batch command
       if st.staticBuf != nil and st.instances.len > 0 and
          last.staticBuf == st.staticBuf and
@@ -2070,8 +2143,9 @@ proc batchBeginEx*(st: sink BatchState) =
       else: default(array[160, uint8]))
     staticUniformIndex = (frameStaticUniforms.len - 1).int32
   seg.cmds.add DrawCmd(
-    first: (if slim: slimIndices.len else: verts.len).int32,
-    slim: slim,
+    first: (if quadInst: frameQuadInsts.len
+            elif slim: slimIndices.len else: verts.len).int32,
+    slim: slim, quadInst: quadInst,
     count: (if st.staticBuf != nil: st.staticCount else: 0).int32,
     staticBuf: st.staticBuf, staticIndexBuf: st.staticIndexBuf,
     staticIndex32: st.staticIndex32,
@@ -2100,7 +2174,8 @@ proc batchBeginEx*(st: sink BatchState) =
 
 proc batchBegin*(prim: PrimKind, texKind: TexKind = tkNone,
                  tex: pointer = nil, sampler: pointer = nil,
-                 depth: bool = false, slim: bool = false) =
+                 depth: bool = false, slim: bool = false,
+                 quad: bool = false) =
   ## Ensures a compatible DrawCmd at the end of the current segment.
   ## A partial VR primitive group is flushed into the previous cmd
   ## first, so it keeps the state it was started with. Pending
@@ -2110,7 +2185,7 @@ proc batchBegin*(prim: PrimKind, texKind: TexKind = tkNone,
            else: [-1, -1, -1, -1]
   batchBeginEx(BatchState(prim: prim, texKind: texKind, tex: tex,
     sampler: sampler, depthTest: depth, depthWrite: depth,
-    scissor: sc, slim2d: slim))
+    scissor: sc, slim2d: slim, quad2d: quad))
 
 proc requestClear*(color: Color) =
   ## ClearBackground implementation: clears color AND depth of the
@@ -2173,6 +2248,17 @@ proc makeVert(clip: array[4, float32], r, g, b, a: float32,
     i2x: inst[8], i2y: inst[9], i2z: inst[10], i2w: inst[11],
     i3x: inst[12], i3y: inst[13], i3z: inst[14], i3w: inst[15])
 
+proc splitQuadCmd() =
+  ## Vertex emission into an instanced-quad cmd: split into a
+  ## slim cmd with identical state, preserving order.
+  var seg = addr segments[^1]
+  if seg.cmds.len > 0 and seg.cmds[^1].quadInst:
+    var cmd = seg.cmds[^1]
+    cmd.quadInst = false
+    cmd.first = slimIndices.len.int32
+    cmd.count = 0
+    seg.cmds.add cmd
+
 proc ensureFullCmd() =
   ## Full-batch emission into a slim cmd (should not happen: slim
   ## is only chosen for 2D callers, and VR/custom-shader state is
@@ -2183,6 +2269,7 @@ proc ensureFullCmd() =
   if seg.cmds.len > 0 and seg.cmds[^1].slim:
     var cmd = seg.cmds[^1]
     cmd.slim = false
+    cmd.quadInst = false
     cmd.first = verts.len.int32
     cmd.count = 0
     seg.cmds.add cmd
@@ -2417,6 +2504,7 @@ proc slimIndex(idx: uint32) =
   segments[^1].cmds[^1].count += 1
 
 proc vert2d*(p: Vector2, col: Color, uv: Vector2 = vec2(0, 0)) =
+  if not vrActive: splitQuadCmd()
   let clip = clip2d(toScreen(p))
   if vrActive: vrVert(clip, clip, col, uv)
   elif curCmdSlim(): slimIndex(slimVert(clip, col, uv))
@@ -2426,17 +2514,57 @@ proc vertScreen*(p: Vector2, col: Color, uv: Vector2 = vec2(0, 0)) =
   ## No Camera2D (coordinates already in target pixels). Never
   ## duplicated per eye: fullscreen passes (clear, VR distortion)
   ## use it directly.
+  splitQuadCmd()
   let clip = clip2d(p)
   if curCmdSlim(): slimIndex(slimVert(clip, col, uv))
   else: batchVert(clip, col, uv)
 
+proc curCmdQuadInst(): bool =
+  segments.len > 0 and segments[^1].cmds.len > 0 and
+    segments[^1].cmds[^1].quadInst
+
+proc emitQuadInst(destClip: array[4, float32],
+                  uvRect: array[4, float32], col: Color,
+                  kind: float32, sdfA: float32 = 0) =
+  let aspect = if destClip[3] != 0:
+                 abs(destClip[2] / destClip[3]) *
+                   (renderW.float32 / max(renderH.float32, 1))
+               else: 1.0'f32
+  frameQuadInsts.add QuadInst(
+    dest: destClip, uv: uvRect,
+    r: col.r, g: col.g, b: col.b, a: col.a,
+    params: [kind, sdfA, 0, aspect])
+  segments[^1].cmds[^1].count += 1
+
 proc quad2dUv*(a, b, c, d: Vector2, col: Color,
                uvs: array[4, Vector2]) =
   ## Quad a-b-c-d (perimeter) with per-corner uvs, after a
-  ## batchBegin(pkTri, ..., slim = true). Slim path: 4 vertices +
-  ## 6 indices (104 bytes) instead of 6 full vertices (1152
-  ## bytes); full path (custom shader/VR) emits the same two
-  ## triangles as before, in the same order.
+  ## batchBegin(pkTri, ..., slim = true). Instanced path (quad
+  ## hint + axis-aligned rect + uv rect): one 64-byte instance.
+  ## Slim path: 4 vertices + 6 indices (104 bytes). Full path
+  ## (custom shader/VR) emits the same two triangles as before,
+  ## in the same order.
+  if curCmdQuadInst() and not vrActive:
+    let sa = toScreen(a); let sb = toScreen(b)
+    let sc = toScreen(c); let sd = toScreen(d)
+    let axisAligned = abs(sa.y - sb.y) < 0.01 and
+      abs(sb.x - sc.x) < 0.01 and abs(sc.y - sd.y) < 0.01 and
+      abs(sd.x - sa.x) < 0.01
+    let uvRect = abs(uvs[0].y - uvs[1].y) < 1e-6 and
+      abs(uvs[1].x - uvs[2].x) < 1e-6 and
+      abs(uvs[2].y - uvs[3].y) < 1e-6 and
+      abs(uvs[3].x - uvs[0].x) < 1e-6
+    if axisAligned and uvRect:
+      let ca = clip2d(sa); let cc = clip2d(sc)
+      let kind = case segments[^1].cmds[^1].texKind
+        of tkNone: 0.0'f32
+        of tkColor: 1.0'f32
+        of tkAlpha: 2.0'f32
+      emitQuadInst([ca[0], ca[1], cc[0] - ca[0], cc[1] - ca[1]],
+                   [uvs[0].x, uvs[0].y, uvs[2].x - uvs[0].x,
+                    uvs[2].y - uvs[0].y], col, kind)
+      return
+    splitQuadCmd()
   if curCmdSlim() and not vrActive:
     let i0 = slimVert(clip2d(toScreen(a)), col, uvs[0])
     let i1 = slimVert(clip2d(toScreen(b)), col, uvs[1])
@@ -2449,6 +2577,23 @@ proc quad2dUv*(a, b, c, d: Vector2, col: Color,
     vert2d(c, col, uvs[2])
     vert2d(a, col, uvs[0]); vert2d(c, col, uvs[2])
     vert2d(d, col, uvs[3])
+
+proc sdfQuad2d*(rec: Rectangle, col: Color, kind: float32,
+                sdfA: float32 = 0): bool =
+  ## SDF shape (circle/ring/rounded) as one instanced quad over
+  ## `rec` (2D world coords), after batchBegin(..., quad = true).
+  ## False when the current cmd is not instanced or the rect is
+  ## rotated on screen: caller falls back to tessellation.
+  if not curCmdQuadInst() or vrActive: return false
+  let sa = toScreen(vec2(rec.x, rec.y))
+  let sb = toScreen(vec2(rec.x + rec.width, rec.y))
+  let sc = toScreen(vec2(rec.x + rec.width, rec.y + rec.height))
+  if abs(sa.y - sb.y) > 0.01 or abs(sb.x - sc.x) > 0.01:
+    return false
+  let ca = clip2d(sa); let cc = clip2d(sc)
+  emitQuadInst([ca[0], ca[1], cc[0] - ca[0], cc[1] - ca[1]],
+               [0'f32, 0, 1, 1], col, kind, sdfA)
+  true
 
 proc vert3dEx*(p: Vector3, col: Color, uv: Vector2, at: VertAttrs) =
   ## vert3d with explicit vertex attributes (models). `p` is the
@@ -2482,9 +2627,9 @@ proc tri2dC*(a, b, c: Vector2, ca, cb, cc: Color) =
   vert2d(a, ca); vert2d(b, cb); vert2d(c, cc)
 
 proc quad2d*(a, b, c, d: Vector2, col: Color) =
-  ## a-b-c-d in order (perimeter): one quad (4 slim vertices +
-  ## 6 indices on the slim path), not two separate triangles.
-  batchBegin(pkTri, slim = true)
+  ## a-b-c-d in order (perimeter): one quad (instanced when
+  ## axis-aligned, else 4 slim vertices + 6 indices).
+  batchBegin(pkTri, slim = true, quad = true)
   quad2dUv(a, b, c, d, col,
            [vec2(0, 0), vec2(0, 0), vec2(0, 0), vec2(0, 0)])
 
@@ -2757,6 +2902,7 @@ proc endFrame*() =
   frameVertexUploadBytes = verts.len * sizeof(Vert) +
     slimVerts.len * sizeof(SlimVert) +
     slimIndices.len * sizeof(uint32) +
+    frameQuadInsts.len * sizeof(QuadInst) +
     frameInstances.len * sizeof(InstanceData)
   frameBoneUploadBytes = 0
   frameDrawCalls = 0
@@ -2837,6 +2983,26 @@ proc endFrame*() =
     stageUpload(cast[pointer](slimIndexTransfer),
                 cast[pointer](slimIndexBuffer), addr slimIndices[0],
                 (slimIndices.len * sizeof(uint32)).uint32)
+  if frameQuadInsts.len > 0:
+    if frameQuadInsts.len > quadInstCapacity:
+      discard waitForGPUIdle(device)
+      if quadInstBuffer != nil:
+        releaseGPUBuffer(device, quadInstBuffer)
+      if quadInstTransfer != nil:
+        releaseGPUTransferBuffer(device, quadInstTransfer)
+      quadInstCapacity = max(frameQuadInsts.len, 4096)
+      var bInfo = GPUBufferCreateInfo(
+        usage: GPU_BUFFERUSAGE_VERTEX.uint32,
+        size: (quadInstCapacity * sizeof(QuadInst)).uint32)
+      quadInstBuffer = createGPUBuffer(device, addr bInfo)
+      var tInfo = GPUTransferBufferCreateInfo(
+        usage: GPU_TRANSFERBUFFERUSAGE_UPLOAD,
+        size: (quadInstCapacity * sizeof(QuadInst)).uint32)
+      quadInstTransfer = createGPUTransferBuffer(device, addr tInfo)
+    stageUpload(cast[pointer](quadInstTransfer),
+                cast[pointer](quadInstBuffer),
+                addr frameQuadInsts[0],
+                (frameQuadInsts.len * sizeof(QuadInst)).uint32)
   if frameInstances.len > 0:
     # Instance data for GPU instancing: 80 bytes per instance
     # (transform + tint), uploaded once per frame (buffer only
@@ -2885,6 +3051,41 @@ proc endFrame*() =
         if segments[i].targetDepth != nil and
            segments[i].targetDepth notin seenDepths:
           seenDepths.add segments[i].targetDepth
+  # Safe atlas/sorting pass: stable-sort runs of adjacent
+  # proven-opaque instanced-quad cmds (color/SDF kinds, alpha
+  # 255, identical blend/scissor/viewport) by texture, so
+  # interleaved opaque HUD layers bind each texture once.
+  # Transparent or textured-alpha cmds are barriers and never
+  # move; relative order of equal textures is preserved.
+  for seg in segments.mitems:
+    var i = 0
+    while i < seg.cmds.len:
+      proc opaqueQuad(cmd: DrawCmd): bool =
+        if not cmd.quadInst or cmd.count <= 0: return false
+        for k in 0 ..< cmd.count:
+          let q = frameQuadInsts[cmd.first + k]
+          if q.a != 255 or q.params[0] > 0.5 and
+             q.params[0] < 2.5: return false
+        true
+      if not opaqueQuad(seg.cmds[i]):
+        inc i; continue
+      var j = i + 1
+      while j < seg.cmds.len and opaqueQuad(seg.cmds[j]) and
+          seg.cmds[j].blendFactors == seg.cmds[i].blendFactors and
+          seg.cmds[j].scissor == seg.cmds[i].scissor and
+          seg.cmds[j].viewport == seg.cmds[i].viewport and
+          seg.cmds[j].viewportOn == seg.cmds[i].viewportOn and
+          seg.cmds[j].noBlend == seg.cmds[i].noBlend:
+        inc j
+      if j - i > 2:
+        # insertion sort (stable, runs are short)
+        for a in i + 1 ..< j:
+          var b = a
+          while b > i and cast[uint](seg.cmds[b].tex) <
+                          cast[uint](seg.cmds[b - 1].tex):
+            swap(seg.cmds[b], seg.cmds[b - 1])
+            dec b
+      i = j
   var lastPipeline: pointer
   var lastTex: pointer
   for segIdx, seg in segments:
@@ -2989,9 +3190,13 @@ proc endFrame*() =
       inc frameDrawCalls
       let inst = max(cmd.instanceCount, 1)
       frameInstancesDrawn += inst
-      frameVertices += cmd.count * inst
-      if cmd.prim == pkTri:
-        frameTriangles += (cmd.count div 3) * inst
+      if cmd.quadInst:
+        frameVertices += cmd.count * 4
+        frameTriangles += cmd.count * 2
+      else:
+        frameVertices += cmd.count * inst
+        if cmd.prim == pkTri:
+          frameTriangles += (cmd.count div 3) * inst
       lastTex = cmd.tex
       let pipe = pipelineFor(cmd, seg)
       if cast[pointer](pipe) != lastPipeline:
@@ -3147,6 +3352,32 @@ proc endFrame*() =
               if b != nil: b else: cast[pointer](dummyStorageBuf))
           bindGPUFragmentStorageBuffers(pass, 0, addr bufs[0],
                                         bufs.len.uint32)
+      elif cmd.quadInst:
+        # Unified quad fragment always samples: bind the drawn
+        # texture or the white dummy (color/SDF kinds ignore it,
+        # which is what lets shapes share the pipeline/atlas).
+        # Color/SDF quads ignore the sample: any sampler already
+        # bound this pass satisfies the descriptor, so only the
+        # first such quad binds the dummy.
+        let qTex = if cmd.tex != nil: cmd.tex
+                   elif boundFragValid: boundFragTex
+                   else: cast[pointer](dummyTex)
+        let qSampler = if cmd.sampler != nil: cmd.sampler
+                       elif cmd.tex == nil and boundFragValid:
+                         boundFragSampler
+                       else: samplerFor(TEXTURE_FILTER_POINT.ord,
+                                        TEXTURE_WRAP_CLAMP.ord)
+        if not boundFragValid or boundFragTex != qTex or
+           boundFragSampler != qSampler:
+          boundFragTex = qTex
+          boundFragSampler = qSampler
+          boundFragValid = true
+          boundCustomFragValid = false
+          inc frameTextureBinds
+          var sb = GPUTextureSamplerBinding(
+            texture: cast[ptr GPUTexture](qTex),
+            sampler: cast[ptr GPUSampler](qSampler))
+          bindGPUFragmentSamplers(pass, 0, addr sb, 1)
       elif cmd.texKind != tkNone and cmd.tex != nil:
         if not boundFragValid or boundFragTex != cmd.tex or
            boundFragSampler != cmd.sampler:
@@ -3254,6 +3485,13 @@ proc endFrame*() =
         else:
           drawGPUPrimitives(pass, cmd.count.uint32, numInstances,
                             0, 0)
+      elif cmd.quadInst:
+        bindVerts(cast[pointer](unitQuadBuffer), 0,
+                  cast[pointer](quadInstBuffer),
+                  (cmd.first * sizeof(QuadInst)).uint32)
+        bindIndex(cast[pointer](unitQuadIndexBuffer), 0, false)
+        drawGPUIndexedPrimitives(pass, 6, cmd.count.uint32,
+                                 0, 0, 0)
       elif cmd.slim:
         bindVerts(cast[pointer](slimVertBuffer), 0)
         bindIndex(cast[pointer](slimIndexBuffer),
@@ -3323,6 +3561,7 @@ proc endFrame*() =
   verts.setLen(0)
   slimVerts.setLen(0)
   slimIndices.setLen(0)
+  frameQuadInsts.setLen(0)
   frameInstances.setLen(0)
   frameStaticUniforms.setLen(0)
   frameCmdExtras.setLen(0)
@@ -3397,6 +3636,7 @@ proc frameStats*(): FrameStats =
     batchBufferBytes: vertCapacity * sizeof(Vert) +
       slimVertCapacity * sizeof(SlimVert) +
       slimIndexCapacity * sizeof(uint32) +
+      quadInstCapacity * sizeof(QuadInst) +
       instanceCapacity * sizeof(InstanceData))
   for _, buf in staticBuffers:
     inc result.staticBufferCount

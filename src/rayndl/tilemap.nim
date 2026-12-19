@@ -243,6 +243,12 @@ type
     gridWidth, gridHeight: int
     tileWidth, tileHeight: int
     cells: seq[TilemapCell]
+    chunkVersion: int     ## bumped on cell edits (chunk cache)
+    chunkCacheVersion: int
+    chunkCache: Table[(int, int),
+      seq[tuple[tx, ty: int, cell: TilemapCell]]]
+      ## 16x16 chunk -> non-empty cells, built lazily on draw
+      ## and dropped wholesale when chunkVersion moves
     tilesetHint: int      ## LDtk layer tileset, -1 none
     intGridNames: Table[int, string]
     # object layers
@@ -2474,6 +2480,7 @@ proc SetTilemapCell*(layer: TilemapLayer, x, y: int,
     let intValue = data.cells[idx].intValue
     data.cells[idx] = makeCell(layer.internalData, gid)
     data.cells[idx].intValue = intValue
+    inc data.chunkVersion
   except CatchableError as e:
     TraceLog(LOG_WARNING, "TILEMAP: SetTilemapCell: %s",
              e.msg)
@@ -3321,23 +3328,48 @@ proc drawLayer(data: TilemapData, level: LevelData,
           drawCellTile(data, level, layer, cell, anchor,
                        layerTint)
     else:
+      # Chunk cache: 16x16 chunks of non-empty cells, built
+      # once and reused until a cell edit bumps chunkVersion.
+      # Animated tiles still resolve per frame in drawCellTile
+      # (the cache stores the cell, not the resolved frame).
+      if layer.chunkCacheVersion != layer.chunkVersion:
+        layer.chunkCache.clear()
+        layer.chunkCacheVersion = layer.chunkVersion
       let reverseX = level.renderOrder.contains("left")
       let reverseY = level.renderOrder.contains("up")
-      var ty = if reverseY: maxTy else: minTy
-      while ty >= minTy and ty <= maxTy:
-        var tx = if reverseX: maxTx else: minTx
-        while tx >= minTx and tx <= maxTx:
-          let idx = layer.cellIndex(tx, ty)
-          if idx >= 0:
-            let cell = layer.cells[idx]
-            if cell.tileId >= 0:
-              var anchor = tileToWorld(level, tx, ty)
-              anchor.x += shift.x
-              anchor.y += shift.y
-              drawCellTile(data, level, layer, cell,
-                           anchor, layerTint)
-          tx += (if reverseX: -1 else: 1)
-        ty += (if reverseY: -1 else: 1)
+      proc chunkTiles(cx, cy: int):
+          seq[tuple[tx, ty: int, cell: TilemapCell]] =
+        if (cx, cy) in layer.chunkCache:
+          return layer.chunkCache[(cx, cy)]
+        for ty in cy * 16 ..< cy * 16 + 16:
+          for tx in cx * 16 ..< cx * 16 + 16:
+            let idx = layer.cellIndex(tx, ty)
+            if idx >= 0 and layer.cells[idx].tileId >= 0:
+              result.add (tx, ty, layer.cells[idx])
+        layer.chunkCache[(cx, cy)] = result
+      let minCx = floorDiv(minTx, 16)
+      let maxCx = floorDiv(maxTx, 16)
+      let minCy = floorDiv(minTy, 16)
+      let maxCy = floorDiv(maxTy, 16)
+      var cy = if reverseY: maxCy else: minCy
+      while cy >= minCy and cy <= maxCy:
+        var cx = if reverseX: maxCx else: minCx
+        while cx >= minCx and cx <= maxCx:
+          let tiles = chunkTiles(cx, cy)
+          let n = tiles.len
+          for k in 0 ..< n:
+            let entry = if reverseX xor reverseY:
+                          tiles[n - 1 - k] else: tiles[k]
+            if entry.tx < minTx or entry.tx > maxTx or
+               entry.ty < minTy or entry.ty > maxTy:
+              continue
+            var anchor = tileToWorld(level, entry.tx, entry.ty)
+            anchor.x += shift.x
+            anchor.y += shift.y
+            drawCellTile(data, level, layer, entry.cell,
+                         anchor, layerTint)
+          cx += (if reverseX: -1 else: 1)
+        cy += (if reverseY: -1 else: 1)
 
 proc drawLevelBackground(data: TilemapData,
                          level: LevelData,

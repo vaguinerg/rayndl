@@ -739,7 +739,7 @@ proc emitTexQuad(texture: Texture2D, corners: array[4, Vector2],
   ## corners in perimeter order: top-left, top-right, bottom-right,
   ## bottom-left (already transformed).
   batchBegin(pkTri, tkColor, texture.internalTex,
-             texture.internalSampler, slim = true)
+             texture.internalSampler, slim = true, quad = true)
   quad2dUv(corners[0], corners[1], corners[2], corners[3], tint,
            [vec2(u0, v0), vec2(u1, v0), vec2(u1, v1), vec2(u0, v1)])
 

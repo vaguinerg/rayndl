@@ -660,7 +660,7 @@ The raylib/rlgl/raymath API (880 functions) mirrors [raylib](https://github.com/
 | --- | --- |
 | `DrawFPS(posX, posY: int)` | Draw current FPS. |
 | `DrawText(text: string, posX, posY, fontSize: int, color: Color)` | Draw text (using default font). |
-| `DrawTextEx(font: Font, text: string, position: Vector2, fontSize, spacing: float32, tint: Color)` | Draw text using font and additional parameters. |
+| `DrawTextEx(font: Font, text: string, position: Vector2, fontSize, spacing: float32, tint: Color)` | Draw text using font and additional parameters, through the layout cache above. |
 | `DrawTextPro(font: Font, text: string, position, origin: Vector2, rotation, fontSize, spacing: float32, tint: Color)` | Draw text using Font and pro parameters (rotation). |
 | `DrawTextCodepoint(font: Font, codepoint: int, position: Vector2, fontSize: float32, tint: Color)` | Draw one character (codepoint). |
 | `DrawTextCodepoints(font: Font, codepoints: openArray[int], position: Vector2, fontSize, spacing: float32, tint: Color)` | Draw multiple characters (codepoints). '\n' starts a new line, honouring SetTextLineSpacing. |

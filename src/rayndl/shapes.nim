@@ -7,7 +7,11 @@ import ./types
 import ./backend
 
 proc segmentsFor(radius: float32): int =
-  clamp(int(radius * 0.5'f32), 12, 72)
+  ## Adaptive tessellation (aggressive): segment count follows
+  ## on-screen radius with a low cap; large circles read as
+  ## polygons, which the SDF path below avoids for the common
+  ## filled circle/ring/ellipse/rounded cases.
+  clamp(int(radius * screenScale() * 0.35'f32), 8, 32)
 
 # ------------------------------------------------------- shapes texture
 # raylib draws shapes sampling a texture (a white pixel by default) so
@@ -45,7 +49,7 @@ proc GetShapesTextureRectangle*(): Rectangle =
   ## Get texture source rectangle that is used for shapes drawing.
   shapesTextureRec
 
-proc shapeBatch(prim: PrimKind) =
+proc shapeBatch(prim: PrimKind, quad: bool = false) =
   if not shapesTextureIsDefault:
     shapesTexture = resolveTexture(shapesTexture)
   if shapesTexture.internalTex != nil:
@@ -53,9 +57,10 @@ proc shapeBatch(prim: PrimKind) =
       shapesTexture.internalSampler =
         samplerFor(shapesTexture.internalFilter, shapesTexture.internalWrap)
     batchBegin(prim, tkColor, shapesTexture.internalTex,
-               shapesTexture.internalSampler, slim = true)
+               shapesTexture.internalSampler, slim = true,
+               quad = quad)
   else:
-    batchBegin(prim, slim = true)
+    batchBegin(prim, slim = true, quad = quad)
 proc shapeUv(): Vector2 =
   if shapesTexture.internalTex != nil and shapesTexture.width > 0 and
      shapesTexture.height > 0:
@@ -73,7 +78,7 @@ proc shapeTri(a, b, c: Vector2, col: Color) =
 proc shapeQuad(a, b, c, d: Vector2, col: Color) =
   ## a-b-c-d in order (perimeter): one quad, 4 slim vertices +
   ## 6 indices on the slim path.
-  shapeBatch(pkTri)
+  shapeBatch(pkTri, quad = true)
   let uv = shapeUv()
   quad2dUv(a, b, c, d, col, [uv, uv, uv, uv])
 proc shapeLine(a, b: Vector2, col: Color) =
@@ -163,6 +168,11 @@ proc DrawCircleGradient*(centerX, centerY: int, radius: float32,
     shapeVert(vec2(center.x + cos(a1) * radius, center.y + sin(a1) * radius),
            outer)
 proc DrawCircleV*(center: Vector2, radius: float32, color: Color) =
+  if shapesTextureIsDefault:
+    shapeBatch(pkTri, quad = true)
+    if sdfQuad2d(rect(center.x - radius, center.y - radius,
+                      radius * 2, radius * 2), color, 3):
+      return
   DrawCircleSector(center, radius, 0, 360, 0, color)
 proc DrawCircle*(centerX, centerY: int, radius: float32, color: Color) =
   DrawCircleV(vec2(centerX.float32, centerY.float32), radius, color)
@@ -182,6 +192,12 @@ proc DrawCircleLines*(centerX, centerY: int, radius: float32,
 
 proc DrawEllipse*(centerX, centerY: int, radiusH, radiusV: float32,
                   color: Color) =
+  if shapesTextureIsDefault:
+    shapeBatch(pkTri, quad = true)
+    if sdfQuad2d(rect(centerX.float32 - radiusH,
+                      centerY.float32 - radiusV,
+                      radiusH * 2, radiusV * 2), color, 3):
+      return
   let center = vec2(centerX.float32, centerY.float32)
   let segs = segmentsFor(max(radiusH, radiusV))
   shapeBatch(pkTri)
@@ -208,6 +224,15 @@ proc DrawEllipseLines*(centerX, centerY: int, radiusH, radiusV: float32,
 
 proc DrawRing*(center: Vector2, innerRadius, outerRadius, startAngle,
                endAngle: float32, segments: int, color: Color) =
+  if shapesTextureIsDefault and segments <= 0 and
+     abs(abs(endAngle - startAngle) - 360) < 0.01 and
+     outerRadius > 0:
+    shapeBatch(pkTri, quad = true)
+    if sdfQuad2d(rect(center.x - outerRadius,
+                      center.y - outerRadius,
+                      outerRadius * 2, outerRadius * 2),
+                 color, 4, innerRadius / outerRadius):
+      return
   let segs = if segments > 0: segments else: segmentsFor(outerRadius)
   shapeBatch(pkTri)
   for i in 0 ..< segs:
@@ -321,6 +346,12 @@ proc roundedPoints(rec: Rectangle, roundness: float32,
 
 proc DrawRectangleRounded*(rec: Rectangle, roundness: float32,
                            segments: int, color: Color) =
+  if shapesTextureIsDefault and rec.height > 0:
+    shapeBatch(pkTri, quad = true)
+    let r = min(rec.width, rec.height) / 2 *
+            clamp(roundness, 0, 1)
+    if sdfQuad2d(rec, color, 5, r / rec.height):
+      return
   let pts = roundedPoints(rec, roundness, segments)
   let center = vec2(rec.x + rec.width / 2, rec.y + rec.height / 2)
   shapeBatch(pkTri)
