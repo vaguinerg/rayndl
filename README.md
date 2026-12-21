@@ -543,8 +543,8 @@ from the official raylib 5.5 tag:
 
 ```bash
 tools/fetch_example_resources.sh
-tools/build_examples.sh            # builds everything into build/examples/
-cd examples/core && ../../build/examples/core_basic_window
+tools/build_examples.sh            # builds into build/examples/<category>/
+cd examples/core && ../../build/examples/core/core_basic_window
 ```
 
 Run each example from its category directory so the relative
@@ -552,6 +552,14 @@ Run each example from its category directory so the relative
 Windows, download the raylib 5.5 release archive from
 https://github.com/raysan5/raylib/releases and copy each
 `examples/<category>/resources/` folder into place.
+
+The CI example zips (Linux/Windows/macOS) already include the
+resources: executables are grouped by category with that
+category's `resources/` next to them and a copy of the SDL3
+shared library in every folder holding executables, so an
+example run from its category folder finds both its assets and
+SDL3. Asset licenses ship in `LICENSES/` and as `LICENSE.md`
+inside each `resources/` folder.
 
 rayndl's own introductory examples live directly in `examples/`:
 `basic_window`, `input_keys`, `input_mouse`, `basic_shapes`, `basic_3d`

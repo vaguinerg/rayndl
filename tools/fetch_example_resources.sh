@@ -17,6 +17,13 @@ echo "Downloading raylib $RAYLIB_TAG example resources..."
 curl -fsSL "https://github.com/raysan5/raylib/archive/refs/tags/${RAYLIB_TAG}.tar.gz" \
     -o "$TMP/raylib.tar.gz"
 
+# Keep raylib's own license next to the fetched assets so the
+# example packages can ship it (tools/package_examples.sh).
+tar -xzf "$TMP/raylib.tar.gz" -C "$TMP" \
+    "raylib-${RAYLIB_TAG}/LICENSE"
+cp "$TMP/raylib-${RAYLIB_TAG}/LICENSE" \
+    "$ROOT/examples/raylib-LICENSE.txt"
+
 for cat in core shapes textures text models shaders audio others; do
     mkdir -p "$ROOT/examples/$cat/resources"
     # Extract only this category's resources, stripping the leading path.

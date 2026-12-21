@@ -7,3 +7,4 @@ screenshot*.png
 
 # Example resources are fetched, not stored (tools/fetch_example_resources.sh)
 examples/*/resources/
+examples/raylib-LICENSE.txt
