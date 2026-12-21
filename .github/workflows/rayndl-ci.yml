@@ -4,7 +4,11 @@ name: CI
 # so SDL_GPU programs cannot run there. Tests are compiled, not run.
 # SDL is pinned to release-3.4.22: unpinned main broke the Android
 # build (its Java sources now require API 35; we compile against 34).
-# Each job uploads a zip of the compiled examples as an artifact.
+# Each desktop job uploads a zip of the compiled examples grouped
+# by category, with that category's raylib resources/ next to the
+# executables and a copy of the SDL3 shared library in every
+# folder holding executables (tools/package_examples.sh), so the
+# examples find their assets when run from their category folder.
 # No glslc anywhere: embedded shaders are precompiled (lights
 # point lights live in a dynamic SSBO, no compile-time macro).
 
@@ -50,6 +54,9 @@ jobs:
           python3 tools/check_examples_coverage.py ~/workspace/raylib-5.5
           python3 tools/check_raygui_coverage.py
           python3 tools/check_reasings_coverage.py
+      - name: Fetch raylib example resources
+        working-directory: rayndl
+        run: bash tools/fetch_example_resources.sh
       - name: Build all examples
         working-directory: rayndl
         run: bash tools/build_examples.sh
@@ -62,11 +69,7 @@ jobs:
           done
       - name: Package examples zip
         run: |
-          mkdir -p dist
-          find rayndl/build/examples -maxdepth 1 -type f ! -name '*.log' \
-            -exec cp {} dist/ \;
-          cp -L SDL3/build/libSDL3.so dist/
-          echo 'Run with: LD_LIBRARY_PATH=. ./<example>' > dist/README.txt
+          bash rayndl/tools/package_examples.sh dist SDL3/build/libSDL3.so linux
           (cd dist && zip -r ../rayndl-examples-linux.zip .)
       - uses: actions/upload-artifact@v4
         with:
@@ -93,6 +96,10 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=ON -DSDL_STATIC=OFF \
             -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_VULKAN=ON -DSDL_GPU=ON
           cmake --build SDL3/build -j4
+      - name: Fetch raylib example resources
+        working-directory: rayndl
+        shell: bash
+        run: bash tools/fetch_example_resources.sh
       - name: Build all examples and tests
         working-directory: rayndl
         shell: bash
@@ -103,15 +110,13 @@ jobs:
             nim c --hints:off -o:build/tests/$(basename $t .nim).exe $t
           done
       - name: Package examples zip
+        shell: bash
+        run: |
+          dll=$(find SDL3/build -name '*SDL3.dll' | head -n 1)
+          bash rayndl/tools/package_examples.sh dist "$dll" windows
+      - name: Zip examples
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Get-ChildItem rayndl/build/examples -File |
-            Where-Object { $_.Extension -ne '.log' } |
-            Copy-Item -Destination dist
-          $dll = Get-ChildItem SDL3/build -Filter '*SDL3.dll' |
-            Select-Object -First 1
-          Copy-Item $dll.FullName dist/SDL3.dll
           Compress-Archive -Path dist/* `
             -DestinationPath rayndl-examples-windows.zip
       - uses: actions/upload-artifact@v4
@@ -132,6 +137,9 @@ jobs:
           nim-version: '2.2.14'
       - name: Install SDL3 (Homebrew, Metal)
         run: brew install sdl3
+      - name: Fetch raylib example resources
+        working-directory: rayndl
+        run: bash tools/fetch_example_resources.sh
       - name: Build all examples and tests
         working-directory: rayndl
         run: |
@@ -142,11 +150,7 @@ jobs:
           done
       - name: Package examples zip
         run: |
-          mkdir -p dist
-          find rayndl/build/examples -maxdepth 1 -type f ! -name '*.log' \
-            -exec cp {} dist/ \;
-          cp -L "$(brew --prefix sdl3)/lib/libSDL3.dylib" dist/
-          echo 'Run with: DYLD_LIBRARY_PATH=. ./<example>' > dist/README.txt
+          bash rayndl/tools/package_examples.sh dist "$(brew --prefix sdl3)/lib/libSDL3.dylib" macos
           (cd dist && zip -r ../rayndl-examples-macos.zip .)
       - uses: actions/upload-artifact@v4
         with:
