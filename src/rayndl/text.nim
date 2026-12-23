@@ -308,19 +308,56 @@ proc findSystemFont(): string =
   for dir in dirs:
     for name in preferred:
       if fileExists(dir / name): return dir / name
-  var fallback = ""
+  # Recursive scan. Follow symlinks for both files and directories:
+  # some systems (TinyCore extensions) install fonts only as symlinks
+  # under /usr/local/share/fonts, and walkDirRec's default filter
+  # silently skips pcLinkToFile/pcLinkToDir. Track visited canonical
+  # directories so a symlink cycle cannot loop forever.
+  proc collect(dir: string): seq[string] =
+    var visited: seq[string]
+    var stack = @[(dir, 0)]
+    while stack.len > 0:
+      let (current, depth) = stack.pop()
+      if depth > 16 or not dirExists(current): continue
+      var canonical = current
+      try: canonical = expandFilename(current)
+      except OSError: discard
+      if canonical in visited: continue
+      visited.add canonical
+      for kind, path in walkDir(current):
+        case kind
+        of pcDir, pcLinkToDir:
+          stack.add (path, depth + 1)
+        of pcFile, pcLinkToFile:
+          let lower = path.toLowerAscii
+          if (lower.endsWith(".ttf") or lower.endsWith(".otf") or
+              lower.endsWith(".ttc")) and fileExists(path):
+            result.add path
+    result.sort()
+  var perDir: seq[seq[string]]
   for dir in dirs:
-    if not dirExists(dir): continue
-    for path in walkDirRec(dir):
-      let lower = path.toLowerAscii
-      if not (lower.endsWith(".ttf") or lower.endsWith(".otf")): continue
-      if fallback.len == 0: fallback = path
-      for hint in ["roboto", "notosans", "droidsans", "dejavusans",
-                   "liberationsans", "segoeui", "arial", "helvetica"]:
+    perDir.add collect(dir)
+  # Exact preferred regular names, recursively, before any hint match
+  # (so DejaVuSans.ttf beats DejaVuSansMono/Oblique in the same tree).
+  for candidates in perDir:
+    for name in preferred:
+      for path in candidates:
+        if extractFilename(path) == name: return path
+  # Hint match on the file name, skipping non-regular variants.
+  for candidates in perDir:
+    for hint in ["roboto", "notosans", "droidsans", "dejavusans",
+                 "liberationsans", "segoeui", "arial", "helvetica"]:
+      for path in candidates:
+        let lower = extractFilename(path).toLowerAscii
         if hint in lower and "bold" notin lower and
-           "italic" notin lower and "condensed" notin lower:
+           "italic" notin lower and "condensed" notin lower and
+           "mono" notin lower and "oblique" notin lower and
+           "light" notin lower:
           return path
-  fallback
+  # Any font at all, in folder order.
+  for candidates in perDir:
+    if candidates.len > 0: return candidates[0]
+  ""
 
 proc uploadAtlas(pixels: seq[uint8], w, h: int): Texture2D =
   let tex = createGpuTexture(w, h, GPU_TEXTUREFORMAT_R8_UNORM,
