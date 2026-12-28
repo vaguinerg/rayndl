@@ -636,7 +636,7 @@ The raylib/rlgl/raymath API (880 functions) mirrors [raylib](https://github.com/
 
 | Function | Description |
 | --- | --- |
-| `GetFontDefault(): Font` | Get the default Font (system font, or the 8x8 bitmap fallback when no system font exists). |
+| `GetFontDefault(): Font` | Get the default Font: the embedded Rayndl Default Sans, the same on every platform. |
 | `LoadFont(fileName: string): Font` | Load font from file into GPU memory (VRAM). `.ttf`/`.otf` fonts are generated at 32px with the default charset, `.fnt` loads a BMFont, and image files (`.png... |
 | `LoadFontEx(fileName: string, fontSize: int, codepoints: openArray[int]): Font` | Load font from file with extended parameters, use empty codepoints to load the default character set; font size is provided in pixels height. |
 | `LoadFontFromImage(image: Image, key: Color, firstChar: int): Font` | Load font from Image (XNA style): glyphs are separated by `key`-colored spacing. |

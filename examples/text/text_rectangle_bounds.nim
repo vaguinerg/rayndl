@@ -49,7 +49,7 @@ proc run() =
 
   var lastMouse = vec2(0.0'f32, 0.0'f32) # Stores last mouse coordinates
   var borderColor = MAROON         # Container border color
-  var font = GetFontDefault()       # Get default system font
+  var font = GetFontDefault()       # Get default font
 
   SetTargetFPS(60)                   # Set our game to run at 60 frames-per-second
   #--------------------------------------------------------------------------------------

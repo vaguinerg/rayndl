@@ -1,11 +1,10 @@
-## Embedded default font for the web build: a Latin subset of
+## Embedded default font for every platform: a Latin subset of
 ## Liberation Sans Regular, renamed "Rayndl Default Sans" as the
 ## SIL Open Font License 1.1 requires for modified versions (the
 ## reserved font name "Liberation" is not used). Copyright and
 ## license: see LICENSES/OFL-1.1.txt. Regenerate with
 ## tools/build_default_font.py. Stored as escaped bytes so the
-## repository stays text-only; referenced on Emscripten only, so
-## desktop/Android binaries do not carry it.
+## repository stays text-only.
 
 const embeddedDefaultFont* =
   "\x00\x01\x00\x00\x00\x0e\x00\x80\x00\x03\x00\x60\x47\x44\x45\x46\x04\x50\x05\x6b\x00\x00\x57\xdc\x00\x00\x00\x28\x47\x50\x4f\x53\x09\xac\xf3\x15\x00\x00\x58\x04\x00\x00\x02\x64\x47\x53\x55\x42" &

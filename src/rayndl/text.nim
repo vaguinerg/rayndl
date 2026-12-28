@@ -1,10 +1,10 @@
 ## text.nim — fonts and text, raylib API (module: text).
 ##
-## Default font: looks for a system font per platform and rasterizes
-## an atlas with vendored stb_truetype (public domain). With no system
-## font, it falls back to a built-in 8x8 bitmap font covering the
-## full printable ASCII range (32..126, distinct lowercase and
-## punctuation) so text never disappears entirely.
+## Default font: the embedded "Rayndl Default Sans" (a Latin subset
+## of Liberation Sans, SIL OFL 1.1; see defaultfontdata.nim),
+## rasterized with vendored stb_truetype (public domain). The same
+## font on every platform, so text metrics never depend on what
+## fonts the system happens to have installed.
 ##
 ## C-to-Nim adaptations (same names, Nim types): codepoint arrays are
 ## `openArray[int]` / `seq[int]`, UTF-8 text is `string`, font file
@@ -24,8 +24,7 @@
 ## TrueType path; BMFont and sprite fonts carry their own metrics.
 
 import std/[algorithm, hashes, math, os, sequtils, strutils, tables]
-when defined(emscripten):
-  import ./defaultfontdata
+import ./defaultfontdata
 import ./types
 import sdl3 except Color, GamepadButton, GamepadAxis, Texture, BlendMode, PixelFormat
 import ./backend
@@ -291,75 +290,6 @@ proc CodepointToUTF8*(codepoint: int): string =
   CodepointToUTF8(codepoint, size)
 
 # ------------------------------------------------------------ fonts
-
-proc findSystemFont(): string =
-  let dirs = when defined(android):
-      @["/system/fonts", "/product/fonts", "/system_ext/fonts"]
-    elif defined(macosx):
-      @["/System/Library/Fonts", "/Library/Fonts",
-        getHomeDir() / "Library/Fonts"]
-    elif defined(windows):
-      @[getEnv("WINDIR", r"C:\Windows") / "Fonts"]
-    else:
-      @["/usr/share/fonts", "/usr/local/share/fonts",
-        getHomeDir() / ".fonts", getHomeDir() / ".local/share/fonts"]
-  let preferred = ["Roboto-Regular.ttf", "RobotoStatic-Regular.ttf",
-    "NotoSans-Regular.ttf", "DroidSans.ttf", "DejaVuSans.ttf",
-    "LiberationSans-Regular.ttf", "SFNS.ttf", "Helvetica.ttc",
-    "segoeui.ttf", "arial.ttf", "Arial.ttf"]
-  for dir in dirs:
-    for name in preferred:
-      if fileExists(dir / name): return dir / name
-  # Recursive scan. Follow symlinks for both files and directories:
-  # some systems (TinyCore extensions) install fonts only as symlinks
-  # under /usr/local/share/fonts, and walkDirRec's default filter
-  # silently skips pcLinkToFile/pcLinkToDir. Track visited canonical
-  # directories so a symlink cycle cannot loop forever.
-  proc collect(dir: string): seq[string] =
-    var visited: seq[string]
-    var stack = @[(dir, 0)]
-    while stack.len > 0:
-      let (current, depth) = stack.pop()
-      if depth > 16 or not dirExists(current): continue
-      var canonical = current
-      try: canonical = expandFilename(current)
-      except OSError: discard
-      if canonical in visited: continue
-      visited.add canonical
-      for kind, path in walkDir(current):
-        case kind
-        of pcDir, pcLinkToDir:
-          stack.add (path, depth + 1)
-        of pcFile, pcLinkToFile:
-          let lower = path.toLowerAscii
-          if (lower.endsWith(".ttf") or lower.endsWith(".otf") or
-              lower.endsWith(".ttc")) and fileExists(path):
-            result.add path
-    result.sort()
-  var perDir: seq[seq[string]]
-  for dir in dirs:
-    perDir.add collect(dir)
-  # Exact preferred regular names, recursively, before any hint match
-  # (so DejaVuSans.ttf beats DejaVuSansMono/Oblique in the same tree).
-  for candidates in perDir:
-    for name in preferred:
-      for path in candidates:
-        if extractFilename(path) == name: return path
-  # Hint match on the file name, skipping non-regular variants.
-  for candidates in perDir:
-    for hint in ["roboto", "notosans", "droidsans", "dejavusans",
-                 "liberationsans", "segoeui", "arial", "helvetica"]:
-      for path in candidates:
-        let lower = extractFilename(path).toLowerAscii
-        if hint in lower and "bold" notin lower and
-           "italic" notin lower and "condensed" notin lower and
-           "mono" notin lower and "oblique" notin lower and
-           "light" notin lower:
-          return path
-  # Any font at all, in folder order.
-  for candidates in perDir:
-    if candidates.len > 0: return candidates[0]
-  ""
 
 proc uploadAtlas(pixels: seq[uint8], w, h: int): Texture2D =
   let tex = createGpuTexture(w, h, GPU_TEXTUREFORMAT_R8_UNORM,
@@ -694,134 +624,6 @@ proc loadFontFromData(data: string, fontSize: int,
                         (pc.x1 - pc.x0).float32, (pc.y1 - pc.y0).float32),
       internalAdvance: pc.xadvance)
 
-# ------------------------------------------------- 8x8 bitmap fallback
-# Full printable ASCII (32..126): distinct lowercase, digits and
-# punctuation, descenders included. One byte per row, MSB = leftmost
-# pixel. Glyphs were rasterized from DejaVu Sans Mono (free license,
-# Bitstream Vera / DejaVu) at 8px and thresholded; the '[' glyph was
-# hand-adjusted so it differs from 'l'. Cell is 8x8, advance 8,
-# baseline at row 6 (ascent 6, descenders use rows 6..7).
-
-const Glyph8x8: array[95, array[8, uint8]] = [
-    [0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8], #  
-    [0x10'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x00'u8, 0x10'u8, 0x00'u8, 0x00'u8], # !
-    [0x28'u8, 0x28'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8], # "
-    [0x18'u8, 0x7C'u8, 0x28'u8, 0x7C'u8, 0x30'u8, 0x70'u8, 0x00'u8, 0x00'u8], # hash
-    [0x10'u8, 0x38'u8, 0x30'u8, 0x38'u8, 0x1C'u8, 0x38'u8, 0x10'u8, 0x00'u8], # $
-    [0x60'u8, 0x50'u8, 0x78'u8, 0x7C'u8, 0x14'u8, 0x1C'u8, 0x00'u8, 0x00'u8], # %
-    [0x38'u8, 0x20'u8, 0x20'u8, 0x54'u8, 0x4C'u8, 0x3C'u8, 0x00'u8, 0x00'u8], # &
-    [0x10'u8, 0x10'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8], # '
-    [0x10'u8, 0x10'u8, 0x30'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x00'u8, 0x00'u8], # (
-    [0x10'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x20'u8, 0x00'u8, 0x00'u8], # )
-    [0x38'u8, 0x38'u8, 0x38'u8, 0x38'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8], # *
-    [0x00'u8, 0x10'u8, 0x10'u8, 0x7C'u8, 0x10'u8, 0x10'u8, 0x00'u8, 0x00'u8], # +
-    [0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x10'u8, 0x10'u8, 0x00'u8], # ,
-    [0x00'u8, 0x00'u8, 0x00'u8, 0x38'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8], # -
-    [0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x10'u8, 0x00'u8, 0x00'u8], # .
-    [0x08'u8, 0x08'u8, 0x10'u8, 0x10'u8, 0x20'u8, 0x20'u8, 0x60'u8, 0x00'u8], # /
-    [0x38'u8, 0x68'u8, 0x78'u8, 0x68'u8, 0x68'u8, 0x38'u8, 0x00'u8, 0x00'u8], # 0
-    [0x30'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x3C'u8, 0x00'u8, 0x00'u8], # 1
-    [0x78'u8, 0x08'u8, 0x08'u8, 0x10'u8, 0x20'u8, 0x78'u8, 0x00'u8, 0x00'u8], # 2
-    [0x78'u8, 0x08'u8, 0x08'u8, 0x38'u8, 0x08'u8, 0x78'u8, 0x00'u8, 0x00'u8], # 3
-    [0x18'u8, 0x18'u8, 0x28'u8, 0x28'u8, 0x7C'u8, 0x08'u8, 0x00'u8, 0x00'u8], # 4
-    [0x38'u8, 0x20'u8, 0x38'u8, 0x08'u8, 0x08'u8, 0x78'u8, 0x00'u8, 0x00'u8], # 5
-    [0x38'u8, 0x20'u8, 0x60'u8, 0x78'u8, 0x68'u8, 0x38'u8, 0x00'u8, 0x00'u8], # 6
-    [0x78'u8, 0x08'u8, 0x08'u8, 0x10'u8, 0x10'u8, 0x30'u8, 0x00'u8, 0x00'u8], # 7
-    [0x38'u8, 0x68'u8, 0x28'u8, 0x38'u8, 0x68'u8, 0x38'u8, 0x00'u8, 0x00'u8], # 8
-    [0x38'u8, 0x68'u8, 0x38'u8, 0x08'u8, 0x08'u8, 0x38'u8, 0x00'u8, 0x00'u8], # 9
-    [0x00'u8, 0x00'u8, 0x10'u8, 0x00'u8, 0x00'u8, 0x10'u8, 0x00'u8, 0x00'u8], # :
-    [0x00'u8, 0x00'u8, 0x10'u8, 0x00'u8, 0x00'u8, 0x10'u8, 0x10'u8, 0x00'u8], # ;
-    [0x00'u8, 0x00'u8, 0x0C'u8, 0x70'u8, 0x70'u8, 0x0C'u8, 0x00'u8, 0x00'u8], # <
-    [0x00'u8, 0x00'u8, 0x7C'u8, 0x00'u8, 0x7C'u8, 0x00'u8, 0x00'u8, 0x00'u8], # =
-    [0x00'u8, 0x00'u8, 0x60'u8, 0x18'u8, 0x18'u8, 0x60'u8, 0x00'u8, 0x00'u8], # >
-    [0x38'u8, 0x08'u8, 0x10'u8, 0x10'u8, 0x00'u8, 0x10'u8, 0x00'u8, 0x00'u8], # ?
-    [0x00'u8, 0x38'u8, 0x6C'u8, 0x5C'u8, 0x5C'u8, 0x60'u8, 0x38'u8, 0x00'u8], # @
-    [0x10'u8, 0x38'u8, 0x28'u8, 0x28'u8, 0x78'u8, 0x4C'u8, 0x00'u8, 0x00'u8], # A
-    [0x78'u8, 0x68'u8, 0x68'u8, 0x78'u8, 0x6C'u8, 0x78'u8, 0x00'u8, 0x00'u8], # B
-    [0x38'u8, 0x20'u8, 0x60'u8, 0x60'u8, 0x20'u8, 0x38'u8, 0x00'u8, 0x00'u8], # C
-    [0x78'u8, 0x68'u8, 0x68'u8, 0x68'u8, 0x68'u8, 0x78'u8, 0x00'u8, 0x00'u8], # D
-    [0x38'u8, 0x20'u8, 0x20'u8, 0x38'u8, 0x20'u8, 0x3C'u8, 0x00'u8, 0x00'u8], # E
-    [0x3C'u8, 0x20'u8, 0x20'u8, 0x38'u8, 0x20'u8, 0x20'u8, 0x00'u8, 0x00'u8], # F
-    [0x38'u8, 0x60'u8, 0x40'u8, 0x5C'u8, 0x6C'u8, 0x38'u8, 0x00'u8, 0x00'u8], # G
-    [0x6C'u8, 0x6C'u8, 0x6C'u8, 0x7C'u8, 0x6C'u8, 0x6C'u8, 0x00'u8, 0x00'u8], # H
-    [0x38'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x38'u8, 0x00'u8, 0x00'u8], # I
-    [0x38'u8, 0x08'u8, 0x08'u8, 0x08'u8, 0x08'u8, 0x78'u8, 0x00'u8, 0x00'u8], # J
-    [0x6C'u8, 0x78'u8, 0x70'u8, 0x70'u8, 0x68'u8, 0x6C'u8, 0x00'u8, 0x00'u8], # K
-    [0x20'u8, 0x20'u8, 0x20'u8, 0x20'u8, 0x20'u8, 0x3C'u8, 0x00'u8, 0x00'u8], # L
-    [0x6C'u8, 0x6C'u8, 0x7C'u8, 0x54'u8, 0x44'u8, 0x44'u8, 0x00'u8, 0x00'u8], # M
-    [0x6C'u8, 0x6C'u8, 0x7C'u8, 0x7C'u8, 0x7C'u8, 0x6C'u8, 0x00'u8, 0x00'u8], # N
-    [0x38'u8, 0x68'u8, 0x6C'u8, 0x6C'u8, 0x68'u8, 0x38'u8, 0x00'u8, 0x00'u8], # O
-    [0x38'u8, 0x2C'u8, 0x38'u8, 0x20'u8, 0x20'u8, 0x20'u8, 0x00'u8, 0x00'u8], # P
-    [0x38'u8, 0x68'u8, 0x6C'u8, 0x6C'u8, 0x68'u8, 0x38'u8, 0x08'u8, 0x00'u8], # Q
-    [0x78'u8, 0x68'u8, 0x78'u8, 0x68'u8, 0x68'u8, 0x64'u8, 0x00'u8, 0x00'u8], # R
-    [0x38'u8, 0x60'u8, 0x30'u8, 0x18'u8, 0x08'u8, 0x78'u8, 0x00'u8, 0x00'u8], # S
-    [0x7C'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x00'u8, 0x00'u8], # T
-    [0x68'u8, 0x68'u8, 0x68'u8, 0x68'u8, 0x68'u8, 0x38'u8, 0x00'u8, 0x00'u8], # U
-    [0x4C'u8, 0x68'u8, 0x28'u8, 0x28'u8, 0x38'u8, 0x10'u8, 0x00'u8, 0x00'u8], # V
-    [0x44'u8, 0x44'u8, 0x54'u8, 0x7C'u8, 0x68'u8, 0x28'u8, 0x00'u8, 0x00'u8], # W
-    [0x6C'u8, 0x28'u8, 0x10'u8, 0x30'u8, 0x28'u8, 0x4C'u8, 0x00'u8, 0x00'u8], # X
-    [0x4C'u8, 0x28'u8, 0x30'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x00'u8, 0x00'u8], # Y
-    [0x7C'u8, 0x08'u8, 0x10'u8, 0x10'u8, 0x20'u8, 0x7C'u8, 0x00'u8, 0x00'u8], # Z
-    [0x1C'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x1C'u8, 0x00'u8], # [
-    [0x60'u8, 0x20'u8, 0x20'u8, 0x10'u8, 0x10'u8, 0x08'u8, 0x08'u8, 0x00'u8], # backslash
-    [0x10'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x30'u8, 0x00'u8, 0x00'u8], # ]
-    [0x30'u8, 0x68'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8], # ^
-    [0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x7C'u8], # _
-    [0x30'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8], # `
-    [0x00'u8, 0x00'u8, 0x38'u8, 0x38'u8, 0x68'u8, 0x38'u8, 0x00'u8, 0x00'u8], # a
-    [0x20'u8, 0x20'u8, 0x38'u8, 0x28'u8, 0x28'u8, 0x38'u8, 0x00'u8, 0x00'u8], # b
-    [0x00'u8, 0x00'u8, 0x38'u8, 0x20'u8, 0x20'u8, 0x38'u8, 0x00'u8, 0x00'u8], # c
-    [0x08'u8, 0x08'u8, 0x38'u8, 0x68'u8, 0x68'u8, 0x38'u8, 0x00'u8, 0x00'u8], # d
-    [0x00'u8, 0x00'u8, 0x38'u8, 0x7C'u8, 0x60'u8, 0x38'u8, 0x00'u8, 0x00'u8], # e
-    [0x10'u8, 0x10'u8, 0x38'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x00'u8, 0x00'u8], # f
-    [0x00'u8, 0x00'u8, 0x38'u8, 0x68'u8, 0x68'u8, 0x38'u8, 0x08'u8, 0x38'u8], # g
-    [0x20'u8, 0x20'u8, 0x38'u8, 0x28'u8, 0x28'u8, 0x28'u8, 0x00'u8, 0x00'u8], # h
-    [0x00'u8, 0x00'u8, 0x30'u8, 0x10'u8, 0x10'u8, 0x78'u8, 0x00'u8, 0x00'u8], # i
-    [0x00'u8, 0x00'u8, 0x30'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x30'u8], # j
-    [0x20'u8, 0x20'u8, 0x28'u8, 0x30'u8, 0x38'u8, 0x2C'u8, 0x00'u8, 0x00'u8], # k
-    [0x10'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x18'u8, 0x00'u8, 0x00'u8], # l
-    [0x00'u8, 0x00'u8, 0x78'u8, 0x5C'u8, 0x54'u8, 0x54'u8, 0x00'u8, 0x00'u8], # m
-    [0x00'u8, 0x00'u8, 0x38'u8, 0x28'u8, 0x28'u8, 0x28'u8, 0x00'u8, 0x00'u8], # n
-    [0x00'u8, 0x00'u8, 0x38'u8, 0x68'u8, 0x68'u8, 0x38'u8, 0x00'u8, 0x00'u8], # o
-    [0x00'u8, 0x00'u8, 0x38'u8, 0x28'u8, 0x28'u8, 0x38'u8, 0x20'u8, 0x20'u8], # p
-    [0x00'u8, 0x00'u8, 0x38'u8, 0x68'u8, 0x68'u8, 0x38'u8, 0x08'u8, 0x08'u8], # q
-    [0x00'u8, 0x00'u8, 0x3C'u8, 0x30'u8, 0x20'u8, 0x20'u8, 0x00'u8, 0x00'u8], # r
-    [0x00'u8, 0x00'u8, 0x38'u8, 0x20'u8, 0x18'u8, 0x38'u8, 0x00'u8, 0x00'u8], # s
-    [0x00'u8, 0x30'u8, 0x78'u8, 0x30'u8, 0x30'u8, 0x18'u8, 0x00'u8, 0x00'u8], # t
-    [0x00'u8, 0x00'u8, 0x28'u8, 0x28'u8, 0x28'u8, 0x38'u8, 0x00'u8, 0x00'u8], # u
-    [0x00'u8, 0x00'u8, 0x68'u8, 0x28'u8, 0x38'u8, 0x10'u8, 0x00'u8, 0x00'u8], # v
-    [0x00'u8, 0x00'u8, 0x44'u8, 0x54'u8, 0x78'u8, 0x28'u8, 0x00'u8, 0x00'u8], # w
-    [0x00'u8, 0x00'u8, 0x28'u8, 0x30'u8, 0x38'u8, 0x68'u8, 0x00'u8, 0x00'u8], # x
-    [0x00'u8, 0x00'u8, 0x6C'u8, 0x28'u8, 0x38'u8, 0x10'u8, 0x10'u8, 0x60'u8], # y
-    [0x00'u8, 0x00'u8, 0x38'u8, 0x00'u8, 0x00'u8, 0x38'u8, 0x00'u8, 0x00'u8], # z
-    [0x10'u8, 0x10'u8, 0x30'u8, 0x10'u8, 0x10'u8, 0x18'u8, 0x00'u8, 0x00'u8], # {
-    [0x10'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x10'u8, 0x00'u8], # |
-    [0x10'u8, 0x10'u8, 0x18'u8, 0x10'u8, 0x10'u8, 0x30'u8, 0x00'u8, 0x00'u8], # }
-    [0x00'u8, 0x00'u8, 0x00'u8, 0x7C'u8, 0x00'u8, 0x00'u8, 0x00'u8, 0x00'u8], # ~
-]
-
-proc loadBitmapFallbackFont(): Font =
-  ## 128x48 atlas: 16 columns of 8x8 cells (95 glyphs, 6 rows).
-  let atlasW = 128
-  let atlasH = 48
-  var pixels = newSeq[uint8](atlasW * atlasH)
-  result = Font(baseSize: 8, glyphPadding: 0, internalAscent: 6,
-                internalAlphaTex: true)
-  for idx in 0 ..< 95:
-    let cp = 32 + idx
-    let cx = (idx mod 16) * 8
-    let cy = (idx div 16) * 8
-    for row in 0 ..< 8:
-      let bits = Glyph8x8[idx][row]
-      for col in 0 ..< 8:
-        if (bits and (0x80'u8 shr col)) != 0:
-          pixels[(cy + row) * atlasW + cx + col] = 255
-    result.glyphs.add GlyphInfo(value: cp, offsetX: 0, offsetY: -6,
-      advanceX: 8, internalRec: rect(cx.float32, cy.float32, 8, 8),
-      internalAdvance: 8)
-  result.glyphCount = result.glyphs.len
-  result.texture = uploadAtlas(pixels, atlasW, atlasH)
-
 var defaultFont: Font
 var defaultFontLoaded: bool
 var textLineSpacing = 2 ## raylib default
@@ -836,38 +638,21 @@ type FontAtlasData = object
 var fontAtlasRegistry: seq[FontAtlasData]
 
 proc GetFontDefault*(): Font =
-  ## Get the default Font (system font, or the 8x8 bitmap fallback
-  ## when no system font exists).
+  ## Get the default Font: the embedded Rayndl Default Sans, the
+  ## same on every platform. Atlas covers printable ASCII, the
+  ## Latin-1 supplement and common punctuation, so accented text
+  ## renders by default; load your own font with `LoadFont` for
+  ## other scripts.
   if defaultFontLoaded: return defaultFont
   if not ready: return Font()
-  let path = findSystemFont()
-  if path.len > 0:
-    try:
-      let data = readFile(path)
-      defaultFont = loadFontFromData(data, 32, [])
-      if defaultFont.glyphCount > 0:
-        logMsg("default font: " & path)
-    except IOError:
-      discard
-  when defined(emscripten):
-    # No system fonts in the browser sandbox: use the embedded
-    # Latin subset (see defaultfontdata.nim) instead of the 8x8
-    # bitmap. Atlas covers printable ASCII, Latin-1 supplement and
-    # common punctuation so accented text renders by default.
-    if defaultFont.glyphCount == 0:
-      var cps: seq[int]
-      for cp in 32 .. 126: cps.add cp
-      for cp in 160 .. 255: cps.add cp
-      for cp in [8211, 8212, 8216, 8217, 8220, 8221, 8226, 8230,
-                 8364, 8592, 8593, 8594, 8595, 8722]:
-        cps.add cp
-      defaultFont = loadFontFromData(embeddedDefaultFont, 32, cps)
-      if defaultFont.glyphCount > 0:
-        logMsg("default font: embedded Rayndl Default Sans " &
-               "(web, no system fonts)")
-  if defaultFont.glyphCount == 0:
-    logMsg("default font: no system font found, using 8x8 bitmap")
-    defaultFont = loadBitmapFallbackFont()
+  var cps: seq[int]
+  for cp in 32 .. 126: cps.add cp
+  for cp in 160 .. 255: cps.add cp
+  for cp in [8211, 8212, 8216, 8217, 8220, 8221, 8226, 8230,
+             8364, 8592, 8593, 8594, 8595, 8722]:
+    cps.add cp
+  defaultFont = loadFontFromData(embeddedDefaultFont, 32, cps)
+  logMsg("default font: embedded Rayndl Default Sans")
   defaultFont.internalIsDefault = true
   defaultFontLoaded = true
   defaultFont

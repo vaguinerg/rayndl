@@ -49,14 +49,13 @@ chunks = [data[i:i + 48] for i in range(0, len(data), 48)]
 lines = ['  "' + "".join("\\x%02x" % b for b in c) + '"'
          for c in chunks]
 body = " &\n".join(lines)
-out = f'''## Embedded default font for the web build: a Latin subset of
+out = f'''## Embedded default font for every platform: a Latin subset of
 ## Liberation Sans Regular, renamed "Rayndl Default Sans" as the
 ## SIL Open Font License 1.1 requires for modified versions (the
 ## reserved font name "Liberation" is not used). Copyright and
 ## license: see LICENSES/OFL-1.1.txt. Regenerate with
 ## tools/build_default_font.py. Stored as escaped bytes so the
-## repository stays text-only; referenced on Emscripten only, so
-## desktop/Android binaries do not carry it.
+## repository stays text-only.
 
 const embeddedDefaultFont* =
 {body}

@@ -439,11 +439,11 @@ also importable individually as `rayndl/<module>`.
   limitations for ETC/PVRT).
 - **Fonts**: TTF/OTF via stb_truetype (default, bitmap and SDF
   generation), plus raylib's image/font-atlas formats. The default
-  font comes from the system (per-platform search); with no system
-  font it falls back to a built-in 8x8 bitmap font (printable
-  ASCII). The web build instead embeds a 23 KB Latin subset of
-  Liberation Sans (SIL OFL 1.1, `LICENSES/OFL-1.1.txt`) as its
-  default, since browsers expose no system fonts.
+  font is embedded: a 23 KB Latin subset of Liberation Sans
+  ("Rayndl Default Sans", SIL OFL 1.1, `LICENSES/OFL-1.1.txt`),
+  the same on every platform, covering printable ASCII, the
+  Latin-1 supplement and common punctuation. Load your own font
+  with `LoadFont` for other scripts.
 - **Shaders** (`LoadShader`/`LoadShaderFromMemory`): raylib-style GLSL
   (see limitations), SPIR-V binary (`.spv`, uniforms reflected),
   MSL source (macOS), DXIL binary and HLSL source via an external
@@ -864,8 +864,9 @@ has the precise details.
 - `GetMonitorPhysicalWidth/Height` are estimates (~96 dpi adjusted by
   the display scale): SDL3 does not expose the monitor's physical
   size directly.
-- The fallback bitmap font (no system font) covers printable ASCII
-  only.
+- The embedded default font covers Latin scripts only (printable
+  ASCII, Latin-1 supplement, common punctuation); other scripts
+  need a font loaded with `LoadFont`.
 - Audio callbacks run on the audio thread under the mixer lock: they
   must not call rayndl audio functions or allocate Nim GC memory
   unsafely. `LoadWave` normalizes to 16-bit samples (as raudio does
