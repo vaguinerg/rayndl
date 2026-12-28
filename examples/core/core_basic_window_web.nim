@@ -20,9 +20,10 @@
 import rayndl
 
 ##define PLATFORM_WEB
-# NOTE: rayndl has no web platform (Vulkan/Metal only), so the
-# PLATFORM_WEB / emscripten branch of the original is kept below as a
-# comment and the desktop main loop is always used.
+# NOTE: rayndl's web target is WebGPU via SDL_GPU with Asyncify
+# (see WEB.md), so the normal main loop below runs unchanged in
+# the browser; the original emscripten_set_main_loop branch is
+# kept as a comment and is not needed.
 #
 #if defined(PLATFORM_WEB)
 #    #include <emscripten/emscripten.h>

@@ -5,7 +5,7 @@
 ##   "webgpu" (web/Emscripten, SDL_GPU WebGPU backend; never WebGL),
 ##   falling back to SDL's default if the forced one fails (web has
 ##   no fallback: WebGPU is the only SDL_GPU backend in a browser).
-## - Optional Vulkan features disabled (the Galaxy A17's Mali-G68 does
+## - Optional Vulkan features disabled (the Galaxy A17's Mali-G57 MC2 does
 ##   not support shaderClipDistance, which SDL requires by default).
 ## - Static meshes (UploadMesh) draw indexed from persistent GPU
 ##   buffers in two slim layouts: basic 32-byte StaticVert

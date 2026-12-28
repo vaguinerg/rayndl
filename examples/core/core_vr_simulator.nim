@@ -15,7 +15,8 @@
 
 import rayndl
 
-# NOTE: rayndl targets desktop/Android (Vulkan) and macOS (Metal), no web.
+# NOTE: rayndl targets desktop/Android (Vulkan), macOS (Metal)
+# and web (WebGPU via SDL_GPU, see WEB.md).
 const GLSL_VERSION = 330
 
 #------------------------------------------------------------------------------------

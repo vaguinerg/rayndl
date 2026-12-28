@@ -81,7 +81,13 @@ PRELOAD=()
 RES_DIR="$(dirname "$SRC")/resources"
 # RAYNDL_WEB_PRELOAD=0 skips the category resources (procedural
 # programs like the tech demo ship no .data file then).
-if [ "${RAYNDL_WEB_PRELOAD:-1}" != "0" ] && [ -d "$RES_DIR" ]; then
+# RAYNDL_WEB_RESOURCES_DIR overrides the preloaded directory
+# (tools/build_pages.py passes a per-example subset so the Pages
+# site does not duplicate whole category resources/ folders).
+if [ -n "${RAYNDL_WEB_RESOURCES_DIR:-}" ]; then
+  PRELOAD=(--preload-file "$RAYNDL_WEB_RESOURCES_DIR@${RAYNDL_WEB_RESOURCES_DST:-resources}")
+  echo "Preloading assets: $RAYNDL_WEB_RESOURCES_DIR -> ${RAYNDL_WEB_RESOURCES_DST:-resources}"
+elif [ "${RAYNDL_WEB_PRELOAD:-1}" != "0" ] && [ -d "$RES_DIR" ]; then
   PRELOAD=(--preload-file "$RES_DIR@resources")
   echo "Preloading assets: $RES_DIR -> /resources"
 fi
@@ -89,13 +95,21 @@ fi
 # ----------------------------------------------------------------- build
 # Asyncify is mandatory for SDL's WebGPU backend. ALLOW_MEMORY_GROWTH
 # because games allocate; MAXIMUM_MEMORY caps the reservation.
+# RAYNDL_WEB_SIZE_OPT=1 trades some speed for roughly half the
+# wasm/js size (the Pages site builds 173 examples into a 1 GB
+# limit; a single game build should keep the default speed flags).
+SIZE_FLAGS=()
+if [ "${RAYNDL_WEB_SIZE_OPT:-0}" = "1" ]; then
+  SIZE_FLAGS=(--opt:size --passC:-Oz --passL:-Oz)
+fi
 "$NIM" c \
+  "${SIZE_FLAGS[@]}" \
   --hints:off --warnings:off \
   -d:release -d:emscripten \
   --cpu:wasm32 --os:linux --threads:off \
   --cc:clang \
   --clang.exe:emcc --clang.linkerexe:em++ \
-  --nimcache:"$OUT/nimcache-$NAME" \
+  --nimcache:"${RAYNDL_WEB_NIMCACHE:-$OUT/nimcache-$NAME}" \
   --passL:"$SDL_BUILD/libSDL3.a" \
   --passL:"--use-port=emdawnwebgpu" \
   --passL:"-sASYNCIFY=1" \

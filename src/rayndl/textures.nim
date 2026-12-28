@@ -24,7 +24,7 @@
 ## SetTextureFilter anisotropic modes request maxAnisotropy
 ## 4/8/16, but the device is created with the optional
 ## anisotropy feature disabled (backend.nim createDevice, for the
-## Galaxy A17's Mali-G68) — and SDL *asserts* (it does not fail
+## Galaxy A17's Mali-G57 MC2) — and SDL *asserts* (it does not fail
 ## gracefully) when a sampler asks for anisotropy on such a device.
 ## So SetTextureFilter probes the device property
 ## SDL.gpu.device.feature.anisotropy and degrades the anisotropic

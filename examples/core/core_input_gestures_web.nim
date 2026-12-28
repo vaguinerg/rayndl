@@ -21,9 +21,9 @@ import std/math       # Required for the protractor angle graphic drawing
 #if defined(PLATFORM_WEB)
 #    #include <emscripten/emscripten.h> // Required for the Web/HTML5
 #endif
-# NOTE: rayndl has no web platform (Vulkan/Metal only), so the
-# PLATFORM_WEB / emscripten branch of the original is kept as comments
-# and the desktop main loop is always used.
+# NOTE: rayndl's web target is WebGPU via SDL_GPU with Asyncify
+# (see WEB.md), so the normal main loop runs unchanged in the
+# browser; the original PLATFORM_WEB branch stays as comments.
 
 #--------------------------------------------------------------------------------------
 # Global definitions and declarations

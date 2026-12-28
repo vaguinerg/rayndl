@@ -30,7 +30,7 @@ raylib renders with OpenGL, where the driver hides framebuffer traffic.
 rayndl renders through SDL_GPU (Vulkan/Metal), so it controls that
 traffic explicitly — which matters on tile-based mobile GPUs, where
 memory bandwidth, not shading, is usually the bottleneck. Two
-optimizations came out of profiling on a Galaxy A17 (Mali-G68,
+optimizations came out of profiling on a Galaxy A17 (Mali-G57 MC2,
 2340x1080), where a simple 3D maze scene went from ~100 to ~200 FPS:
 
 - **Direct swapchain (mandatory)**: the screen renders straight
@@ -376,7 +376,7 @@ Backend details:
 | Windows | Vulkan (D3D12 fallback) | CI |
 | macOS | Metal | CI |
 | Android (arm64) | Vulkan | example APK built (3.3 MB, full library included); on-device test pending |
-| Web (Emscripten/wasm) | WebGPU (WGSL) | tech demo + representative examples build; see [WEB.md](WEB.md) |
+| Web (Emscripten/wasm) | WebGPU (WGSL) | all examples on [GitHub Pages](https://vaguinerg.github.io/rayndl/); see [WEB.md](WEB.md) |
 
 SDL is pinned to preview-3.5.2 (beta preview of 3.6, carries the
 SDL_GPU WebGPU backend) on desktop and web; Android stays on
@@ -777,8 +777,10 @@ done
 ```
 
 Without a GPU the visual parts print `SKIP` instead of pretending they
-tested. CI (`.github/workflows/ci.yml`) builds examples and tests on
-Linux, Windows and macOS, and produces the APK in the Android job.
+tested. CI (`.github/workflows/ci.yml`) builds examples on Linux,
+Windows and macOS, and produces the APKs in the Android job. The
+web examples are built and deployed to GitHub Pages by
+`.github/workflows/pages.yml` (see WEB.md).
 
 ## Known limitations
 

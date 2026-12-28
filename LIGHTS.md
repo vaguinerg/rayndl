@@ -20,7 +20,7 @@ specular term, with the material diffuse texture respected.
 No PBR, no normal maps, no deferred pass. It does not try to
 be a full lighting system; it is the simple version that works
 correctly on a phone (developed and verified on a Galaxy A17,
-Mali-G68, Android Vulkan).
+Mali-G57 MC2, Android Vulkan).
 
 ## Quick start
 

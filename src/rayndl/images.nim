@@ -2252,7 +2252,8 @@ proc ImageDraw*(dst: var Image, src: Image, srcRec, dstRec: Rectangle,
 # ------------------------------------------------------------ text
 # With a real Font (GPU atlas) glyphs are sampled from the atlas
 # downloaded once and cached. Without a window/font (pure CPU use)
-# a built-in 3x5 bitmap font is used, mirroring text.nim's fallback.
+# a built-in 3x5 bitmap font is used (the only bitmap font left;
+# the default font is the embedded Rayndl Default Sans).
 const Glyph3x5: array[char, string] = block:
   var t: array[char, string]
   for c in char.low .. char.high: t[c] = "000000000000000"

@@ -66,7 +66,7 @@
 ## on a phone). Each shadow light costs one extra draw of
 ## the body, so shadow count is the main cost knob.
 ##
-## Android first — SwiftShader (desktop) vs Mali-G68 (Galaxy
+## Android first — SwiftShader (desktop) vs Mali-G57 MC2 (Galaxy
 ## A17) differences this module is built around:
 ##
 ## - Precision, selective: SwiftShader always computes fp32,

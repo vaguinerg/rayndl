@@ -72,7 +72,7 @@ const SceneTech = [
 # 3136 buildings, 96 creatures, 6000 2D
 # elements, MSAA 4x, all on frame one) reset the Android GUI
 # on a Galaxy A17, likely GPU memory/watchdog. Ceilings are
-# sized for that class of device (Mali-G68, shared memory).
+# sized for that class of device (Mali-G57 MC2, shared memory).
 const MaxCounts = [15000, 5000, 5000, 250, 4000, 150, 2000]
   # trees, smoke, buildings, creatures, 2D, spheres, lit objects
 const RampStartFraction = 0.08'f32 # start at 8% of the ceiling
