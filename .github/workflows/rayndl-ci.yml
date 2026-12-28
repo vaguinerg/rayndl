@@ -2,8 +2,12 @@ name: CI
 
 # CI verifies compilation only: GitHub runners have no Vulkan GPU,
 # so SDL_GPU programs cannot run there. Tests are compiled, not run.
-# SDL is pinned to release-3.4.22: unpinned main broke the Android
-# build (its Java sources now require API 35; we compile against 34).
+# SDL is pinned to preview-3.5.2 (beta preview of 3.6) on desktop
+# and web: it carries the SDL_GPU WebGPU backend + WGSL. Android
+# stays on release-3.4.22 for now: 3.5.2's Android project targets
+# compileSdk 36 and we compile against SDK 34. macOS uses Homebrew
+# SDL (unpinned). Web is WebGPU only: SDL_OPENGL/SDL_OPENGLES/
+# SDL_RENDER are OFF in the web SDL build, so no WebGL path exists.
 # Each desktop job uploads a zip of the compiled examples grouped
 # by category, with that category's raylib resources/ next to the
 # executables and a copy of the SDL3 shared library in every
@@ -36,7 +40,7 @@ jobs:
             libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev \
             libwayland-dev libxkbcommon-dev libegl1-mesa-dev \
             libgl1-mesa-dev libvulkan-dev libasound2-dev libpulse-dev
-          git clone --depth 1 --branch release-3.4.22 \
+          git clone --depth 1 --branch preview-3.5.2 \
             https://github.com/libsdl-org/SDL SDL3
           cmake -S SDL3 -B SDL3/build -DCMAKE_BUILD_TYPE=Release \
             -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TESTS=OFF \
@@ -90,7 +94,7 @@ jobs:
       - name: Build SDL3 (MinGW)
         shell: bash
         run: |
-          git clone --depth 1 --branch release-3.4.22 \
+          git clone --depth 1 --branch preview-3.5.2 \
             https://github.com/libsdl-org/SDL SDL3
           cmake -S SDL3 -B SDL3/build -G "MinGW Makefiles" \
             -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=ON -DSDL_STATIC=OFF \
@@ -203,3 +207,40 @@ jobs:
         with:
           name: rayndl-examples-android
           path: rayndl-examples-android.zip
+
+  web:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: rayndl
+      - name: Clone nim-lang/sdl3 bindings (sibling of the repo)
+        run: git clone --depth 1 https://github.com/nim-lang/sdl3 nim-sdl3
+      - uses: jiro4989/setup-nim-action@v2
+        with:
+          nim-version: '2.2.14'
+      - name: Fetch raylib example resources
+        working-directory: rayndl
+        run: bash tools/fetch_example_resources.sh
+      - name: Build web examples (WebGPU, compile-only)
+        working-directory: rayndl
+        env:
+          RAYNDL_WEB_HOME: ${{ github.workspace }}/rayndl-web-cache
+        run: |
+          bash tools/build_web.sh examples/others/tech_demo.nim build/web
+          bash tools/build_web.sh examples/basic_window.nim build/web
+          bash tools/build_web.sh examples/basic_shapes.nim build/web
+          bash tools/build_web.sh examples/basic_3d.nim build/web
+          bash tools/build_web.sh examples/lights/lights_example.nim build/web
+          bash tools/build_web.sh examples/audio_sound.nim build/web
+          bash tools/build_web.sh examples/shaders_basic.nim build/web
+      - name: Package web examples zip
+        run: |
+          mkdir -p dist
+          cp rayndl/build/web/*.html rayndl/build/web/*.js              rayndl/build/web/*.wasm dist/ 2>/dev/null || true
+          cp rayndl/build/web/*.data dist/ 2>/dev/null || true
+          (cd dist && zip -r ../rayndl-examples-web.zip .)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rayndl-examples-web
+          path: rayndl-examples-web.zip
