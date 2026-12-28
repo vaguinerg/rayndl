@@ -105,6 +105,12 @@ jobs:
         working-directory: rayndl
         shell: bash
         run: bash tools/fetch_example_resources.sh
+      - name: Verbose preflight build (basic_window)
+        working-directory: rayndl
+        shell: bash
+        run: |
+          nim c -d:release --nimcache:build/nimcache-examples \
+            -o:build/basic_window.exe examples/basic_window.nim
       - name: Build all examples and tests
         working-directory: rayndl
         shell: bash
