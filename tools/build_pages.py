@@ -147,6 +147,10 @@ def build_one(job):
     cat, name, src, outdir = job
     start = time.time()
     env = dict(os.environ)
+    # emcc.py imports its own `tools` package; keep this repo's
+    # tools/ and any caller PYTHONPATH from shadowing it.
+    env["PYTHONSAFEPATH"] = "1"
+    env.pop("PYTHONPATH", None)
     env["RAYNDL_WEB_SIZE_OPT"] = "1"
     tmp = None
     refs = referenced_resources(src)
@@ -292,26 +296,39 @@ def main():
     todo = [(c, n, s) for c, n, s in examples
             if n not in EXCLUDED
             and (args.only is None or n in args.only)]
-    print(f"{len(examples)} examples, {len(EXCLUDED)} excluded, "
+    excluded = sum(1 for _, n, _ in examples if n in EXCLUDED)
+    print(f"{len(examples)} examples, {excluded} excluded, "
           f"building {len(todo)} with {args.jobs} workers")
 
     for i in range(args.jobs):
         _slots.put(i)
     built, failed = set(), []
     start = time.time()
+
+    def record(result):
+        cat, name, ok, secs, log = result
+        print(f"{'OK  ' if ok else 'FAIL'} {cat}/{name} "
+              f"({secs:.0f}s)", flush=True)
+        if ok:
+            built.add((cat, name))
+        else:
+            failed.append((cat, name, log))
+
+    # Warm up serially: the first build installs emsdk + SDL into
+    # the shared cache. Parallel workers racing that install see a
+    # half-extracted emcc and die with ImportError in emscripten's
+    # tools package (build_web.sh also flocks the setup).
+    total_todo = len(todo)
+    if todo:
+        cat, name, src = todo[0]
+        record(build_one((cat, name, src, out / cat)))
+        todo = todo[1:]
     with concurrent.futures.ThreadPoolExecutor(
             max_workers=args.jobs) as pool:
         futures = [pool.submit(build_one, (cat, name, src, out / cat))
                    for cat, name, src in todo]
         for fut in concurrent.futures.as_completed(futures):
-            if True:
-                cat, name, ok, secs, log = fut.result()
-                print(f"{'OK  ' if ok else 'FAIL'} {cat}/{name} "
-                      f"({secs:.0f}s)", flush=True)
-                if ok:
-                    built.add((cat, name))
-                else:
-                    failed.append((cat, name, log))
+            record(fut.result())
     # nimcaches are build state, not site content
     for cache in out.glob("nimcache-*"):
         shutil.rmtree(cache, ignore_errors=True)
@@ -327,7 +344,7 @@ def main():
 
     write_index(out, examples, built, failed)
     size = sum(p.stat().st_size for p in out.rglob("*") if p.is_file())
-    print(f"built {len(built)}/{len(todo)} in "
+    print(f"built {len(built)}/{total_todo} in "
           f"{time.time() - start:.0f}s; site {size / 1e6:.0f} MB "
           f"in {out}")
     if failed:

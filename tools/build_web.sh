@@ -23,6 +23,11 @@
 # program build is a normal Nim compile. See WEB.md.
 set -euo pipefail
 
+# emcc is a Python program with its own `tools` package; never let
+# this repo's tools/ (or any caller PYTHONPATH/cwd) shadow it.
+export PYTHONSAFEPATH=1
+unset PYTHONPATH
+
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SRC="${1:-examples/others/tech_demo.nim}"
 OUT="${2:-build/web}"
@@ -30,6 +35,14 @@ SDL_TAG="preview-3.5.2"
 WEB_HOME="${RAYNDL_WEB_HOME:-$HOME/.cache/rayndl-web}"
 NIM="${NIM:-nim}"
 mkdir -p "$WEB_HOME" "$OUT"
+# Serialize the one-time emsdk/SDL setup: parallel callers (the
+# Pages build runs 4 workers) must not clone/install into the same
+# cache at once — a worker that sees a half-extracted emcc runs it
+# and dies with ImportError inside emscripten's tools package.
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"$WEB_HOME/.setup.lock"
+  flock 9
+fi
 OUT="$(cd "$OUT" && pwd)"
 case "$SRC" in
   /*) ;;
@@ -75,6 +88,12 @@ if [ ! -f "$SDL_BUILD/libSDL3.a" ]; then
   cmake --build "$SDL_BUILD" -j"$(nproc 2>/dev/null || echo 4)"
 fi
 echo "libSDL3.a: $SDL_BUILD/libSDL3.a ($(du -h "$SDL_BUILD/libSDL3.a" | cut -f1))"
+# Toolchain ready: release the setup lock so parallel program
+# builds proceed concurrently.
+if command -v flock >/dev/null 2>&1; then
+  flock -u 9
+  exec 9>&-
+fi
 
 # ------------------------------------------------------------ resources
 PRELOAD=()
