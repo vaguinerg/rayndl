@@ -40,11 +40,6 @@ for f in examples/*.nim examples/*/*.nim; do
         echo "OK   $f"
     else
         echo "FAIL $f (see ${outdir#"$ROOT"/}/$name.log)"
-        if [ "$fail" -eq 0 ]; then
-            echo "----- first failure log: $f -----"
-            tail -n 100 "$outdir/$name.log"
-            echo "----- end first failure log -----"
-        fi
         fail=$((fail + 1))
     fi
 done
