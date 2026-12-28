@@ -651,7 +651,10 @@ proc GetFontDefault*(): Font =
   for cp in [8211, 8212, 8216, 8217, 8220, 8221, 8226, 8230,
              8364, 8592, 8593, 8594, 8595, 8722]:
     cps.add cp
-  defaultFont = loadFontFromData(embeddedDefaultFont, 32, cps)
+  var fontData = newString(embeddedDefaultFont.len)
+  copyMem(addr fontData[0], unsafeAddr embeddedDefaultFont[0],
+          embeddedDefaultFont.len)
+  defaultFont = loadFontFromData(fontData, 32, cps)
   logMsg("default font: embedded Rayndl Default Sans")
   defaultFont.internalIsDefault = true
   defaultFontLoaded = true

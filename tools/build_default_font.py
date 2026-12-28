@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
-"""Regenerate src/rayndl/defaultfontdata.nim (embedded web font).
+"""Regenerate src/rayndl/defaultfontdata.nim (embedded default font).
 
 Subsets Liberation Sans Regular to Latin coverage, renames it
 "Rayndl Default Sans" (the SIL OFL 1.1 reserved font name
 "Liberation" must not be used by a modified version), and stores
-the TTF as escaped bytes so the repository stays text-only. Only
-the Emscripten build references it; desktop/Android do not carry
-the font. License text: LICENSES/OFL-1.1.txt.
+the TTF as a byte array so the repository stays text-only. This
+is the default font on every platform. License text:
+LICENSES/OFL-1.1.txt.
+
+The array form matters: a const string built from hundreds of
+concatenated chunks makes the Nim compiler recurse deep enough
+to overflow the 1 MB main-thread stack on Windows, breaking
+every build there. A flat array literal compiles fine.
 
 Usage: tools/build_default_font.py [path-to-LiberationSans-Regular.ttf]
 Requires fonttools (pip install fonttools).
@@ -45,20 +50,21 @@ with tempfile.TemporaryDirectory() as tmp:
     font.save(renamed)
     data = renamed.read_bytes()
 
-chunks = [data[i:i + 48] for i in range(0, len(data), 48)]
-lines = ['  "' + "".join("\\x%02x" % b for b in c) + '"'
-         for c in chunks]
-body = " &\n".join(lines)
+lines = []
+for i in range(0, len(data), 16):
+    lines.append("  " + ", ".join(str(b) for b in data[i:i + 16]))
+body = ",\n".join(lines)
 out = f'''## Embedded default font for every platform: a Latin subset of
 ## Liberation Sans Regular, renamed "Rayndl Default Sans" as the
 ## SIL Open Font License 1.1 requires for modified versions (the
 ## reserved font name "Liberation" is not used). Copyright and
 ## license: see LICENSES/OFL-1.1.txt. Regenerate with
-## tools/build_default_font.py. Stored as escaped bytes so the
-## repository stays text-only.
+## tools/build_default_font.py. Stored as a byte array so the
+## repository stays text-only; a concatenated const string would
+## overflow the Nim compiler's stack on Windows (see the script).
 
-const embeddedDefaultFont* =
-{body}
+const embeddedDefaultFont*: array[{len(data)}, uint8] = [
+{body}]
 '''
 target = ROOT / "src/rayndl/defaultfontdata.nim"
 target.write_text(out)
