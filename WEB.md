@@ -124,45 +124,44 @@ console first when something does not draw. Headless/software
 WebGPU (SwiftShader) is useful for smoke tests but is not proof of
 real-GPU behavior.
 
-## Examples on web (GitHub Pages)
+## Tech demo on web (GitHub Pages)
 
-Every example is compiled for the web and published to
-[GitHub Pages](https://vaguinerg.github.io/rayndl/) with an index
-grouped by category. Build the same site locally with:
+Only the tech demo is published to
+[GitHub Pages](https://vaguinerg.github.io/rayndl/), served
+directly at the site root. Build the same site locally with:
 
 ```sh
-tools/fetch_example_resources.sh
-python3 tools/build_pages.py build/pages --jobs 4
+RAYNDL_WEB_PRELOAD=0 tools/build_web.sh examples/others/tech_demo.nim build/web
+mkdir -p build/pages
+cp build/web/tech_demo.html build/pages/index.html
+cp build/web/tech_demo.js build/web/tech_demo.wasm build/pages/
 python3 -m http.server -d build/pages 8000
 # open http://localhost:8000/ in a WebGPU browser
 ```
 
-`tools/build_pages.py` builds each example through
-`tools/build_web.sh`, preloading only the resource files that
-example actually references (parsed from its source, `glsl%i`
-expanded to the 100/330 variants, `.fnt` page images followed),
-so the site fits the 1 GB Pages limit instead of duplicating
-whole category `resources/` folders per example, and examples
-are size-optimized (`-Oz`) for the site. Three examples are
-listed in the index but not built, with the reason shown:
-`core_loading_thread` (real OS thread; web builds are
-single-threaded), `rlgl_compute_shader` (GLSL compute; web
-compute needs WGSL) and `gpu_particles_showcase` (embedded
-SPIR-V compute, which WebGPU cannot run). A build failure of any other example fails the
-site build. Examples depending on desktop-only behavior at
-runtime (drag-and-drop files, clipboard, VR) still compile;
-those features simply do nothing useful in a browser tab.
+The tech demo is fully procedural, so the site is just
+`index.html` + `tech_demo.js` + `tech_demo.wasm` (plus
+licenses), with no preloaded assets and no `.data` file. Any
+other program builds the same way with `tools/build_web.sh`;
+examples depending on desktop-only behavior at runtime
+(drag-and-drop files, clipboard, VR) still compile, but those
+features do nothing useful in a browser tab, and a few cannot
+build for web at all: `core_loading_thread` (real OS thread;
+web builds are single-threaded), `rlgl_compute_shader` (GLSL
+compute; web compute needs WGSL) and `gpu_particles_showcase`
+(embedded SPIR-V compute, which WebGPU cannot run).
 
 ## CI
 
 Web lives in its own workflow, `.github/workflows/pages.yml`
-(push to main + manual dispatch): it builds the site and deploys
-it straight to GitHub Pages (`configure-pages` /
-`upload-pages-artifact` / `deploy-pages`), with no CI artifact
-of the examples kept. `.github/workflows/ci.yml` covers only
-the native platforms. Runners have no WebGPU GPU, so the Pages
-workflow compiles but does not run the examples. It requires
-Settings -> Pages -> Source = GitHub Actions.
+(push to main + manual dispatch): it builds the tech demo
+serially with `tools/build_web.sh` and deploys it straight to
+GitHub Pages (`configure-pages` / `upload-pages-artifact` /
+`deploy-pages`), with no CI artifact kept.
+`.github/workflows/ci.yml` covers only the native platforms.
+Runners have no WebGPU GPU, so the Pages workflow compiles but
+does not run the demo. It requires Settings -> Pages ->
+Source = GitHub Actions.
 
 ## Troubleshooting
 

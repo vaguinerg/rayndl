@@ -35,10 +35,10 @@ SDL_TAG="preview-3.5.2"
 WEB_HOME="${RAYNDL_WEB_HOME:-$HOME/.cache/rayndl-web}"
 NIM="${NIM:-nim}"
 mkdir -p "$WEB_HOME" "$OUT"
-# Serialize the one-time emsdk/SDL setup: parallel callers (the
-# Pages build runs 4 workers) must not clone/install into the same
-# cache at once — a worker that sees a half-extracted emcc runs it
-# and dies with ImportError inside emscripten's tools package.
+# Serialize the one-time emsdk/SDL setup: concurrent callers must
+# not clone/install into the same cache at once — a caller that
+# sees a half-extracted emcc runs it and dies with ImportError
+# inside emscripten's tools package.
 if command -v flock >/dev/null 2>&1; then
   exec 9>"$WEB_HOME/.setup.lock"
   flock 9
@@ -88,8 +88,7 @@ if [ ! -f "$SDL_BUILD/libSDL3.a" ]; then
   cmake --build "$SDL_BUILD" -j"$(nproc 2>/dev/null || echo 4)"
 fi
 echo "libSDL3.a: $SDL_BUILD/libSDL3.a ($(du -h "$SDL_BUILD/libSDL3.a" | cut -f1))"
-# Toolchain ready: release the setup lock so parallel program
-# builds proceed concurrently.
+# Toolchain ready: release the setup lock.
 if command -v flock >/dev/null 2>&1; then
   flock -u 9
   exec 9>&-
@@ -101,8 +100,7 @@ RES_DIR="$(dirname "$SRC")/resources"
 # RAYNDL_WEB_PRELOAD=0 skips the category resources (procedural
 # programs like the tech demo ship no .data file then).
 # RAYNDL_WEB_RESOURCES_DIR overrides the preloaded directory
-# (tools/build_pages.py passes a per-example subset so the Pages
-# site does not duplicate whole category resources/ folders).
+# (e.g. a subset of a category's resources/ for a smaller .data).
 if [ -n "${RAYNDL_WEB_RESOURCES_DIR:-}" ]; then
   PRELOAD=(--preload-file "$RAYNDL_WEB_RESOURCES_DIR@${RAYNDL_WEB_RESOURCES_DST:-resources}")
   echo "Preloading assets: $RAYNDL_WEB_RESOURCES_DIR -> ${RAYNDL_WEB_RESOURCES_DST:-resources}"
@@ -115,8 +113,7 @@ fi
 # Asyncify is mandatory for SDL's WebGPU backend. ALLOW_MEMORY_GROWTH
 # because games allocate; MAXIMUM_MEMORY caps the reservation.
 # RAYNDL_WEB_SIZE_OPT=1 trades some speed for roughly half the
-# wasm/js size (the Pages site builds 173 examples into a 1 GB
-# limit; a single game build should keep the default speed flags).
+# wasm/js size; the default keeps the speed flags.
 SIZE_FLAGS=()
 if [ "${RAYNDL_WEB_SIZE_OPT:-0}" = "1" ]; then
   SIZE_FLAGS=(--opt:size --passC:-Oz --passL:-Oz)

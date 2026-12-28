@@ -376,7 +376,7 @@ Backend details:
 | Windows | Vulkan (D3D12 fallback) | CI |
 | macOS | Metal | CI |
 | Android (arm64) | Vulkan | example APK built (3.3 MB, full library included); on-device test pending |
-| Web (Emscripten/wasm) | WebGPU (WGSL) | all examples on [GitHub Pages](https://vaguinerg.github.io/rayndl/); see [WEB.md](WEB.md) |
+| Web (Emscripten/wasm) | WebGPU (WGSL) | tech demo on [GitHub Pages](https://vaguinerg.github.io/rayndl/); see [WEB.md](WEB.md) |
 
 SDL is pinned to preview-3.5.2 (beta preview of 3.6, carries the
 SDL_GPU WebGPU backend) on desktop and web; Android stays on
@@ -779,7 +779,7 @@ done
 Without a GPU the visual parts print `SKIP` instead of pretending they
 tested. CI (`.github/workflows/ci.yml`) builds examples on Linux,
 Windows and macOS, and produces the APKs in the Android job. The
-web examples are built and deployed to GitHub Pages by
+web tech demo is built and deployed to GitHub Pages by
 `.github/workflows/pages.yml` (see WEB.md).
 
 ## Known limitations
