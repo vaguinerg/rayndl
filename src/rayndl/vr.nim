@@ -190,7 +190,10 @@ proc ensureDistortionShader(): bool =
     return true
   let formats = supportedShaderFormats()
   var frag: pointer
-  if (formats and (1'u32 shl 1)) != 0:
+  if (formats and (1'u32 shl 6)) != 0:
+    frag = createGpuShader(vrWgsl.toOpenArrayByte(0, vrWgsl.len - 1),
+                           1'u32 shl 6, true, 1, 1)
+  elif (formats and (1'u32 shl 1)) != 0:
     frag = createGpuShader(
       vrSpirv.toOpenArrayByte(0, vrSpirv.len - 1),
       1'u32 shl 1, true, 1, 1)

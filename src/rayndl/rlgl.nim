@@ -157,7 +157,7 @@ import std/[math, os, sequtils, strutils, tables]
 # Android there is no glslc/dxc to run (and osproc's posix_spawn is
 # unavailable in bionic before API 28), so compilation reports
 # "compiler not found" and callers fall back to embedded shaders.
-when defined(android):
+when defined(android) or defined(emscripten):
   proc runCompiler(cmd: string): tuple[output: string, exitCode: int] =
     ("", 1)
 else:
@@ -590,8 +590,12 @@ type
     samplerTexIds: Table[int, uint32] ## sampler slot -> texture id
 
 var samplerCache = initTable[string, pointer]()
-proc releaseSamplerPtr(device: GPUDevice, sampler: pointer)
-  {.importc: "SDL_ReleaseGPUSampler", cdecl, dynlib: LibName.}
+when defined(emscripten):
+  proc releaseSamplerPtr(device: GPUDevice, sampler: pointer)
+    {.importc: "SDL_ReleaseGPUSampler", cdecl.}
+else:
+  proc releaseSamplerPtr(device: GPUDevice, sampler: pointer)
+    {.importc: "SDL_ReleaseGPUSampler", cdecl, dynlib: LibName.}
 
 var
   textures = initTable[uint32, TexEntry]()
@@ -1820,9 +1824,14 @@ proc rlGetPixelFormatName*(format: uint32): string =
 # filters, which backend.samplerFor (single wrap/filter) cannot
 # express. The bindings type GPUSampler as an object; declare the
 # pointer versions, as backend.nim does.
-proc createSamplerPtr(device: GPUDevice,
+when defined(emscripten):
+  proc createSamplerPtr(device: GPUDevice,
                       info: ptr GPUSamplerCreateInfo): pointer
-  {.importc: "SDL_CreateGPUSampler", cdecl, dynlib: LibName.}
+    {.importc: "SDL_CreateGPUSampler", cdecl.}
+else:
+  proc createSamplerPtr(device: GPUDevice,
+                      info: ptr GPUSamplerCreateInfo): pointer
+    {.importc: "SDL_CreateGPUSampler", cdecl, dynlib: LibName.}
 var anisoProbed = false
 var anisoSupported = false
 
@@ -3674,6 +3683,7 @@ const
   FmtSpirv = 1'u32 shl 1
   FmtDxil = 1'u32 shl 3
   FmtMsl = 1'u32 shl 4
+  FmtWgsl = 1'u32 shl 6
 
 proc findGlslc(): string =
   let env = getEnv("RAYNDL_GLSLC")
@@ -4169,11 +4179,36 @@ proc rlLoadComputeShaderProgram*(shaderId: uint32): uint32 =
     for slot in 0 ..< prog.numRwTex:
       prog.bindings.add ComputeBinding(glBinding: slot,
         category: CatRwTex, slot: slot)
+  elif code.contains("@compute") or code.contains("@workgroup_size"):
+    # WGSL compute source (WebGPU). Thread count from
+    # @workgroup_size(x, y, z); storage counts from declarations.
+    format = FmtWgsl
+    let ws = code.find("@workgroup_size")
+    if ws >= 0:
+      let open = code.find('(', ws)
+      let close = code.find(')', ws)
+      if open >= 0 and close > open:
+        let nums = code[open + 1 ..< close].split(',')
+        for axis in 0 ..< min(nums.len, 3):
+          try: threadcount[axis] = max(parseInt(nums[axis].strip()), 1)
+          except ValueError: discard
+    prog.numRwBuf = code.count("var<storage, read_write>")
+    prog.numRoBuf = code.count("var<storage, read>")
+    prog.numRwTex = code.count("texture_storage_2d")
+    for slot in 0 ..< prog.numRwBuf:
+      prog.bindings.add ComputeBinding(glBinding: slot,
+        category: CatRwBuf, slot: slot)
+    for slot in 0 ..< prog.numRoBuf:
+      prog.bindings.add ComputeBinding(glBinding: slot,
+        category: CatRoBuf, slot: slot)
+    for slot in 0 ..< prog.numRwTex:
+      prog.bindings.add ComputeBinding(glBinding: slot,
+        category: CatRwTex, slot: slot)
   else:
     # GLSL compute source.
     if (formats and FmtSpirv) == 0:
       logMsg("rlgl: GLSL compute needs a SPIR-V device; on Metal " &
-             "ship MSL compute code instead")
+             "ship MSL compute code, on WebGPU ship WGSL compute")
       return 0
     let glsl450 = transformGlslCompute(code, prog, threadcount)
     if glsl450.len == 0: return 0

@@ -495,30 +495,39 @@ proc InitLights*(shadowMapSize: int = 1024) =
   ## shadow light (default 1024; the atlas is 2x that).
   if ready: return
   shadowSize = clamp(shadowMapSize, 128, 4096)
-  # Same shaders, two embedded forms: precompiled SPIR-V for
-  # Vulkan (Android/Linux/Windows) and MSL source for Metal
-  # (macOS, compiled by SDL at runtime). Picked by the actual
+  # Same shaders, three embedded forms: precompiled SPIR-V for
+  # Vulkan (Android/Linux/Windows), MSL source for Metal (macOS)
+  # and WGSL source for WebGPU (web). Picked by the actual
   # SDL_GPU driver; everything after this point is shared.
-  let metal = GetGPUDriverName() == "metal"
+  let driver = GetGPUDriverName()
+  let metal = driver == "metal"
+  let webgpu = driver == "webgpu"
   litShader = LoadShaderFromMemory(
-    if metal: lightsLitVertMsl else: lightsLitVertSpirv,
-    if metal: lightsLitFragMsl else: lightsLitFragSpirv)
+    if webgpu: lightsLitVertWgsl
+    elif metal: lightsLitVertMsl else: lightsLitVertSpirv,
+    if webgpu: lightsLitFragWgsl
+    elif metal: lightsLitFragMsl else: lightsLitFragSpirv)
   depthShader = LoadShaderFromMemory(
-    if metal: lightsDepthVertMsl else: lightsDepthVertSpirv,
-    if metal: lightsDepthFragMsl else: lightsDepthFragSpirv)
+    if webgpu: lightsDepthVertWgsl
+    elif metal: lightsDepthVertMsl else: lightsDepthVertSpirv,
+    if webgpu: lightsDepthFragWgsl
+    elif metal: lightsDepthFragMsl else: lightsDepthFragSpirv)
   if not IsShaderValid(litShader) or not IsShaderValid(depthShader):
     TraceLog(LOG_WARNING,
-      "InitLights: embedded " & (if metal: "MSL" else: "SPIR-V") &
+      "InitLights: embedded " &
+      (if webgpu: "WGSL" elif metal: "MSL" else: "SPIR-V") &
       " did not load; DrawWithLights will draw unlit")
     return
   # Instanced variants so DrawMeshInstanced also stays on the GPU.
   discard attachStaticVertexShaderVariant(
     litShader,
-    if metal: lightsLitInstancedVertMsl
+    if webgpu: lightsLitInstancedVertWgsl
+    elif metal: lightsLitInstancedVertMsl
     else: lightsLitInstancedVertSpirv, instanced = true)
   discard attachStaticVertexShaderVariant(
     depthShader,
-    if metal: lightsDepthInstancedVertMsl
+    if webgpu: lightsDepthInstancedVertWgsl
+    elif metal: lightsDepthInstancedVertMsl
     else: lightsDepthInstancedVertSpirv, instanced = true)
   atlasSlotSize = shadowSize
   atlasCells = 2

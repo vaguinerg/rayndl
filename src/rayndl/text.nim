@@ -24,6 +24,8 @@
 ## TrueType path; BMFont and sprite fonts carry their own metrics.
 
 import std/[algorithm, hashes, math, os, sequtils, strutils, tables]
+when defined(emscripten):
+  import ./defaultfontdata
 import ./types
 import sdl3 except Color, GamepadButton, GamepadAxis, Texture, BlendMode, PixelFormat
 import ./backend
@@ -847,6 +849,22 @@ proc GetFontDefault*(): Font =
         logMsg("default font: " & path)
     except IOError:
       discard
+  when defined(emscripten):
+    # No system fonts in the browser sandbox: use the embedded
+    # Latin subset (see defaultfontdata.nim) instead of the 8x8
+    # bitmap. Atlas covers printable ASCII, Latin-1 supplement and
+    # common punctuation so accented text renders by default.
+    if defaultFont.glyphCount == 0:
+      var cps: seq[int]
+      for cp in 32 .. 126: cps.add cp
+      for cp in 160 .. 255: cps.add cp
+      for cp in [8211, 8212, 8216, 8217, 8220, 8221, 8226, 8230,
+                 8364, 8592, 8593, 8594, 8595, 8722]:
+        cps.add cp
+      defaultFont = loadFontFromData(embeddedDefaultFont, 32, cps)
+      if defaultFont.glyphCount > 0:
+        logMsg("default font: embedded Rayndl Default Sans " &
+               "(web, no system fonts)")
   if defaultFont.glyphCount == 0:
     logMsg("default font: no system font found, using 8x8 bitmap")
     defaultFont = loadBitmapFallbackFont()

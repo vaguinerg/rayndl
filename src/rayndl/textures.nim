@@ -51,9 +51,14 @@ var anisotropyProbed = false
 var anisotropySupported = false
 # The bindings type GPUSampler as an object; declare the pointer
 # version, as backend.nim does.
-proc createSamplerPtr(device: GPUDevice,
+when defined(emscripten):
+  proc createSamplerPtr(device: GPUDevice,
                       info: ptr GPUSamplerCreateInfo): pointer
-  {.importc: "SDL_CreateGPUSampler", cdecl, dynlib: LibName.}
+    {.importc: "SDL_CreateGPUSampler", cdecl.}
+else:
+  proc createSamplerPtr(device: GPUDevice,
+                      info: ptr GPUSamplerCreateInfo): pointer
+    {.importc: "SDL_CreateGPUSampler", cdecl, dynlib: LibName.}
 var samplerCache: seq[tuple[filter, wrap: int, sampler: pointer]]
 proc effectiveSampler(filter, wrap: int): pointer =
   ## Sampler for a raylib filter/wrap pair, cached. Two things

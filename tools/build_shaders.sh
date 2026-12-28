@@ -3,6 +3,8 @@
 #   SPIR-V: glslc (NDK or PATH)   -> Vulkan (Linux/Android/Windows)
 #   DXIL:   dxc   (PATH or $DXC)  -> D3D12 (Windows, fallback)
 #   MSL:    .metal source embedded as a string (SDL compiles it at runtime)
+#   WGSL:   .wgsl source embedded as a string (WebGPU; SDL compiles
+#           it at runtime, entrypoint "main")
 # Without dxc, DXIL blobs are empty and Windows uses Vulkan (forced driver).
 # Blobs are embedded as escaped string literals, not byte arrays:
 # large const byte arrays corrupt on Android, escaped strings do not.
@@ -38,7 +40,8 @@ echo "glslc: $GLSLC"
 "$GLSLC" -fshader-stage=frag shaders/rayndl_quad.frag  -o build/shaders/quad_frag.spv
 
 # Resolve the static template's #ifdef INSTANCED / #ifdef SKINNED
-# blocks for MSL (embedded per variant) and HLSL (fed to dxc).
+# blocks for MSL and WGSL (embedded per variant) and HLSL (fed
+# to dxc).
 python3 - <<'PYEOF'
 def resolve(src, defines):
     out, stack = [], []
@@ -64,7 +67,8 @@ variants = [("static", set()), ("static_instanced", {"INSTANCED"}),
             ("static_skinned", {"SKINNED"}),
             ("static_instanced_skinned", {"INSTANCED", "SKINNED"})]
 for ext, src_path in [("metal", "shaders/rayndl_static_vert.metal"),
-                      ("hlsl", "shaders/rayndl_static_vert.hlsl")]:
+                      ("hlsl", "shaders/rayndl_static_vert.hlsl"),
+                      ("wgsl", "shaders/rayndl_static_vert.wgsl")]:
     src = open(src_path).read()
     for name, defines in variants:
         with open("build/shaders/%s_vert.%s" % (name, ext), "w") as f:
@@ -107,7 +111,8 @@ def emit_escaped(name, path, out):
     out.write("const %s*: string =\n    %s\n\n"
               % (name, " &\n    ".join(parts)))
 
-def emit_msl(name, path, out):
+def emit_source(name, path, out):
+    # MSL/WGSL source embedded verbatim as a triple-quoted string.
     src = open(path).read()
     assert '"""' not in src
     out.write('const %s* = """%s"""\n\n' % (name, src))
@@ -162,7 +167,24 @@ with open("src/rayndl/shaders.nim", "w") as out:
                     ("slimVertMsl", "shaders/rayndl_slim_vert.metal"),
                     ("quadVertMsl", "shaders/rayndl_quad_vert.metal"),
                     ("quadFragMsl", "shaders/rayndl_quad_frag.metal")]:
-        emit_msl(name, f, out)
+        emit_source(name, f, out)
+    for name, f in [("vertWgsl", "shaders/rayndl_vert.wgsl"),
+                    ("staticVertWgsl",
+                     "build/shaders/static_vert.wgsl"),
+                    ("staticInstancedVertWgsl",
+                     "build/shaders/static_instanced_vert.wgsl"),
+                    ("staticSkinnedVertWgsl",
+                     "build/shaders/static_skinned_vert.wgsl"),
+                    ("staticInstancedSkinnedVertWgsl",
+                     "build/shaders/static_instanced_skinned_vert.wgsl"),
+                    ("colorWgsl", "shaders/rayndl_color.wgsl"),
+                    ("texWgsl", "shaders/rayndl_tex.wgsl"),
+                    ("alphaWgsl", "shaders/rayndl_alpha.wgsl"),
+                    ("vrWgsl", "shaders/rayndl_vr.wgsl"),
+                    ("slimVertWgsl", "shaders/rayndl_slim_vert.wgsl"),
+                    ("quadVertWgsl", "shaders/rayndl_quad_vert.wgsl"),
+                    ("quadFragWgsl", "shaders/rayndl_quad_frag.wgsl")]:
+        emit_source(name, f, out)
 print("src/rayndl/shaders.nim ok")
 PYEOF
 ls -lh build/shaders/ src/rayndl/shaders.nim

@@ -26,6 +26,24 @@
 ##   `[[texture(N)]]`/`[[sampler(N)]]`, uniforms one
 ##   `constant Uniforms &u [[buffer(0)]]` struct (fields are found by
 ##   GetShaderLocation). Entrypoint `main0` (or `main` if present).
+## - WGSL source (`.wgsl`, or `@vertex`/`@fragment`/`@group` +
+##   `@binding` markers): WebGPU. Entrypoint `main`, following the
+##   SDL_GPU binding convention: vertex samplers/storage in
+##   `@group(0)`, vertex uniforms in `@group(1)`, fragment
+##   samplers/storage in `@group(2)`, fragment uniforms in
+##   `@group(3)`. Within the sampler group, sampled textures and
+##   their associated samplers interleave in slot order (texture
+##   slot N at binding 2N, its sampler at binding 2N+1), storage
+##   buffers follow at consecutive bindings, and the uniform block
+##   is `@binding(0)` of its group: one `var<uniform>` struct whose
+##   fields GetShaderLocation finds by name (nested struct and
+##   array fields included, laid out with WGSL uniform alignment,
+##   which matches the std140 layout used for SPIR-V). A sampler
+##   pair is named after its texture variable (a trailing `Tex`
+##   and the sampler variable's `Sampler`/`Smp` suffix are
+##   stripped, so `shadowMapTex` + `shadowMap` and `shadowMap` +
+##   `shadowMapSampler` both answer to "shadowMap"). Vertex inputs
+##   carry `@location` 0..13 as in the SPIR-V convention above.
 ## - DXIL binary (`.dxil`, DXBC container): D3D12. No name reflection
 ##   is available for DXIL, so GetShaderLocation returns -1 there
 ##   (the shader still runs; uniforms stay zero). Windows forces the
@@ -52,6 +70,22 @@
 ##
 ## - Metal: GLSL -> MSL source, compiled by SDL at runtime. Works
 ##   everywhere the Metal backend runs.
+## - WebGPU: GLSL -> WGSL source, compiled by SDL at runtime (no
+##   external compiler, so this also covers static-mesh variants
+##   and attachStaticVertexShaderVariant stages in WGSL). The
+##   WGSL generator covers the subset below plus storage buffers;
+##   constructs WGSL cannot express (out/inout helper parameters,
+##   do-while, switch fallthrough, gl_PrimitiveID, textureProj/
+##   textureGrad/textureOffset, outerProduct/frexp,
+##   isnan/isinf, chained or in-expression assignment, ++/-- as an
+##   expression) log a clear error and fail the load instead of
+##   misrendering. Ternary expressions become select() (both
+##   branches evaluate), gl_PointSize is ignored with a logged
+##   warning (WebGPU points are 1px), and implicit int->float
+##   conversions of non-constant values are not inserted (an int
+##   uniform multiplied into a float expression needs float()).
+##   Sampler helper parameters, inverse(mat2/3/4) and #if/#ifdef
+##   in the body are handled.
 ## - D3D12: GLSL -> HLSL, then an external `dxc` if available.
 ## - Vulkan: GLSL -> GLSL 450 with explicit sets/bindings, then an
 ##   external `glslc`/`glslangValidator` if one is found
@@ -73,9 +107,10 @@
 ## per-field arrays in the uniform block; GetShaderLocation with
 ## "lights[0].position" works), uniform
 ## blocks, storage blocks (`layout(std430, binding = N) buffer`,
-## bound from rlBindShaderBuffer by binding index; Vulkan only —
-## Metal/D3D12 log a clear error), varyings fragTexCoord/fragColor
-## plus custom varyings matched by name across stages (a fragment
+## bound from rlBindShaderBuffer by binding index; Vulkan and
+## WebGPU — Metal/D3D12 log a clear error), varyings
+## fragTexCoord/fragColor plus custom varyings matched by name
+## across stages (a fragment
 ## varying the vertex stage does not write reads as zero; an
 ## unused one with no custom vertex shader is dropped), the
 ## raylib attributes vertexPosition (model-space position),
@@ -124,7 +159,7 @@
 ## data) instead of expanding 192-byte vertices on the CPU every
 ## frame. For a GLSL vertex shader rayndl generates variants of
 ## it lazily on the first such draw (one extra glslc/dxc run per
-## variant on desktop, none on Metal): same
+## variant on desktop, none on Metal/WebGPU): same
 ## uniforms/samplers/varyings and body, but the gl_Position
 ## preset is mvp * vec4(vertexPosition, 1) instead of the CPU
 ## clip position, instanceTransform reads as matModel on single
@@ -145,15 +180,16 @@
 ## declares no mvp (or uses instanceTransform without matModel),
 ## an internal rayndlStaticMvp/rayndlStaticModel mat4 uniform is
 ## appended to the vertex uniform block and fed like
-## mvp/matModel on mesh draws. A precompiled SPIR-V/MSL vertex
-## shader whose reflected inputs stay within locations 1..8 (no
+## mvp/matModel on mesh draws. A precompiled SPIR-V/MSL/WGSL
+## vertex shader whose reflected inputs stay within locations 1..8 (no
 ## clip position at 0, no instance columns at 9..12) is itself
 ## static-capable for single draws and needs no variant;
 ## attachStaticVertexShaderVariant registers dedicated
 ## static/instanced/skinned variants for shaders whose main
 ## vertex stage is not (lighting shaders do this, including internal
 ## skinning through a boneMatrices array appended to the uniform
-## block). Everything else — DXIL/HLSL binaries, exotic
+## block; WGSL stages qualify the same way as SPIR-V/MSL).
+## Everything else — DXIL/HLSL binaries, exotic
 ## attributes, a variant that fails to compile — keeps the CPU
 ## batch path, as do wires/points, VR and dynamic meshes. Note
 ## gl_VertexID in the static variants is the mesh index (indexed
@@ -164,9 +200,11 @@
 import std/[algorithm, os, sequtils, strutils, tables]
 # External shader compilers run as child processes on desktop. On
 # Android there is no glslc/dxc to run (and osproc's posix_spawn is
-# unavailable in bionic before API 28), so compilation reports
-# "compiler not found" and callers fall back to embedded shaders.
-when defined(android):
+# unavailable in bionic before API 28), and on the web
+# (emscripten) there are no child processes at all, so compilation
+# reports "compiler not found" and callers fall back to embedded
+# shaders (GLSL goes to WGSL there, which needs no compiler).
+when defined(android) or defined(emscripten):
   proc runCompiler(cmd: string): tuple[output: string, exitCode: int] =
     ("", 1)
 else:
@@ -350,7 +388,8 @@ type
     vsStage: GlslStage   ## analyzed GLSL vertex stage, retained
     hasVsStage: bool     ## for the lazy static-mesh variant
     vsOrigin: string
-  StageKind = enum skDefault, skSpirv, skMsl, skDxil, skHlsl, skGlsl
+  StageKind = enum skDefault, skSpirv, skMsl, skDxil, skHlsl, skGlsl,
+                   skWgsl
   StageInput = object
     kind: StageKind
     code: string         ## source text or binary bytes
@@ -364,6 +403,7 @@ const
   FMT_SPIRV = 1'u32 shl 1
   FMT_DXIL = 1'u32 shl 3
   FMT_MSL = 1'u32 shl 4
+  FMT_WGSL = 1'u32 shl 6 # SDL 3.6 WebGPU (backend GPU_SHADERFORMAT_WGSL)
   LocBase = 1000 ## GetShaderLocation returns LocBase + index*256
                  ## + element (array element offset, usually 0)
   SamplerLocOffset = 1_000_000 ## sampler locations live far above
@@ -429,11 +469,34 @@ proc mslType(t: string): string =
 
 proc hlslType(t: string): string = mslType(t) # same spellings here
 
+proc wgslType(t: string): string =
+  case t
+  of "float": "f32"
+  of "int": "i32"
+  of "uint": "u32"
+  of "vec2": "vec2f"
+  of "vec3": "vec3f"
+  of "vec4": "vec4f"
+  of "ivec2": "vec2i"
+  of "ivec3": "vec3i"
+  of "ivec4": "vec4i"
+  of "uvec2": "vec2u"
+  of "uvec3": "vec3u"
+  of "uvec4": "vec4u"
+  of "bvec2": "vec2<bool>"
+  of "bvec3": "vec3<bool>"
+  of "bvec4": "vec4<bool>"
+  of "mat2", "mat2x2": "mat2x2f"
+  of "mat3", "mat3x3": "mat3x3f"
+  of "mat4", "mat4x4": "mat4x4f"
+  else: t
+
 proc blockType(t: string, lang: int): string =
   ## Type spelling inside the uniform block. lang: 0 GLSL450,
-  ## 1 MSL, 2 HLSL. bool/bvec become int/ivec outside GLSL (their
-  ## MSL/HLSL block layout is not 4 bytes per component); accesses
-  ## are rewritten with a != 0 comparison where needed.
+  ## 1 MSL, 2 HLSL, 3 WGSL. bool/bvec become int/ivec outside GLSL
+  ## (their MSL/HLSL block layout is not 4 bytes per component,
+  ## and bool is not host-shareable in WGSL); accesses are
+  ## rewritten with a != 0 comparison where needed.
   case lang
   of 0: t
   of 1:
@@ -443,6 +506,13 @@ proc blockType(t: string, lang: int): string =
     of "bvec3": "int3"
     of "bvec4": "int4"
     else: mslType(t)
+  of 3:
+    case t
+    of "bool": "i32"
+    of "bvec2": "vec2i"
+    of "bvec3": "vec3i"
+    of "bvec4": "vec4i"
+    else: wgslType(t)
   else:
     case t
     of "bool": "int"
@@ -453,8 +523,11 @@ proc blockType(t: string, lang: int): string =
 
 proc layoutUniforms(uniforms: var seq[UniformInfo],
                     mslLayout: bool): int =
-  ## Assigns offsets. std140 for SPIR-V/HLSL cbuffer; MSL struct
-  ## layout differs for vec3 (16 bytes, 16-aligned) and arrays.
+  ## Assigns offsets. std140 for SPIR-V/HLSL cbuffer; WGSL uniform
+  ## layout is the same for the types here (scalar align 4, vec2
+  ## 8, vec3 align 16/size 12, vec4/mat columns 16, array stride
+  ## rounded up to 16), so generated WGSL blocks reuse it. MSL
+  ## struct layout differs for vec3 (16 bytes, 16-aligned).
   ## Entries are laid out in order; flattened struct fields were
   ## emitted field-major with arrayLen=1 each, which reproduces
   ## the std140 per-field array stride (16 bytes per element).
@@ -1140,16 +1213,29 @@ proc varyingLocations(varyings: seq[VaryingInfo]): seq[int] =
     loc += typeColumns(v.glslType) * max(v.arrayLen, 1)
 
 # ------------------------------------------------------------ transforms
-type TargetLang = enum tlGlsl450, tlMsl, tlHlsl
+type TargetLang = enum tlGlsl450, tlMsl, tlHlsl, tlWgsl
 
 proc langIndex(lang: TargetLang): int =
   case lang
   of tlGlsl450: 0
   of tlMsl: 1
   of tlHlsl: 2
+  of tlWgsl: 3
+
+var wgslGenError: string
+  ## Set by the WGSL transform helpers when the GLSL stage uses a
+  ## construct WGSL cannot express; generateWgsl resets it on
+  ## entry, logs it and returns "" (load fails / CPU path kept)
+  ## instead of emitting WGSL that would misrender or not compile
+  ## for an opaque reason. Shader loading is single-threaded.
 
 proc uniformPrefix(lang: TargetLang): string =
-  if lang == tlHlsl: "" else: "rayndlU."
+  ## WGSL uniform struct fields carry a u_ prefix so a uniform
+  ## named like a WGSL keyword (sample, filter, ...) stays legal.
+  case lang
+  of tlHlsl: ""
+  of tlWgsl: "rayndlU.u_"
+  else: "rayndlU."
 
 proc declaredNamesIn(src: string, st: GlslStage): seq[string] =
   ## Names declared inside a chunk (function parameters and local
@@ -1400,7 +1486,22 @@ proc transformTextureCalls(src: string, st: GlslStage,
       let samplerName = args[0].strip()
       let uv = args[1].strip()
       outStr.add result[i ..< j]
-      if lang == tlMsl:
+      if lang == tlWgsl:
+        if args.len > 2 and not st.fragment:
+          wgslGenError = "texture() with a bias argument is " &
+            "fragment-only; use textureLod in the vertex shader"
+        if args.len > 2:
+          outStr.add "textureSampleBias(" & samplerName & "Tex, " &
+                     samplerName & "Smp, " & uv & ", " &
+                     args[2].strip() & ")"
+        elif st.fragment:
+          outStr.add "textureSample(" & samplerName & "Tex, " &
+                     samplerName & "Smp, " & uv & ")"
+        else:
+          # WGSL textureSample is fragment-only (implicit lod).
+          outStr.add "textureSampleLevel(" & samplerName & "Tex, " &
+                     samplerName & "Smp, " & uv & ", 0.0)"
+      elif lang == tlMsl:
         outStr.add samplerName & "Tex.sample(" & samplerName & "Smp, " &
                    uv
         if args.len > 2:
@@ -1439,7 +1540,10 @@ proc transformTextureCalls(src: string, st: GlslStage,
       of "textureLod":
         let uv = if args.len > 1: args[1].strip() else: "vec2(0.0)"
         let lod = if args.len > 2: args[2].strip() else: "0.0"
-        if lang == tlMsl:
+        if lang == tlWgsl:
+          outStr.add "textureSampleLevel(" & samplerName & "Tex, " &
+                     samplerName & "Smp, " & uv & ", " & lod & ")"
+        elif lang == tlMsl:
           outStr.add samplerName & "Tex.sample(" & samplerName &
                      "Smp, " & uv & ", level(" & lod & "))"
         else:
@@ -1448,14 +1552,29 @@ proc transformTextureCalls(src: string, st: GlslStage,
       of "texelFetch":
         let coord = if args.len > 1: args[1].strip() else: "ivec2(0)"
         let lod = if args.len > 2: args[2].strip() else: "0"
-        if lang == tlMsl:
+        if lang == tlWgsl:
+          outStr.add "textureLoad(" & samplerName & "Tex, " &
+                     coord & ", " & lod & ")"
+        elif lang == tlMsl:
           outStr.add samplerName & "Tex.read(uint2(" & coord &
                      "), " & lod & ")"
         else:
           outStr.add samplerName & "Tex.Load(int3(" & coord &
                      ", " & lod & "))"
       else: # textureSize
-        if lang == tlMsl:
+        if lang == tlWgsl:
+          var cube = false
+          for s in st.samplers:
+            if s.name == samplerName: cube = s.cube
+          if args.len > 1 and cube and
+             args[1].strip() notin ["0", "0.0"]:
+            wgslGenError = "textureSize with a lod argument on a " &
+              "samplerCube has no WGSL equivalent"
+          outStr.add "vec2i(textureDimensions(" & samplerName &
+                     "Tex" &
+                     (if args.len > 1 and not cube:
+                        ", " & args[1].strip() else: "") & "))"
+        elif lang == tlMsl:
           outStr.add "int2(" & samplerName & "Tex.get_width(), " &
                      samplerName & "Tex.get_height())"
         else:
@@ -1463,7 +1582,1369 @@ proc transformTextureCalls(src: string, st: GlslStage,
       i = closeParen + 1
     result = outStr
 
-proc transformBody(src: string, st: GlslStage, lang: TargetLang): string =
+# ------------------------------------------------------- WGSL transform
+# GLSL -> WGSL needs more than the word renames MSL/HLSL get: WGSL
+# has no ternary operator, no swizzle assignment, no implicit
+# declaration syntax (var/let with the type after the name),
+# braces are mandatory around control-flow bodies, shift counts
+# must be u32, and a list of GLSL builtins has no equivalent.
+# The helpers below transform statements and expressions; anything
+# outside what they can express sets wgslGenError so the load
+# fails with a clear message instead of misrendering.
+
+const WgslReservedNames = ["alias", "array", "atomic", "binding",
+  "builtin", "const_assert", "continuing", "diagnostic", "enable",
+  "fn", "group", "handle", "let", "location", "loop", "override",
+  "private", "ptr", "ref", "requires", "self", "storage", "type",
+  "var", "workgroup", "read", "write", "read_write", "function",
+  "sample", "filter", "input", "output", "texture", "sampler",
+  "final", "register", "namespace", "operator", "this", "new",
+  "delete", "mod", "move", "mut", "pub", "where", "async", "await",
+  "dyn", "abstract", "super", "match", "trait", "impl", "use",
+  "crate", "static", "extern", "unsafe", "virtual", "friend",
+  "template", "typename", "union", "enum", "signed", "unsigned",
+  "short", "long", "double", "half", "fixed", "sizeof", "cast",
+  "goto", "inline", "volatile", "restrict", "readonly",
+  "writeonly", "resource", "patch", "subroutine", "common",
+  "partition", "active", "asm", "class", "interface", "public",
+  "protected", "macro", "target", "partition"]
+
+proc wgslPrivateName(name: string): string =
+  ## Module-scope/private WGSL name for a GLSL identifier that may
+  ## collide with a WGSL keyword.
+  if name in WgslReservedNames: "rayndl_" & name else: name
+
+proc wgslHelperNames(st: GlslStage): seq[string] =
+  for g in st.globals:
+    let brace = g.find('{')
+    if brace < 0: continue
+    let head = g[0 ..< brace]
+    let paren = head.find('(')
+    if paren < 0: continue
+    let parts = head[0 ..< paren].strip().splitWhitespace()
+    if parts.len >= 2: result.add parts[^1]
+
+proc wgslFindAssignments(src: string):
+    seq[tuple[pos, opLen, depth: int]] =
+  ## Assignment operators (=, +=, <<=, ...) with bracket depth;
+  ## comparisons (==, <=, >=, !=) and shifts are not assignments.
+  var depth = 0
+  var i = 0
+  while i < src.len:
+    case src[i]
+    of '(', '[', '{': inc depth; inc i
+    of ')', ']', '}': dec depth; inc i
+    of '=', '<', '>', '!', '+', '-', '*', '/', '%', '&', '|', '^':
+      let two = if i + 1 < src.len: src[i .. i + 1] else: ""
+      let three = if i + 2 < src.len: src[i .. i + 2] else: ""
+      if three in ["<<=", ">>="]:
+        result.add (i, 3, depth); i += 3
+      elif two in ["==", "<=", ">=", "!=", "<<", ">>", "&&", "||"]:
+        i += 2
+      elif two in ["+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="]:
+        result.add (i, 2, depth); i += 2
+      elif src[i] == '=':
+        result.add (i, 1, depth); inc i
+      else:
+        inc i
+    else: inc i
+
+proc wgslCheckAssignments(expr: string, allowedTop: int) =
+  ## WGSL assignment is a statement, not an expression: chained
+  ## assignment and assignment inside parentheses/conditions have
+  ## no equivalent.
+  var top = 0
+  for (pos, opLen, depth) in wgslFindAssignments(expr):
+    if depth > 0:
+      wgslGenError = "assignment inside an expression is not " &
+        "supported by the WGSL generator: " & expr.strip()
+      return
+    inc top
+  if top > allowedTop:
+    wgslGenError = "chained assignment is not supported by the " &
+      "WGSL generator: " & expr.strip()
+
+type WgslParser = object
+  src: string
+  pos: int
+  depth: int
+  st: GlslStage
+
+proc wgslIndent(depth: int): string = "    ".repeat(depth)
+
+proc wgslSkipWs(p: var WgslParser) =
+  while p.pos < p.src.len and p.src[p.pos] in Whitespace: inc p.pos
+
+proc wgslPeekWord(p: WgslParser): string =
+  var q = p
+  q.wgslSkipWs()
+  var e = q.pos
+  while e < q.src.len and isIdentChar(q.src[e]): inc e
+  q.src[q.pos ..< e]
+
+proc wgslReadWord(p: var WgslParser): string =
+  p.wgslSkipWs()
+  let start = p.pos
+  while p.pos < p.src.len and isIdentChar(p.src[p.pos]): inc p.pos
+  p.src[start ..< p.pos]
+
+proc wgslCollectParen(p: var WgslParser): string =
+  ## Inner text of the parenthesized group at the cursor.
+  p.wgslSkipWs()
+  if p.pos >= p.src.len or p.src[p.pos] != '(':
+    wgslGenError = "expected '(' in GLSL control flow"
+    return ""
+  var depth = 0
+  let start = p.pos + 1
+  var i = p.pos
+  while i < p.src.len:
+    case p.src[i]
+    of '(': inc depth
+    of ')':
+      dec depth
+      if depth == 0:
+        result = p.src[start ..< i]
+        p.pos = i + 1
+        return
+    else: discard
+    inc i
+  wgslGenError = "unbalanced parentheses in GLSL shader"
+  p.pos = p.src.len
+
+proc wgslCollectUntilSemi(p: var WgslParser): string =
+  ## Text up to the next top-level ';' (consumed).
+  var depth = 0
+  let start = p.pos
+  var i = p.pos
+  while i < p.src.len:
+    case p.src[i]
+    of '(', '[', '{': inc depth
+    of ')', ']', '}':
+      if depth == 0: break
+      dec depth
+    of ';':
+      if depth == 0:
+        result = p.src[start ..< i]
+        p.pos = i + 1
+        return
+    else: discard
+    inc i
+  result = p.src[start ..< i]
+  p.pos = i
+
+const WgslDeclTypes = ["float", "int", "uint", "bool", "vec2",
+  "vec3", "vec4", "ivec2", "ivec3", "ivec4", "uvec2", "uvec3",
+  "uvec4", "bvec2", "bvec3", "bvec4", "mat2", "mat3", "mat4",
+  "mat2x2", "mat3x3", "mat4x4"]
+
+proc wgslIsDeclStart(p: WgslParser): bool =
+  var q = p
+  var word = q.wgslReadWord()
+  if word == "const": word = q.wgslReadWord()
+  while word in ["highp", "mediump", "lowp"]:
+    word = q.wgslReadWord()
+  if word notin WgslDeclTypes and findStruct(p.st, word) < 0:
+    return false
+  let name = q.wgslReadWord()
+  if name.len == 0: return false
+  q.wgslSkipWs()
+  q.pos < q.src.len and q.src[q.pos] in {';', '=', ',', '['}
+
+proc wgslParseDecl(p: var WgslParser, inForInit: bool): string =
+  ## "[const] type a [= init], b[N] [= init];" ->
+  ## "var/let a: type [= init]; ..." (no trailing ';' in a for
+  ## header, where the header supplies the separators).
+  var constDecl = false
+  if p.wgslPeekWord() == "const":
+    discard p.wgslReadWord()
+    constDecl = true
+  while p.wgslPeekWord() in ["highp", "mediump", "lowp"]:
+    discard p.wgslReadWord()
+  let typ = p.wgslReadWord()
+  let rest = p.wgslCollectUntilSemi()
+  let declarators = splitTopCommas(rest)
+  if inForInit and declarators.len > 1:
+    wgslGenError = "multiple declarators in a for-loop initializer " &
+      "are not supported by the WGSL generator"
+  var emitted: seq[string]
+  for decl in declarators:
+    var q = WgslParser(src: decl, st: p.st)
+    let name = q.wgslReadWord()
+    if name.len == 0: continue
+    q.wgslSkipWs()
+    var arraySize = ""
+    var isArray = false
+    if q.pos < decl.len and decl[q.pos] == '[':
+      isArray = true
+      let close = decl.find(']', q.pos)
+      if close < 0:
+        wgslGenError = "unbalanced '[' in declaration: " & decl
+        continue
+      arraySize = decl[q.pos + 1 ..< close].strip()
+      q.pos = close + 1
+      q.wgslSkipWs()
+    var init = ""
+    if q.pos < decl.len and decl[q.pos] == '=':
+      init = decl[q.pos + 1 .. ^1].strip()
+      wgslCheckAssignments(init, 0)
+    if isArray and arraySize.len == 0:
+      # Unsized array: infer from the initializer's element count.
+      if init.startsWith("{") and init.endsWith("}"):
+        arraySize = $splitTopCommas(init[1 ..< init.len - 1]).len
+      else:
+        let paren = init.find('(')
+        if paren >= 0:
+          let (args, _) = splitCallArgs(init, paren)
+          arraySize = $args.len
+      if arraySize.len == 0 or arraySize == "0":
+        wgslGenError = "unsized array declaration without a sized " &
+          "initializer is not supported by the WGSL generator: " &
+          decl.strip()
+        arraySize = "1"
+    if init.startsWith("{") and init.endsWith("}"):
+      let inner = init[1 ..< init.len - 1]
+      init = if isArray: "array<" & typ & ", " & arraySize & ">(" &
+               inner & ")"
+             else: typ & "(" & inner & ")"
+    let wtype = if isArray: "array<" & typ & ", " & arraySize & ">"
+                else: typ
+    emitted.add (if constDecl: "let " else: "var ") & name & ": " &
+      wtype & (if init.len > 0: " = " & init else: "") &
+      (if inForInit: "" else: ";")
+  emitted.join("\n" & wgslIndent(p.depth))
+
+proc wgslIsLvalueChain(expr: string): bool =
+  if expr.len == 0 or not (expr[0].isAlphaAscii or expr[0] == '_'):
+    return false
+  var depth = 0
+  for c in expr:
+    case c
+    of '[': inc depth
+    of ']': dec depth
+    else:
+      if depth == 0 and not (isIdentChar(c) or c == '.'):
+        return false
+  depth == 0
+
+proc wgslExprStatement(exprRaw: string): string =
+  let expr = exprRaw.strip()
+  if expr.len == 0: return ";"
+  if expr.endsWith("++") or expr.endsWith("--"):
+    let core = expr[0 ..< expr.len - 2].strip()
+    if wgslIsLvalueChain(core): return expr & ";"
+    wgslGenError = "++/-- on a non-lvalue is not supported by " &
+      "the WGSL generator: " & expr
+    return expr & ";"
+  if expr.startsWith("++") or expr.startsWith("--"):
+    let core = expr[2 .. ^1].strip()
+    if wgslIsLvalueChain(core):
+      return core & expr[0 .. 1] & ";"
+    wgslGenError = "++/-- on a non-lvalue is not supported by " &
+      "the WGSL generator: " & expr
+    return expr & ";"
+  if expr.contains("++") or expr.contains("--"):
+    wgslGenError = "++/-- as an expression is not supported by " &
+      "the WGSL generator: " & expr
+    return expr & ";"
+  wgslCheckAssignments(expr, 1)
+  let assignments = wgslFindAssignments(expr)
+  if assignments.len == 1 and assignments[0].depth == 0:
+    let (pos, opLen, _) = assignments[0]
+    let lhs = expr[0 ..< pos].strip()
+    let rhs = expr[pos + opLen .. ^1].strip()
+    let op = expr[pos ..< pos + opLen]
+    # Swizzle assignment: WGSL only assigns single components.
+    let dot = lhs.rfind('.')
+    if dot > 0 and op in ["=", "+=", "-=", "*=", "/=", "%="]:
+      let swizzle = lhs[dot + 1 .. ^1]
+      let sets = ["xyzw", "rgba", "stpq"]
+      var isSwizzle = swizzle.len >= 2 and swizzle.len <= 4
+      if isSwizzle:
+        var inSet = false
+        for set in sets:
+          if swizzle.allIt(it in set): inSet = true
+        isSwizzle = inSet
+      if isSwizzle:
+        let base = lhs[0 ..< dot]
+        let tmpInit = if op == "=": rhs
+                      else: "(" & lhs & ") " & op[0] & " (" &
+                            rhs & ")"
+        result = "{\n    let rayndlSwz = " & tmpInit & ";\n"
+        for i, c in swizzle:
+          result.add "    " & base & "." & c & " = rayndlSwz." &
+                     "xyzw"[i] & ";\n"
+        result.add "}"
+        return
+  expr & ";"
+
+proc wgslWrapBody(p: WgslParser, stmt: string): string =
+  if stmt.startsWith("{"): stmt
+  else: "{\n" & wgslIndent(p.depth + 1) & stmt & "\n" &
+        wgslIndent(p.depth) & "}"
+
+proc wgslParseStatement(p: var WgslParser): string
+proc wgslParseStatements(p: var WgslParser,
+                         stopAtCase: bool = false): seq[string] =
+  while true:
+    p.wgslSkipWs()
+    if p.pos >= p.src.len: break
+    if p.src[p.pos] == '}': break
+    if stopAtCase and p.wgslPeekWord() in ["case", "default"]:
+      break
+    let stmt = p.wgslParseStatement()
+    if stmt.len > 0: result.add stmt
+    if wgslGenError.len > 0 and p.pos >= p.src.len: break
+
+proc wgslJoinStatements(p: WgslParser, stmts: seq[string]): string =
+  for i, stmt in stmts:
+    if i > 0: result.add "\n"
+    result.add wgslIndent(p.depth) & stmt
+
+proc wgslSplitTopSemis(src: string): seq[string] =
+  var depth = 0
+  var start = 0
+  for i, c in src:
+    case c
+    of '(', '[', '{': inc depth
+    of ')', ']', '}': dec depth
+    of ';':
+      if depth == 0:
+        result.add src[start ..< i]
+        start = i + 1
+    else: discard
+  result.add src[start .. ^1]
+
+proc wgslParseStatement(p: var WgslParser): string =
+  p.wgslSkipWs()
+  if p.pos >= p.src.len: return ""
+  if p.src[p.pos] == '{':
+    inc p.pos
+    inc p.depth
+    let inner = p.wgslParseStatements()
+    dec p.depth
+    p.wgslSkipWs()
+    if p.pos < p.src.len and p.src[p.pos] == '}': inc p.pos
+    return "{\n" & wgslJoinStatements(
+      WgslParser(depth: p.depth + 1), inner) & "\n" &
+      wgslIndent(p.depth) & "}"
+  let word = p.wgslPeekWord()
+  case word
+  of "if":
+    discard p.wgslReadWord()
+    let cond = p.wgslCollectParen()
+    wgslCheckAssignments(cond, 0)
+    let thenStmt = p.wgslParseStatement()
+    result = "if (" & cond.strip() & ") " & p.wgslWrapBody(thenStmt)
+    if p.wgslPeekWord() == "else":
+      discard p.wgslReadWord()
+      let elseStmt = p.wgslParseStatement()
+      if elseStmt.startsWith("if "):
+        result.add " else " & elseStmt
+      else:
+        result.add " else " & p.wgslWrapBody(elseStmt)
+  of "while":
+    discard p.wgslReadWord()
+    let cond = p.wgslCollectParen()
+    wgslCheckAssignments(cond, 0)
+    let body = p.wgslParseStatement()
+    result = "while (" & cond.strip() & ") " & p.wgslWrapBody(body)
+  of "do":
+    wgslGenError = "do-while loops are not supported by the " &
+      "WGSL generator; rewrite as while"
+    discard p.wgslReadWord()
+    discard p.wgslParseStatement()
+    if p.wgslPeekWord() == "while":
+      discard p.wgslReadWord()
+      discard p.wgslCollectParen()
+      discard p.wgslCollectUntilSemi()
+    result = ";"
+  of "for":
+    discard p.wgslReadWord()
+    let header = p.wgslCollectParen()
+    let parts = wgslSplitTopSemis(header)
+    if parts.len != 3:
+      wgslGenError = "malformed for-loop header: " & header.strip()
+      discard p.wgslParseStatement()
+      return ";"
+    var init = parts[0].strip()
+    if init.len > 0:
+      var q = WgslParser(src: init & ";", st: p.st, depth: p.depth)
+      if q.wgslIsDeclStart():
+        init = q.wgslParseDecl(inForInit = true)
+      else:
+        init = wgslExprStatement(init)
+        if init.endsWith(";"): init.setLen(init.len - 1)
+    let cond = parts[1].strip()
+    wgslCheckAssignments(cond, 0)
+    var updates: seq[string]
+    if parts[2].strip().len > 0:
+      for upd in splitTopCommas(parts[2]):
+        var u = wgslExprStatement(upd)
+        if u.endsWith(";"): u.setLen(u.len - 1)
+        updates.add u
+    let body = p.wgslParseStatement()
+    if updates.len > 1:
+      # WGSL for-update is a single statement; move extra updates
+      # to the end of the body (continue would skip them, so that
+      # combination is rejected instead).
+      if containsWord(body, "continue"):
+        wgslGenError = "for-loop with multiple update expressions " &
+          "and a continue in its body is not supported by the " &
+          "WGSL generator"
+      var inner = if body.startsWith("{") and body.endsWith("}"):
+                    body[1 ..< body.len - 1].strip()
+                  else: body
+      for u in updates:
+        inner.add "\n" & wgslIndent(p.depth + 1) & u & ";"
+      result = "for (" & init & "; " & cond & ";) {\n" &
+        wgslIndent(p.depth + 1) & inner & "\n" &
+        wgslIndent(p.depth) & "}"
+    else:
+      result = "for (" & init & "; " & cond & "; " &
+        (if updates.len > 0: updates[0] else: "") & ") " &
+        p.wgslWrapBody(body)
+  of "switch":
+    discard p.wgslReadWord()
+    let cond = p.wgslCollectParen()
+    wgslCheckAssignments(cond, 0)
+    p.wgslSkipWs()
+    if p.pos < p.src.len and p.src[p.pos] == '{': inc p.pos
+    type WgslCase = object
+      selectors: seq[string]
+      stmts: seq[string]
+    var cases: seq[WgslCase]
+    var pending: seq[string]
+    while true:
+      p.wgslSkipWs()
+      if p.pos >= p.src.len: break
+      if p.src[p.pos] == '}':
+        inc p.pos
+        break
+      let label = p.wgslPeekWord()
+      var selector = ""
+      if label == "case":
+        discard p.wgslReadWord()
+        let start = p.pos
+        var depth = 0
+        while p.pos < p.src.len:
+          case p.src[p.pos]
+          of '(', '[': inc depth
+          of ')', ']': dec depth
+          of ':':
+            if depth == 0: break
+          else: discard
+          inc p.pos
+        selector = p.src[start ..< p.pos].strip()
+        if p.pos < p.src.len: inc p.pos # ':'
+      elif label == "default":
+        discard p.wgslReadWord()
+        p.wgslSkipWs()
+        if p.pos < p.src.len and p.src[p.pos] == ':': inc p.pos
+        selector = "default"
+      else:
+        wgslGenError = "expected case/default inside switch"
+        break
+      p.depth += 2
+      let stmts = p.wgslParseStatements(stopAtCase = true)
+      p.depth -= 2
+      if stmts.len == 0:
+        pending.add selector
+      else:
+        cases.add WgslCase(selectors: pending & selector,
+                           stmts: stmts)
+        pending = @[]
+    if pending.len > 0:
+      cases.add WgslCase(selectors: pending, stmts: @[])
+    for i in 0 ..< cases.len - 1:
+      let stmts = cases[i].stmts
+      if stmts.len > 0:
+        let last = stmts[^1]
+        if last != "break;" and not last.startsWith("return") and
+           last != "discard;":
+          wgslGenError = "switch fallthrough is not supported by " &
+            "the WGSL generator (case " &
+            cases[i].selectors.join(", ") & ")"
+    result = "switch (" & cond.strip() & ") {\n"
+    for c in cases:
+      let head = if c.selectors == @["default"]: "default"
+                 else: "case " & c.selectors.join(", ")
+      result.add wgslIndent(p.depth + 1) & head & ": {\n"
+      result.add wgslJoinStatements(
+        WgslParser(depth: p.depth + 2), c.stmts)
+      if c.stmts.len > 0: result.add "\n"
+      result.add wgslIndent(p.depth + 1) & "}\n"
+    result.add wgslIndent(p.depth) & "}"
+  of "return":
+    discard p.wgslReadWord()
+    let rest = p.wgslCollectUntilSemi().strip()
+    wgslCheckAssignments(rest, 0)
+    result = "return" & (if rest.len > 0: " " & rest else: "") & ";"
+  of "break", "continue", "discard":
+    discard p.wgslReadWord()
+    discard p.wgslCollectUntilSemi()
+    result = word & ";"
+  else:
+    if p.wgslIsDeclStart():
+      result = p.wgslParseDecl(inForInit = false)
+    else:
+      result = wgslExprStatement(p.wgslCollectUntilSemi())
+
+proc wgslStatementTransform(src: string, st: GlslStage): string =
+  var p = WgslParser(src: src, st: st, depth: 1)
+  let stmts = p.wgslParseStatements()
+  wgslJoinStatements(WgslParser(depth: 1), stmts) &
+    (if stmts.len > 0: "\n" else: "")
+
+proc wgslCallTransform(src, fname: string,
+                       build: proc(args: seq[string]): string): string =
+  result = src
+  var outStr = ""
+  var i = 0
+  while i < result.len:
+    let j = result.find(fname & "(", i)
+    if j < 0:
+      outStr.add result[i .. ^1]
+      break
+    if j > 0 and (isIdentChar(result[j - 1]) or result[j - 1] == '.'):
+      outStr.add result[i ..< j + fname.len]
+      i = j + fname.len
+      continue
+    let (args, closeParen) = splitCallArgs(result, j + fname.len)
+    if closeParen < 0:
+      outStr.add result[i .. ^1]
+      i = result.len
+      break
+    outStr.add result[i ..< j]
+    outStr.add build(args)
+    i = closeParen + 1
+  result = outStr
+
+proc wgslTernaryTransform(src: string): string =
+  ## cond ? a : b -> select(b, a, cond), recursively. WGSL has no
+  ## ternary operator; both branches evaluate under select().
+  let q = src.find('?')
+  if q < 0: return src
+  # Matching ':' for this '?'.
+  var depth = 0
+  var nested = 1
+  var colon = -1
+  var i = q + 1
+  while i < src.len:
+    case src[i]
+    of '(', '[', '{': inc depth
+    of ')', ']', '}': dec depth
+    of '?':
+      if depth == 0: inc nested
+    of ':':
+      if depth == 0:
+        dec nested
+        if nested == 0:
+          colon = i
+          break
+    else: discard
+    inc i
+  if colon < 0: return src
+  # Condition start: scan back to a top-level delimiter.
+  depth = 0
+  var start = 0
+  i = q - 1
+  while i >= 0:
+    case src[i]
+    of ')', ']', '}': inc depth
+    of '(', '[', '{':
+      if depth == 0:
+        start = i + 1
+        break
+      dec depth
+    of ';', ',', '?', ':':
+      if depth == 0:
+        start = i + 1
+        break
+    of '=':
+      if depth == 0:
+        let prev = if i > 0: src[i - 1] else: ' '
+        let next = if i + 1 < src.len: src[i + 1] else: ' '
+        if prev notin {'=', '<', '>', '!'} and next != '=':
+          start = i + 1
+          break
+    else: discard
+    dec i
+  var prefix = src[0 ..< start]
+  var cond = src[start ..< q].strip()
+  if cond.startsWith("return "):
+    prefix.add "return "
+    cond = cond[7 .. ^1].strip()
+  let trueBranch = src[q + 1 ..< colon].strip()
+  # False branch extent: to a top-level delimiter or an outer ':'.
+  depth = 0
+  nested = 0
+  var stop = src.len
+  i = colon + 1
+  while i < src.len:
+    case src[i]
+    of '(', '[', '{': inc depth
+    of ')', ']', '}':
+      if depth == 0:
+        stop = i
+        break
+      dec depth
+    of '?':
+      if depth == 0: inc nested
+    of ':':
+      if depth == 0:
+        if nested == 0:
+          stop = i
+          break
+        dec nested
+    of ';', ',':
+      if depth == 0:
+        stop = i
+        break
+    else: discard
+    inc i
+  let falseBranch = src[colon + 1 ..< stop].strip()
+  let suffix = src[stop .. ^1]
+  prefix & (if prefix.len > 0 and
+               prefix[^1] notin Whitespace + {'(', '['}: " "
+            else: "") &
+    "select(" & wgslTernaryTransform(falseBranch) & ", " &
+    wgslTernaryTransform(trueBranch) & ", " &
+    wgslTernaryTransform(cond) & ")" &
+    wgslTernaryTransform(suffix)
+
+proc wgslShiftTransform(src: string): string =
+  ## WGSL shift counts must be u32 (or vec<u32>); GLSL counts are
+  ## usually int literals/variables.
+  result = src
+  var outStr = ""
+  var i = 0
+  while i < result.len:
+    var opLen = 0
+    if result.continuesWith("<<=", i) or
+       result.continuesWith(">>=", i):
+      opLen = 3
+    elif result.continuesWith("<<", i) or
+         result.continuesWith(">>", i):
+      opLen = 2
+    if opLen == 0:
+      outStr.add result[i]
+      inc i
+      continue
+    outStr.add result[i ..< i + opLen]
+    var j = i + opLen
+    while j < result.len and result[j] in Whitespace: inc j
+    # RHS extent: stops at lower-precedence operators/delimiters.
+    var depth = 0
+    var k = j
+    while k < result.len:
+      let c = result[k]
+      if c in {'(', '[', '{'}: inc depth
+      elif c in {')', ']', '}'}:
+        if depth == 0: break
+        dec depth
+      elif depth == 0:
+        if c in {';', ',', '?', ':'}: break
+        let two = if k + 1 < result.len: result[k .. k + 1]
+                  else: ""
+        if two in ["==", "!=", "<=", ">=", "&&", "||", "<<", ">>"]:
+          break
+        if c in {'<', '>'}: break
+        if c == '=' and (k == 0 or result[k - 1] notin
+                         {'=', '<', '>', '!'}):
+          break
+      inc k
+    let span = result[j ..< k].strip()
+    if span.len == 0:
+      i = j
+      continue
+    var wrapped = span
+    if span.startsWith("ivec"):
+      wrapped = "vec" & span[4] & "u" & span[5 .. ^1]
+    elif span.startsWith("uvec"):
+      wrapped = "vec" & span[4] & "u" & span[5 .. ^1]
+    elif span.startsWith("u32(") or span.startsWith("vec"):
+      wrapped = span
+    elif span[^1] == 'u' and span[0].isDigit:
+      wrapped = span
+    else:
+      wrapped = "u32(" & span & ")"
+    outStr.add " " & wrapped
+    i = k
+  result = outStr
+
+proc wgslSamplerParamFuncs(st: GlslStage):
+    seq[tuple[name: string, samplerParams: seq[int]]]
+
+proc wgslExprTransform(src: string, st: GlslStage): string =
+  result = src
+  # Calls to helpers with sampler parameters: the sampler
+  # argument expands to its texture+sampler pair.
+  var samplerNames: seq[string]
+  for s in st.samplers: samplerNames.add s.name
+  for (fname, samplerParams) in wgslSamplerParamFuncs(st):
+    let fnameCopy = fname
+    let positions = samplerParams
+    let knownSamplers = samplerNames
+    result = wgslCallTransform(result, fname,
+      proc(args: seq[string]): string =
+        var expanded: seq[string]
+        for i, arg in args:
+          let a = arg.strip()
+          if i in positions and a in knownSamplers:
+            expanded.add a & "Tex"
+            expanded.add a & "Smp"
+          elif i in positions:
+            # Forwarding a sampler parameter of the enclosing
+            # helper (its Tex/Smp parameters are in scope).
+            expanded.add a & "Tex"
+            expanded.add a & "Smp"
+          else:
+            expanded.add arg
+        fnameCopy & "(" & expanded.join(", ") & ")")
+  # inverse(matN): WGSL has none; rayndlInverseN helpers are
+  # emitted by generateWgsl when used.
+  result = wgslCallTransform(result, "inverse",
+    proc(args: seq[string]): string =
+      if args.len != 1:
+        return "inverse(" & args.join(", ") & ")"
+      let a = args[0].strip()
+      for n in [2, 3, 4]:
+        if a.startsWith("mat" & $n & "(") or
+           a.startsWith("mat" & $n & "x" & $n & "("):
+          return "rayndlInverse" & $n & "(" & a & ")"
+      for u in st.uniforms:
+        if u.name == a and u.glslType in ["mat2", "mat3", "mat4"]:
+          return "rayndlInverse" & u.glslType[3] & "(" & a & ")"
+      wgslGenError = "inverse() of '" & a & "': cannot tell the " &
+        "matrix size for the WGSL generator; write inverse(mat3" &
+        "(...)) / inverse(mat4(...)) explicitly"
+      "inverse(" & a & ")")
+  result = wgslCallTransform(result, "mod",
+    proc(args: seq[string]): string =
+      if args.len == 2:
+        "((" & args[0].strip() & ") - (" & args[1].strip() &
+          ") * floor((" & args[0].strip() & ") / (" &
+          args[1].strip() & ")))"
+      else: "mod(" & args.join(", ") & ")")
+  for (fname, op) in [("lessThan", "<"), ("greaterThan", ">"),
+                      ("lessThanEqual", "<="),
+                      ("greaterThanEqual", ">="),
+                      ("equal", "=="), ("notEqual", "!=")]:
+    let oper = op
+    let fnameCopy = fname
+    result = wgslCallTransform(result, fname,
+      proc(args: seq[string]): string =
+        if args.len == 2:
+          "((" & args[0].strip() & ") " & oper & " (" &
+            args[1].strip() & "))"
+        else: fnameCopy & "(" & args.join(", ") & ")")
+  result = wgslCallTransform(result, "not",
+    proc(args: seq[string]): string =
+      if args.len == 1: "(!(" & args[0].strip() & "))"
+      else: "not(" & args.join(", ") & ")")
+  for (fname, wtype) in [("floatBitsToInt", "i32"),
+                         ("floatBitsToUint", "u32"),
+                         ("intBitsToFloat", "f32"),
+                         ("uintBitsToFloat", "f32")]:
+    let target = wtype
+    let fnameCopy = fname
+    result = wgslCallTransform(result, fname,
+      proc(args: seq[string]): string =
+        if args.len == 1:
+          "bitcast<" & target & ">(" & args[0].strip() & ")"
+        else: fnameCopy & "(" & args.join(", ") & ")")
+  # Array constructors: float[3](...) -> array<float, 3>(...)
+  var types = @WgslDeclTypes
+  for s in st.structs: types.add s.name
+  for typ in types:
+    var outStr = ""
+    var i = 0
+    while i < result.len:
+      let j = result.find(typ & "[", i)
+      if j < 0:
+        outStr.add result[i .. ^1]
+        break
+      if j > 0 and (isIdentChar(result[j - 1]) or
+                    result[j - 1] == '.'):
+        outStr.add result[i ..< j + typ.len]
+        i = j + typ.len
+        continue
+      let closeB = result.find(']', j)
+      var k = closeB + 1
+      while k < result.len and result[k] in Whitespace: inc k
+      if closeB < 0 or k >= result.len or result[k] != '(':
+        outStr.add result[i ..< j + typ.len]
+        i = j + typ.len
+        continue
+      var size = result[j + typ.len + 1 ..< closeB].strip()
+      if size.len == 0:
+        let (args, _) = splitCallArgs(result, k)
+        size = $args.len
+      outStr.add result[i ..< j]
+      outStr.add "array<" & typ & ", " & size & ">"
+      i = k
+    result = outStr
+  # matN(scalar literal) diagonal constructor: WGSL has none.
+  for (mname, n) in [("mat2", 2), ("mat3", 3), ("mat4", 4)]:
+    let cols = n
+    let mnameCopy = mname
+    result = wgslCallTransform(result, mname,
+      proc(args: seq[string]): string =
+        if args.len == 1:
+          let a = args[0].strip()
+          var numeric = a.len > 0 and
+            (a[0].isDigit or a[0] == '.' or
+             (a[0] == '-' and a.len > 1 and
+              (a[1].isDigit or a[1] == '.')))
+          if numeric:
+            for c in a:
+              if not (c.isDigit or c in {'.', 'e', 'E', '+', '-',
+                                         'f'}):
+                numeric = false
+          if numeric:
+            var colStrs: seq[string]
+            for col in 0 ..< cols:
+              var comps: seq[string]
+              for row in 0 ..< cols:
+                comps.add(if col == row: a else: "0.0")
+              colStrs.add "vec" & $cols & "(" & comps.join(", ") &
+                          ")"
+            return mnameCopy & "(" & colStrs.join(", ") & ")"
+        mnameCopy & "(" & args.join(", ") & ")")
+  result = wgslShiftTransform(result)
+  result = wgslTernaryTransform(result)
+  # atan(y, x) -> atan2(y, x); one-argument atan stays.
+  var atanOut = ""
+  var ai = 0
+  while ai < result.len:
+    let j = result.find("atan(", ai)
+    if j < 0:
+      atanOut.add result[ai .. ^1]
+      break
+    if j > 0 and isIdentChar(result[j - 1]):
+      atanOut.add result[ai ..< j + 5]
+      ai = j + 5
+      continue
+    let (args, _) = splitCallArgs(result, j + 4)
+    atanOut.add result[ai ..< j]
+    atanOut.add(if args.len > 1: "atan2(" else: "atan(")
+    ai = j + 5
+  result = atanOut
+  for (g, t) in [("vec2", "vec2f"), ("vec3", "vec3f"),
+                 ("vec4", "vec4f"), ("ivec2", "vec2i"),
+                 ("ivec3", "vec3i"), ("ivec4", "vec4i"),
+                 ("uvec2", "vec2u"), ("uvec3", "vec3u"),
+                 ("uvec4", "vec4u"), ("bvec2", "vec2<bool>"),
+                 ("bvec3", "vec3<bool>"), ("bvec4", "vec4<bool>"),
+                 ("mat2", "mat2x2f"), ("mat3", "mat3x3f"),
+                 ("mat4", "mat4x4f"), ("mat2x2", "mat2x2f"),
+                 ("mat3x3", "mat3x3f"), ("mat4x4", "mat4x4f"),
+                 ("float", "f32"), ("int", "i32"), ("uint", "u32"),
+                 ("dFdx", "dpdx"), ("dFdy", "dpdy"),
+                 ("bitCount", "countOneBits"),
+                 ("findMSB", "firstLeadingBit"),
+                 ("findLSB", "firstTrailingBit"),
+                 ("roundEven", "round"),
+                 ("faceforward", "faceForward"),
+                 ("packUnorm4x8", "pack4x8unorm"),
+                 ("unpackUnorm4x8", "unpack4x8unorm"),
+                 ("packSnorm4x8", "pack4x8snorm"),
+                 ("unpackSnorm4x8", "unpack4x8snorm"),
+                 ("packHalf2x16", "pack2x16float"),
+                 ("unpackHalf2x16", "unpack2x16float"),
+                 ("packUnorm2x16", "pack2x16unorm"),
+                 ("unpackUnorm2x16", "unpack2x16unorm"),
+                 ("packSnorm2x16", "pack2x16snorm"),
+                 ("unpackSnorm2x16", "unpack2x16snorm")]:
+    result = replaceWord(result, g, t)
+  # Struct fields named like WGSL keywords were renamed in the
+  # generated struct declaration; rename member accesses too.
+  for s in st.structs:
+    for f in s.fields:
+      if f.name in WgslReservedNames:
+        var outStr = ""
+        var i = 0
+        let needle = "." & f.name
+        while i < result.len:
+          let j = result.find(needle, i)
+          if j < 0:
+            outStr.add result[i .. ^1]
+            break
+          let after = j + needle.len
+          if after < result.len and isIdentChar(result[after]):
+            outStr.add result[i ..< after]
+            i = after
+            continue
+          outStr.add result[i ..< j]
+          outStr.add ".rayndl_" & f.name
+          i = after
+        result = outStr
+
+proc wgslSamplerParamFuncs(st: GlslStage):
+    seq[tuple[name: string, samplerParams: seq[int]]] =
+  ## Helper functions taking sampler parameters (cross_stitching's
+  ## PostFX(sampler2D tex, ...)): WGSL passes texture and sampler
+  ## as two parameters, call sites expand the sampler argument.
+  for g in st.globals:
+    let brace = g.find('{')
+    if brace < 0: continue
+    let head = g[0 ..< brace].strip()
+    let paren = head.find('(')
+    if paren < 0: continue
+    let closeParen = head.rfind(')')
+    let nameParts = head[0 ..< paren].strip().splitWhitespace()
+    if nameParts.len < 2: continue
+    let paramStr = head[paren + 1 ..< closeParen].strip()
+    var samplerParams: seq[int]
+    if paramStr.len > 0 and paramStr != "void":
+      for i, param in splitTopCommas(paramStr):
+        let d = parseDecl(param & ";", st.constInts, st.defines)
+        if isSamplerType(d.typ): samplerParams.add i
+    if samplerParams.len > 0:
+      result.add (nameParts[^1], samplerParams)
+
+proc wgslEvalCondition(expr: string, st: GlslStage,
+                       localDefines: seq[(string, string)]): bool =
+  ## #if expression: defined(X), identifiers (define value or 0),
+  ## integer arithmetic, comparisons and logical operators.
+  var s = expr.strip()
+  # defined(X) / defined X
+  var outStr = ""
+  var i = 0
+  while i < s.len:
+    if s.continuesWith("defined", i) and
+       (i == 0 or not isIdentChar(s[i - 1])):
+      var j = i + 7
+      while j < s.len and s[j] in Whitespace: inc j
+      var name = ""
+      if j < s.len and s[j] == '(':
+        let close = s.find(')', j)
+        if close > j:
+          name = s[j + 1 ..< close].strip()
+          j = close + 1
+      else:
+        var e = j
+        while e < s.len and isIdentChar(s[e]): inc e
+        name = s[j ..< e]
+        j = e
+      var isDef = name in st.constInts
+      for (n, _) in st.defines & localDefines:
+        if n == name: isDef = true
+      outStr.add(if isDef: "1" else: "0")
+      i = j
+    else:
+      outStr.add s[i]
+      inc i
+  s = outStr
+  # Substitute define values, unknown identifiers become 0.
+  for _ in 0 ..< 4:
+    var changed = false
+    for (name, value) in st.defines & localDefines:
+      if containsWord(s, name):
+        s = replaceWord(s, name, "(" & value & ")")
+        changed = true
+    if not changed: break
+  var cleaned = ""
+  i = 0
+  while i < s.len:
+    if s[i].isAlphaAscii or s[i] == '_':
+      var j = i
+      while j < s.len and isIdentChar(s[j]): inc j
+      let word = s[i ..< j]
+      if word in st.constInts:
+        cleaned.add $st.constInts[word]
+      else:
+        cleaned.add "0"
+      i = j
+    else:
+      cleaned.add s[i]
+      inc i
+  s = cleaned
+  # Recursive descent: ||, &&, comparison, arithmetic via
+  # evalConstExpr on leaf spans.
+  proc evalOr(text: string): bool =
+    var depth = 0
+    var i = 0
+    while i + 1 < text.len:
+      case text[i]
+      of '(': inc depth
+      of ')': dec depth
+      of '|':
+        if depth == 0 and text[i + 1] == '|':
+          return evalOr(text[0 ..< i]) or
+                 evalOr(text[i + 2 .. ^1])
+      else: discard
+      inc i
+    depth = 0
+    i = 0
+    while i + 1 < text.len:
+      case text[i]
+      of '(': inc depth
+      of ')': dec depth
+      of '&':
+        if depth == 0 and text[i + 1] == '&':
+          return evalOr(text[0 ..< i]) and
+                 evalOr(text[i + 2 .. ^1])
+      else: discard
+      inc i
+    let t = text.strip()
+    if t.startsWith("!") and not t.startsWith("!="):
+      return not evalOr(t[1 .. ^1])
+    if t.startsWith("(") and t.endsWith(")"):
+      # Only strip when the parens wrap the whole expression.
+      var d = 0
+      var wraps = true
+      for j, c in t:
+        case c
+        of '(': inc d
+        of ')':
+          dec d
+          if d == 0 and j < t.len - 1: wraps = false
+        else: discard
+      if wraps: return evalOr(t[1 ..< t.len - 1])
+    depth = 0
+    i = 0
+    while i < t.len:
+      case t[i]
+      of '(': inc depth
+      of ')': dec depth
+      else:
+        if depth == 0:
+          let two = if i + 1 < t.len: t[i .. i + 1] else: ""
+          if two in ["==", "!=", "<=", ">="]:
+            let lhs = evalConstExpr(t[0 ..< i], st.constInts, @[])
+            let rhs = evalConstExpr(t[i + 2 .. ^1],
+                                    st.constInts, @[])
+            case two
+            of "==": return lhs == rhs
+            of "!=": return lhs != rhs
+            of "<=": return lhs <= rhs
+            else: return lhs >= rhs
+          if t[i] in {'<', '>'}:
+            let lhs = evalConstExpr(t[0 ..< i], st.constInts, @[])
+            let rhs = evalConstExpr(t[i + 1 .. ^1],
+                                    st.constInts, @[])
+            return if t[i] == '<': lhs < rhs else: lhs > rhs
+      inc i
+    evalConstExpr(t, st.constInts, @[]) != 0
+  evalOr(s)
+
+proc wgslPreprocess(src: string, st: GlslStage,
+                    localDefines: var seq[(string, string)]): string =
+  ## WGSL has no preprocessor: evaluate #if/#ifdef/#elif/#else/
+  ## #endif against the collected #defines, drop directive lines,
+  ## and record #defines found inside the body.
+  type Frame = object
+    parentActive, active, taken: bool
+  var stack: seq[Frame]
+  proc isActive(): bool =
+    stack.len == 0 or stack[^1].active
+  for line in src.splitLines():
+    let trimmed = line.strip()
+    if trimmed.startsWith("#"):
+      let rest = trimmed[1 .. ^1].strip()
+      var wordEnd = 0
+      while wordEnd < rest.len and isIdentChar(rest[wordEnd]):
+        inc wordEnd
+      let directive = rest[0 ..< wordEnd]
+      let arg = rest[wordEnd .. ^1].strip()
+      case directive
+      of "ifdef", "ifndef":
+        let parent = isActive()
+        var isDef = arg in st.constInts
+        for (n, _) in st.defines & localDefines:
+          if n == arg: isDef = true
+        let cond = if directive == "ifdef": isDef else: not isDef
+        stack.add Frame(parentActive: parent,
+                        active: parent and cond,
+                        taken: parent and cond)
+      of "if":
+        let parent = isActive()
+        let cond = parent and
+          wgslEvalCondition(arg, st, localDefines)
+        stack.add Frame(parentActive: parent, active: cond,
+                        taken: cond)
+      of "elif":
+        if stack.len > 0:
+          let f = stack[^1]
+          let cond = f.parentActive and not f.taken and
+            wgslEvalCondition(arg, st, localDefines)
+          stack[^1].active = cond
+          stack[^1].taken = f.taken or cond
+      of "else":
+        if stack.len > 0:
+          let f = stack[^1]
+          stack[^1].active = f.parentActive and not f.taken
+          stack[^1].taken = true
+      of "endif":
+        if stack.len > 0: stack.setLen(stack.len - 1)
+      of "define":
+        if isActive():
+          var nameEnd = 0
+          while nameEnd < arg.len and isIdentChar(arg[nameEnd]):
+            inc nameEnd
+          let name = arg[0 ..< nameEnd]
+          if name.len > 0 and
+             (nameEnd >= arg.len or arg[nameEnd] != '('):
+            let value = arg[nameEnd .. ^1].strip()
+            if value.len > 0:
+              localDefines.add (name, value)
+      else:
+        discard # version/extension/undef/...: dropped
+      continue
+    if isActive():
+      result.add line & "\n"
+
+const WgslInverseHelpers = """
+fn rayndlInverse2(m: mat2x2f) -> mat2x2f {
+    let det = m[0][0] * m[1][1] - m[1][0] * m[0][1];
+    return mat2x2f(vec2f(m[1][1], -m[0][1]),
+                   vec2f(-m[1][0], m[0][0])) / det;
+}
+fn rayndlInverse3(m: mat3x3f) -> mat3x3f {
+    let a = m[0][0]; let b = m[1][0]; let c = m[2][0];
+    let d = m[0][1]; let e = m[1][1]; let f = m[2][1];
+    let g = m[0][2]; let h = m[1][2]; let i = m[2][2];
+    let det = a * (e * i - f * h) - b * (d * i - f * g) +
+              c * (d * h - e * g);
+    return mat3x3f(
+        vec3f(e * i - f * h, f * g - d * i, d * h - e * g),
+        vec3f(c * h - b * i, a * i - c * g, b * g - a * h),
+        vec3f(b * f - c * e, c * d - a * f, a * e - b * d)) / det;
+}
+fn rayndlInverse4(m: mat4x4f) -> mat4x4f {
+    let a00 = m[0][0]; let a01 = m[1][0];
+    let a02 = m[2][0]; let a03 = m[3][0];
+    let a10 = m[0][1]; let a11 = m[1][1];
+    let a12 = m[2][1]; let a13 = m[3][1];
+    let a20 = m[0][2]; let a21 = m[1][2];
+    let a22 = m[2][2]; let a23 = m[3][2];
+    let a30 = m[0][3]; let a31 = m[1][3];
+    let a32 = m[2][3]; let a33 = m[3][3];
+    let b00 = a00 * a11 - a01 * a10;
+    let b01 = a00 * a12 - a02 * a10;
+    let b02 = a00 * a13 - a03 * a10;
+    let b03 = a01 * a12 - a02 * a11;
+    let b04 = a01 * a13 - a03 * a11;
+    let b05 = a02 * a13 - a03 * a12;
+    let b06 = a20 * a31 - a21 * a30;
+    let b07 = a20 * a32 - a22 * a30;
+    let b08 = a20 * a33 - a23 * a30;
+    let b09 = a21 * a32 - a22 * a31;
+    let b10 = a21 * a33 - a23 * a31;
+    let b11 = a22 * a33 - a23 * a32;
+    let det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 -
+              b04 * b07 + b05 * b06;
+    return mat4x4f(
+        vec4f(a11 * b11 - a12 * b10 + a13 * b09,
+              a02 * b10 - a01 * b11 - a03 * b09,
+              a31 * b05 - a32 * b04 + a33 * b03,
+              a22 * b04 - a21 * b05 - a23 * b03),
+        vec4f(a12 * b08 - a10 * b11 - a13 * b07,
+              a00 * b11 - a02 * b08 + a03 * b07,
+              a32 * b02 - a30 * b05 - a33 * b01,
+              a20 * b05 - a22 * b02 + a23 * b01),
+        vec4f(a10 * b10 - a11 * b08 + a13 * b06,
+              a01 * b08 - a00 * b10 - a03 * b06,
+              a30 * b04 - a31 * b02 + a33 * b00,
+              a21 * b02 - a20 * b04 - a23 * b00),
+        vec4f(a11 * b07 - a10 * b09 - a12 * b06,
+              a00 * b09 - a01 * b07 + a02 * b06,
+              a31 * b01 - a30 * b03 - a32 * b00,
+              a20 * b03 - a21 * b01 + a22 * b00)) / det;
+}
+"""
+
+
+proc transformBody(src: string, st: GlslStage, lang: TargetLang,
+                   extraNames: seq[string] = @[]): string
+
+proc wgslTransformGlobal(chunk: string, st: GlslStage): string =
+  ## One top-level GLSL chunk (struct, const/var global, helper
+  ## function) as WGSL. Uniforms/samplers/varyings/attributes are
+  ## not in globals (analyzeGlsl separated them); helpers may
+  ## reference them because they are module-scope in WGSL.
+  let trimmed = chunk.strip()
+  if trimmed.startsWith("struct"):
+    let brace = trimmed.find('{')
+    let closeBrace = trimmed.rfind('}')
+    let nameParts = trimmed[0 ..< brace].strip().splitWhitespace()
+    if nameParts.len < 2 or closeBrace < 0:
+      wgslGenError = "malformed struct declaration: " & trimmed
+      return ""
+    let fields = parseStructFields(
+      trimmed[brace + 1 ..< closeBrace], st.constInts, st.defines)
+    result = "struct " & nameParts[1] & " {\n"
+    for f in fields:
+      let ftype = if f.arrayLen > 0:
+                    "array<" & wgslType(f.glslType) & ", " &
+                      $f.arrayLen & ">"
+                  else: wgslType(f.glslType)
+      result.add "    " & wgslPrivateName(f.name) & ": " & ftype &
+                 ",\n"
+    result.add "}\n"
+    return
+  let brace = trimmed.find('{')
+  if brace >= 0:
+    let head = trimmed[0 ..< brace].strip()
+    let paren = head.find('(')
+    if paren < 0:
+      wgslGenError = "unsupported top-level block for WGSL: " & head
+      return ""
+    let closeParen = head.rfind(')')
+    let nameParts = head[0 ..< paren].strip().splitWhitespace()
+    if nameParts.len < 2:
+      wgslGenError = "malformed function declaration: " & head
+      return ""
+    let returnType = nameParts[^2]
+    let fname = nameParts[^1]
+    let paramStr = head[paren + 1 ..< closeParen].strip()
+    var params: seq[string]
+    var paramNames: seq[string]
+    var paramCopies: seq[string]
+    if paramStr.len > 0 and paramStr != "void":
+      for param in splitTopCommas(paramStr):
+        let d = parseDecl(param & ";", st.constInts, st.defines)
+        if "out" in d.qual or "inout" in d.qual:
+          wgslGenError = "out/inout parameter '" & d.name & "' of " &
+            fname & "() is not supported by the WGSL generator"
+          return ""
+        if isSamplerType(d.typ):
+          # Texture + sampler become two WGSL parameters; call
+          # sites expand the sampler argument (wgslExprTransform).
+          paramNames.add d.name
+          params.add d.name & "Tex: " &
+            (if d.typ == "samplerCube": "texture_cube<f32>"
+             else: "texture_2d<f32>") & ", " &
+            d.name & "Smp: sampler"
+          continue
+        if d.name.len == 0 or d.typ.len == 0:
+          wgslGenError = "malformed parameter of " & fname &
+            "(): " & param
+          return ""
+        if d.arrayLen < 0:
+          wgslGenError = "unsized array parameter '" & d.name &
+            "' of " & fname & "() is not supported by the WGSL " &
+            "generator"
+          return ""
+        paramNames.add d.name
+        let ptype = if d.arrayLen > 0:
+                      "array<" & wgslType(d.typ) & ", " &
+                        $d.arrayLen & ">"
+                    else: wgslType(d.typ)
+        # WGSL parameters are immutable, GLSL parameters are
+        # mutable copies: take a mutable local copy under the
+        # original name.
+        params.add "rayndlParam_" & d.name & ": " & ptype
+        paramCopies.add "    var " & wgslPrivateName(d.name) &
+          ": " & ptype & " = rayndlParam_" & d.name & ";\n"
+    let closeBrace = trimmed.rfind('}')
+    let inner = trimmed[brace + 1 ..< closeBrace]
+    result = "fn " & wgslPrivateName(fname) & "(" &
+      params.join(", ") & ")" &
+      (if returnType == "void": ""
+       else: " -> " & wgslType(returnType)) & " {\n" &
+      paramCopies.join("") &
+      transformBody(inner, st, tlWgsl, paramNames) & "}\n"
+    return
+  # Const or mutable global variable(s).
+  var p = WgslParser(src: trimmed, st: st)
+  var constDecl = false
+  if p.wgslPeekWord() == "const":
+    discard p.wgslReadWord()
+    constDecl = true
+  while p.wgslPeekWord() in ["highp", "mediump", "lowp"]:
+    discard p.wgslReadWord()
+  let typ = p.wgslReadWord()
+  let rest = p.wgslCollectUntilSemi()
+  for decl in splitTopCommas(rest):
+    var q = WgslParser(src: decl, st: st)
+    let name = q.wgslReadWord()
+    if name.len == 0: continue
+    q.wgslSkipWs()
+    var arraySize = ""
+    var isArray = false
+    if q.pos < decl.len and decl[q.pos] == '[':
+      isArray = true
+      let close = decl.find(']', q.pos)
+      if close >= 0:
+        arraySize = decl[q.pos + 1 ..< close].strip()
+        q.pos = close + 1
+        q.wgslSkipWs()
+    var init = ""
+    if q.pos < decl.len and decl[q.pos] == '=':
+      init = decl[q.pos + 1 .. ^1].strip()
+    if init.len > 0:
+      # Initializer expressions get the same WGSL treatment.
+      var initStage = st
+      init = transformBody(init & ";", initStage, tlWgsl).strip()
+      if init.endsWith(";"): init.setLen(init.len - 1)
+    let wtype = if isArray:
+                  "array<" & wgslType(typ) & ", " & arraySize & ">"
+                else: wgslType(typ)
+    result.add (if constDecl: "const " else: "var<private> ") &
+      wgslPrivateName(name) & ": " & wtype &
+      (if init.len > 0: " = " & init else: "") & ";\n"
+
+proc transformBody(src: string, st: GlslStage, lang: TargetLang,
+                   extraNames: seq[string] = @[]): string =
+  if lang == tlWgsl:
+    var localDefines: seq[(string, string)]
+    result = wgslPreprocess(src, st, localDefines)
+    result = expandFuncDefines(result, st)
+    let shadowed = declaredNamesIn(result, st) & extraNames
+    for (name, value) in st.defines & localDefines:
+      if name notin shadowed:
+        result = replaceWord(result, name, "(" & value & ")")
+    # Names that are legal GLSL identifiers but WGSL keywords:
+    # locals/params declared here, plus the module-scope private
+    # variables (varyings/attributes/outputs) and helper
+    # functions generateWgsl declared under rayndl_ names.
+    var reservedRenames: seq[string]
+    for name in shadowed:
+      if name in WgslReservedNames and name notin reservedRenames:
+        reservedRenames.add name
+    for v in st.varyings:
+      if v.name in WgslReservedNames and
+         v.name notin reservedRenames:
+        reservedRenames.add v.name
+    for a in st.attribs:
+      if a.name in WgslReservedNames and
+         a.name notin reservedRenames:
+        reservedRenames.add a.name
+    for o in st.outs:
+      if o.name in WgslReservedNames and
+         o.name notin reservedRenames:
+        reservedRenames.add o.name
+    for name in wgslHelperNames(st):
+      if name in WgslReservedNames and name notin reservedRenames:
+        reservedRenames.add name
+    result = rewriteStructAccess(result, st, lang)
+    result = rewriteUniformRefs(result, st, lang)
+    result = wgslStatementTransform(result, st)
+    result = transformTextureCalls(result, st, lang)
+    result = wgslExprTransform(result, st)
+    for name in reservedRenames:
+      result = replaceWord(result, name, "rayndl_" & name)
+    if st.fragment:
+      let outVar = if st.outs.len > 0:
+                     wgslPrivateName(st.outs[0].name)
+                   else: "finalColor"
+      result = replaceWord(result, "gl_FragColor", outVar)
+      result = replaceWord(result, "gl_FragDepth",
+                           "rayndlFragDepth")
+      result = replaceWord(result, "gl_FrontFacing",
+                           "rayndlFrontFacing")
+    else:
+      result = replaceWord(result, "gl_Position",
+                           "rayndlPosition")
+      result = replaceWord(result, "gl_PointSize",
+                           "rayndlPointSize")
+    result = replaceWord(result, "gl_FragCoord", "rayndlFragCoord")
+    result = replaceWord(result, "gl_InstanceID",
+                         "rayndlInstanceId")
+    result = replaceWord(result, "gl_VertexID", "rayndlVertexId")
+    return
   result = expandFuncDefines(src, st)
   let shadowed = declaredNamesIn(result, st)
   for (name, value) in st.defines:
@@ -1557,6 +3038,21 @@ proc uniformBlockDecl(st: GlslStage, lang: TargetLang): string =
              "RayndlUniforms {\n" & decls.join("") & "} rayndlU;\n"
   of tlMsl:
     result = "struct RayndlUniforms {\n" & decls.join("") & "};\n"
+  of tlWgsl:
+    var wdecls: seq[string]
+    seen = @[]
+    for u in st.uniforms:
+      if u.blockName in seen: continue
+      seen.add u.blockName
+      let t = blockType(u.glslType, langIndex(lang))
+      wdecls.add "    u_" & u.blockName & ": " &
+        (if u.blockArrayLen > 0:
+           "array<" & t & ", " & $u.blockArrayLen & ">"
+         else: t) & ",\n"
+    let group = if st.fragment: 3 else: 1
+    result = "struct RayndlUniforms {\n" & wdecls.join("") &
+             "}\n@group(" & $group & ") @binding(0) " &
+             "var<uniform> rayndlU: RayndlUniforms;\n"
   of tlHlsl:
     let space = if st.fragment: 3 else: 1
     result = "cbuffer RayndlUniforms : register(b0, space" & $space &
@@ -1585,9 +3081,13 @@ proc storageDeclGlsl(st: GlslStage): string =
 proc zeroInit(glslType: string, lang: TargetLang): string =
   let t = if lang == tlGlsl450: glslType
           elif lang == tlMsl: mslType(glslType)
+          elif lang == tlWgsl: wgslType(glslType)
           else: hlslType(glslType)
   if glslType == "bool": "false"
-  elif isMatrixType(glslType): t & "(0.0)"
+  elif isMatrixType(glslType):
+    # WGSL matrix constructors take columns, not a scalar;
+    # mat4x4f() is the zero matrix.
+    if lang == tlWgsl: t & "()" else: t & "(0.0)"
   elif typeComponents(glslType) == 1:
     if isIntegerType(glslType): "0" else: "0.0"
   else: t & "(0.0)"
@@ -1598,6 +3098,7 @@ proc convertExpr(expr, srcType, dstType: string,
   if srcType == dstType: return expr
   let dst = if lang == tlGlsl450: dstType
             elif lang == tlMsl: mslType(dstType)
+            elif lang == tlWgsl: wgslType(dstType)
             else: hlslType(dstType)
   let srcComps = typeComponents(srcType)
   let dstComps = typeComponents(dstType)
@@ -1644,7 +3145,10 @@ proc attribLocalDecls(st: GlslStage, lang: TargetLang,
   for a in st.attribs:
     let t = if lang == tlGlsl450: a.glslType
             elif lang == tlMsl: mslType(a.glslType)
+            elif lang == tlWgsl: wgslType(a.glslType)
             else: hlslType(a.glslType)
+    let aname = if lang == tlWgsl: wgslPrivateName(a.name)
+                else: a.name
     if a.name in srcNames:
       let srcType = if a.name in ["vertexTexCoord", "vertexTexCoord2"]:
                       "vec2"
@@ -1656,17 +3160,17 @@ proc attribLocalDecls(st: GlslStage, lang: TargetLang,
       if isIntegerType(a.glslType) and
          not isIntegerType(srcType):
         expr = t & "(" & expr & ")"
-      result.add "    " & (if declare: t & " " else: "") & a.name &
+      result.add "    " & (if declare: t & " " else: "") & aname &
                  " = " & expr & ";\n"
     else:
-      result.add "    " & (if declare: t & " " else: "") & a.name &
+      result.add "    " & (if declare: t & " " else: "") & aname &
                  " = " & zeroInit(a.glslType, lang) & ";\n"
 
 proc staticMvpExpr(st: GlslStage, lang: TargetLang): string =
   ## The mvp the static variant presets gl_Position from: the
   ## shader's own mvp uniform when declared, else the internal
   ## rayndlStaticMvp appended at load (see loadShaderInternal).
-  let prefix = if lang == tlHlsl: "" else: "rayndlU."
+  let prefix = uniformPrefix(lang)
   for u in st.uniforms:
     if u.name == "mvp": return prefix & "mvp"
   prefix & "rayndlStaticMvp"
@@ -1674,7 +3178,7 @@ proc staticMvpExpr(st: GlslStage, lang: TargetLang): string =
 proc staticModelExpr(st: GlslStage, lang: TargetLang): string =
   ## instanceTransform in the static variant: the draw transform,
   ## i.e. matModel (or the internal rayndlStaticModel).
-  let prefix = if lang == tlHlsl: "" else: "rayndlU."
+  let prefix = uniformPrefix(lang)
   for u in st.uniforms:
     if u.name == "matModel": return prefix & "matModel"
   prefix & "rayndlStaticModel"
@@ -2168,6 +3672,389 @@ proc generateHlsl(st: GlslStage, staticVariant: bool = false,
       result.add "    output." & v.name & " = " & v.name & ";\n"
     result.add "    return output;\n}\n"
 
+proc storageDeclWgsl(st: GlslStage): string =
+  ## SSBO blocks after the sampler pairs in the stage's group
+  ## (SDL_GPU WGSL order: texture/sampler pairs, then storage
+  ## buffers), whatever binding the GLSL declared — that index is
+  ## what rlBindShaderBuffer matches against. WGSL storage layout
+  ## matches std430 for the common scalar/vector/matrix/array
+  ## field types.
+  let group = if st.fragment: 2 else: 0
+  var samplerCount = 0
+  for s in st.samplers:
+    samplerCount = max(samplerCount, s.slot + 1)
+  for i, sb in st.storage:
+    let binding = 2 * samplerCount + i
+    let access = if sb.readonly: "read" else: "read_write"
+    let fields = parseStructFields(sb.decl, st.constInts,
+                                   st.defines)
+    if fields.len == 0:
+      wgslGenError = "empty storage block " & sb.blockName
+      continue
+    for f in fields:
+      if f.glslType in ["bool", "bvec2", "bvec3", "bvec4"]:
+        wgslGenError = "bool field '" & f.name & "' in storage " &
+          "block " & sb.blockName & " is not host-shareable in WGSL"
+    if sb.instance.len == 0 and fields.len == 1:
+      # Body accesses the field name directly.
+      let f = fields[0]
+      let ftype = if f.arrayLen > 0:
+                    "array<" & wgslType(f.glslType) & ", " &
+                      $f.arrayLen & ">"
+                  elif sb.decl.contains('['):
+                    "array<" & wgslType(f.glslType) & ">"
+                  else: wgslType(f.glslType)
+      result.add "@group(" & $group & ") @binding(" & $binding &
+        ") var<storage, " & access & "> " &
+        wgslPrivateName(f.name) & ": " & ftype & ";\n"
+    elif sb.instance.len > 0:
+      let structName = "RayndlStorage" & $i
+      result.add "struct " & structName & " {\n"
+      for fi, f in fields:
+        let unsized = f.arrayLen == 0 and sb.decl.contains('[')
+        if unsized and fi < fields.len - 1:
+          wgslGenError = "unsized array field '" & f.name &
+            "' must be last in storage block " & sb.blockName &
+            " for WGSL"
+        let ftype = if f.arrayLen > 0:
+                      "array<" & wgslType(f.glslType) & ", " &
+                        $f.arrayLen & ">"
+                    elif unsized:
+                      "array<" & wgslType(f.glslType) & ">"
+                    else: wgslType(f.glslType)
+        result.add "    " & wgslPrivateName(f.name) & ": " &
+                   ftype & ",\n"
+      result.add "}\n@group(" & $group & ") @binding(" & $binding &
+        ") var<storage, " & access & "> " &
+        wgslPrivateName(sb.instance) & ": " & structName & ";\n"
+    else:
+      wgslGenError = "storage block " & sb.blockName & " without " &
+        "an instance name and with several fields is not " &
+        "supported by the WGSL generator; give it an instance name"
+
+proc generateWgsl(st: GlslStage, staticVariant: bool = false,
+                  instancedVariant: bool = false): string =
+  ## GLSL subset -> WGSL for the WebGPU backend. Samplers,
+  ## uniforms and storage follow the SDL_GPU WGSL group/binding
+  ## convention (see module header); varyings/attributes/outputs
+  ## and the gl_ builtins become module-scope private variables
+  ## so helper functions can reference them exactly as in GLSL,
+  ## and the user main() body becomes rayndlMainBody() so an
+  ## early return still assembles the stage output. Unsupported
+  ## constructs log a clear error and return "".
+  wgslGenError = ""
+  let customs = ioVaryingsOf(st)
+  let locs = varyingLocations(customs)
+  let outs = if st.outs.len > 0: st.outs
+             else: @[OutInfo(name: "finalColor", glslType: "vec4",
+                             location: 0)]
+  let fragDepth = st.fragment and usesWord(st, "gl_FragDepth")
+  let frontFacing = st.fragment and usesWord(st, "gl_FrontFacing")
+  # Unsupported constructs: fail loudly instead of misrendering.
+  var declared: seq[string]
+  for u in st.uniforms: declared.add u.name
+  for s in st.samplers: declared.add s.name
+  for v in st.varyings: declared.add v.name
+  for a in st.attribs: declared.add a.name
+  for o in st.outs: declared.add o.name
+  for name in wgslHelperNames(st): declared.add name
+  let allCode = st.body & "\n" & st.globals.join("\n")
+  for bad in ["textureProj", "textureGrad", "textureOffset",
+              "textureProjLod", "textureProjGrad", "texelFetchOffset",
+              "textureQueryLod", "textureQueryLevels",
+              "interpolateAtCentroid", "interpolateAtSample",
+              "interpolateAtOffset", "outerProduct",
+              "frexp", "isnan", "isinf", "uaddCarry", "usubBorrow",
+              "umulExtended", "imulExtended", "bitfieldExtract",
+              "bitfieldInsert", "bitfieldReverse"]:
+    if bad notin declared and containsCall(allCode, bad):
+      shaderError("GLSL -> WGSL: " & bad &
+                  " is not supported by the WGSL generator")
+      return ""
+  for bad in ["gl_PrimitiveID", "gl_ClipDistance", "gl_CullDistance",
+              "gl_Layer", "gl_ViewportIndex", "gl_SampleID",
+              "gl_SamplePosition", "gl_HelperInvocation"]:
+    if containsWord(allCode, bad):
+      shaderError("GLSL -> WGSL: " & bad &
+                  " has no WebGPU equivalent")
+      return ""
+  if st.fragment:
+    for bad in ["gl_InstanceID", "gl_VertexID", "gl_Position",
+                "gl_PointSize"]:
+      if containsWord(allCode, bad):
+        shaderError("GLSL -> WGSL: " & bad &
+                    " is not available in fragment shaders")
+        return ""
+  else:
+    for bad in ["gl_FragCoord", "gl_FragDepth", "gl_FrontFacing",
+                "gl_FragColor"]:
+      if containsWord(allCode, bad):
+        shaderError("GLSL -> WGSL: " & bad &
+                    " is not available in vertex shaders")
+        return ""
+  for v in customs:
+    if v.glslType in ["bool", "bvec2", "bvec3", "bvec4"]:
+      shaderError("GLSL -> WGSL: bool varying " & v.name &
+                  " cannot cross stages in WGSL")
+      return ""
+  for o in outs:
+    if o.glslType in ["bool", "bvec2", "bvec3", "bvec4"]:
+      shaderError("GLSL -> WGSL: bool fragment output " & o.name &
+                  " is not supported")
+      return ""
+  for a in st.attribs:
+    if a.glslType in ["bool", "bvec2", "bvec3", "bvec4"]:
+      shaderError("GLSL -> WGSL: bool vertex attribute " & a.name &
+                  " is not supported")
+      return ""
+  if not st.fragment and usesWord(st, "gl_PointSize"):
+    logMsg("shader: gl_PointSize is ignored on WebGPU " &
+           "(points are always 1px)")
+  # Flattened IO fields for custom varyings: WGSL stage IO cannot
+  # carry matrices or arrays, so they split into one field per
+  # column/element at consecutive locations (the same locations
+  # varyingLocations reserved for GLSL 450).
+  type IoField = object
+    fieldName, fieldType: string
+    location: int
+    varying: int
+    element, column: int
+  var ioFields: seq[IoField]
+  for vi, v in customs:
+    let cols = typeColumns(v.glslType)
+    let elems = max(v.arrayLen, 1)
+    let total = cols * elems
+    var idx = 0
+    for elem in 0 ..< elems:
+      for col in 0 ..< cols:
+        let ftype = if isMatrixType(v.glslType):
+                      wgslType("vec" & $cols)
+                    else: wgslType(v.glslType)
+        ioFields.add IoField(
+          fieldName: "rayndlIO_" & v.name &
+            (if total > 1: "_" & $idx else: ""),
+          fieldType: ftype, location: locs[vi] + idx,
+          varying: vi, element: elem, column: col)
+        inc idx
+  proc ioDecl(v: VaryingInfo): string =
+    let flat = if v.flat or isIntegerType(v.glslType):
+                 "@interpolate(flat) " else: ""
+    for f in ioFields:
+      if customs[f.varying].name == v.name:
+        result.add "    " & flat & "@location(" & $f.location &
+                   ") " & f.fieldName & ": " & f.fieldType & ",\n"
+  proc varyingType(v: VaryingInfo): string =
+    if v.arrayLen > 0:
+      "array<" & wgslType(v.glslType) & ", " & $v.arrayLen & ">"
+    else: wgslType(v.glslType)
+  proc copyIn(v: VaryingInfo): string =
+    ## FSIn fields -> private varying variable.
+    let elems = max(v.arrayLen, 1)
+    var elemExprs: seq[string]
+    for elem in 0 ..< elems:
+      var colExprs: seq[string]
+      for f in ioFields:
+        if customs[f.varying].name == v.name and
+           f.element == elem:
+          colExprs.add "in." & f.fieldName
+      elemExprs.add(if isMatrixType(v.glslType):
+                      wgslType(v.glslType) & "(" &
+                        colExprs.join(", ") & ")"
+                    else: colExprs[0])
+    let expr = if v.arrayLen > 0:
+                 "array<" & wgslType(v.glslType) & ", " &
+                   $v.arrayLen & ">(" & elemExprs.join(", ") & ")"
+               else: elemExprs[0]
+    "    " & wgslPrivateName(v.name) & " = " & expr & ";\n"
+  proc copyOut(v: VaryingInfo): string =
+    ## Private varying variable -> VSOut fields.
+    for f in ioFields:
+      if customs[f.varying].name != v.name: continue
+      var expr = wgslPrivateName(v.name)
+      if v.arrayLen > 0: expr.add "[" & $f.element & "]"
+      if isMatrixType(v.glslType):
+        expr.add "[" & $f.column & "]"
+      result.add "    out." & f.fieldName & " = " & expr & ";\n"
+  if st.fragment:
+    result.add "struct FSIn {\n" &
+               "    @builtin(position) rayndlFragPosition: vec4f,\n" &
+               "    @location(0) rayndlInColor: vec4f,\n" &
+               "    @location(1) rayndlInUV: vec2f,\n"
+    for v in customs:
+      if v.name in st.droppedVaryings: continue
+      result.add ioDecl(v)
+    if frontFacing:
+      result.add "    @builtin(front_facing) " &
+                 "rayndlFrontFacingIn: bool,\n"
+    result.add "}\nstruct FSOut {\n"
+    for o in outs:
+      result.add "    @location(" & $o.location & ") rayndlOut_" &
+                 o.name & ": " & wgslType(o.glslType) & ",\n"
+    if fragDepth:
+      result.add "    @builtin(frag_depth) rayndlOutDepth: f32,\n"
+    result.add "}\n"
+  else:
+    var mask = attribMaskOf(st)
+    if staticVariant:
+      mask = mask or (1'u32 shl 4)
+      if instancedVariant:
+        mask = mask or (0b1111'u32 shl 9)
+      else:
+        mask = mask and not (0b1111'u32 shl 9)
+    result.add "struct VSIn {\n"
+    if not staticVariant:
+      result.add "    @location(0) rayndlInPos: vec4f,\n"
+    result.add "    @location(1) rayndlInColor: vec4f,\n" &
+               "    @location(2) rayndlInUV: vec2f,\n"
+    const extraInputs = [
+      (3, "vec2f", "rayndlInUV2"), (4, "vec4f", "rayndlInModelPos"),
+      (5, "vec4f", "rayndlInNormal"), (6, "vec4f", "rayndlInTangent"),
+      (7, "vec4f", "rayndlInBoneIds"),
+      (8, "vec4f", "rayndlInBoneWeights"),
+      (9, "vec4f", "rayndlInInst0"), (10, "vec4f", "rayndlInInst1"),
+      (11, "vec4f", "rayndlInInst2"), (12, "vec4f", "rayndlInInst3")]
+    for (loc, typ, name) in extraInputs:
+      if (mask and (1'u32 shl loc)) != 0:
+        result.add "    @location(" & $loc & ") " & name & ": " &
+                   typ & ",\n"
+    if usesWord(st, "gl_InstanceID"):
+      result.add "    @builtin(instance_index) " &
+                 "rayndlInstanceIndex: u32,\n"
+    if usesWord(st, "gl_VertexID"):
+      result.add "    @builtin(vertex_index) " &
+                 "rayndlVertexIndex: u32,\n"
+    result.add "}\nstruct VSOut {\n" &
+               "    @builtin(position) rayndlOutPosition: vec4f,\n" &
+               "    @location(0) rayndlOutColor: vec4f,\n" &
+               "    @location(1) rayndlOutUV: vec2f,\n"
+    for v in customs:
+      result.add ioDecl(v)
+    result.add "}\n"
+  result.add uniformBlockDecl(st, tlWgsl)
+  let samplerGroup = if st.fragment: 2 else: 0
+  for s in st.samplers:
+    result.add "@group(" & $samplerGroup & ") @binding(" &
+      $(2 * s.slot) & ") var " & s.name & "Tex: " &
+      (if s.cube: "texture_cube<f32>" else: "texture_2d<f32>") &
+      ";\n@group(" & $samplerGroup & ") @binding(" &
+      $(2 * s.slot + 1) & ") var " & s.name & "Smp: sampler;\n"
+  result.add storageDeclWgsl(st)
+  # Module-scope private state (see proc doc).
+  result.add "var<private> fragColor: vec4f;\n" &
+             "var<private> fragTexCoord: vec2f;\n"
+  if st.fragment:
+    result.add "var<private> rayndlFragCoord: vec4f;\n" &
+               "var<private> rayndlFragDepth: f32;\n" &
+               "var<private> rayndlFrontFacing: bool;\n"
+    for o in outs:
+      if o.name notin ["fragColor", "fragTexCoord"]:
+        result.add "var<private> " & wgslPrivateName(o.name) &
+                   ": " & wgslType(o.glslType) & ";\n"
+  else:
+    result.add "var<private> rayndlPosition: vec4f;\n" &
+               "var<private> rayndlPointSize: f32;\n" &
+               "var<private> rayndlInstanceId: i32;\n" &
+               "var<private> rayndlVertexId: i32;\n"
+    for a in st.attribs:
+      result.add "var<private> " & wgslPrivateName(a.name) & ": " &
+                 wgslType(a.glslType) & ";\n"
+  for v in customs:
+    result.add "var<private> " & wgslPrivateName(v.name) & ": " &
+               varyingType(v) & ";\n"
+  if "inverse" notin declared and containsCall(allCode, "inverse"):
+    result.add WgslInverseHelpers
+  for g in st.globals:
+    result.add wgslTransformGlobal(g, st)
+  result.add "fn rayndlMainBody() {\n" &
+             transformBody(st.body, st, tlWgsl) & "}\n"
+  if st.fragment:
+    result.add "@fragment fn main(in: FSIn) -> FSOut {\n"
+    result.add "    rayndlFragCoord = in.rayndlFragPosition;\n"
+    if frontFacing:
+      result.add "    rayndlFrontFacing = in.rayndlFrontFacingIn;\n"
+    var outNames: seq[string]
+    for o in outs: outNames.add o.name
+    if "fragColor" notin outNames:
+      result.add "    fragColor = in.rayndlInColor;\n"
+    if "fragTexCoord" notin outNames:
+      result.add "    fragTexCoord = in.rayndlInUV;\n"
+    for v in customs:
+      if v.name in st.droppedVaryings:
+        result.add "    " & wgslPrivateName(v.name) & " = " &
+          (if v.arrayLen > 0:
+             "array<" & wgslType(v.glslType) & ", " &
+               $v.arrayLen & ">()"
+           else: zeroInit(v.glslType, tlWgsl)) & ";\n"
+      else:
+        result.add copyIn(v)
+    for o in outs:
+      result.add "    " & wgslPrivateName(o.name) & " = " &
+                 zeroInit(o.glslType, tlWgsl) & ";\n"
+    if fragDepth:
+      result.add "    rayndlFragDepth = in.rayndlFragPosition.z;\n"
+    result.add "    rayndlMainBody();\n    var out: FSOut;\n"
+    for o in outs:
+      result.add "    out.rayndlOut_" & o.name & " = " &
+                 wgslPrivateName(o.name) & ";\n"
+    if fragDepth:
+      result.add "    out.rayndlOutDepth = rayndlFragDepth;\n"
+    result.add "    return out;\n}\n"
+  else:
+    result.add "@vertex fn main(in: VSIn) -> VSOut {\n"
+    result.add "    rayndlPosition = " &
+      (if staticVariant and instancedVariant:
+         staticMvpExpr(st, tlWgsl) &
+           " * mat4x4f(in.rayndlInInst0, in.rayndlInInst1, " &
+           "in.rayndlInInst2, in.rayndlInInst3) * " &
+           "vec4f(in.rayndlInModelPos.xyz, 1.0)"
+       elif staticVariant:
+         staticMvpExpr(st, tlWgsl) &
+           " * vec4f(in.rayndlInModelPos.xyz, 1.0)"
+       else: "in.rayndlInPos") & ";\n"
+    result.add "    rayndlPointSize = 1.0;\n"
+    if usesWord(st, "gl_InstanceID"):
+      result.add "    rayndlInstanceId = " &
+                 "i32(in.rayndlInstanceIndex);\n"
+    if usesWord(st, "gl_VertexID"):
+      result.add "    rayndlVertexId = i32(in.rayndlVertexIndex);\n"
+    var srcNames = initTable[string, string]()
+    srcNames["vertexColor"] = "in.rayndlInColor"
+    srcNames["vertexTexCoord"] = "in.rayndlInUV"
+    srcNames["vertexPosition"] = "in.rayndlInModelPos"
+    srcNames["vertexNormal"] = "in.rayndlInNormal"
+    srcNames["vertexTangent"] = "in.rayndlInTangent"
+    srcNames["vertexTexCoord2"] = "in.rayndlInUV2"
+    srcNames["vertexBoneIds"] =
+      if staticVariant: "floor(in.rayndlInBoneIds * 255.0 + 0.5)"
+      else: "in.rayndlInBoneIds"
+    srcNames["vertexBoneWeights"] = "in.rayndlInBoneWeights"
+    srcNames["instanceTransform"] =
+      if staticVariant and not instancedVariant:
+        staticModelExpr(st, tlWgsl)
+      else:
+        "mat4x4f(in.rayndlInInst0, in.rayndlInInst1, " &
+        "in.rayndlInInst2, in.rayndlInInst3)"
+    result.add attribLocalDecls(st, tlWgsl, srcNames,
+                                declare = false)
+    result.add "    fragColor = in.rayndlInColor;\n" &
+               "    fragTexCoord = in.rayndlInUV;\n"
+    for v in customs:
+      result.add "    " & wgslPrivateName(v.name) & " = " &
+        (if v.arrayLen > 0:
+           "array<" & wgslType(v.glslType) & ", " & $v.arrayLen &
+             ">()"
+         else: zeroInit(v.glslType, tlWgsl)) & ";\n"
+    result.add "    rayndlMainBody();\n    var out: VSOut;\n" &
+               "    out.rayndlOutPosition = rayndlPosition;\n" &
+               "    out.rayndlOutColor = fragColor;\n" &
+               "    out.rayndlOutUV = fragTexCoord;\n"
+    for v in customs:
+      result.add copyOut(v)
+    result.add "    return out;\n}\n"
+  if wgslGenError.len > 0:
+    shaderError("GLSL -> WGSL: " & wgslGenError)
+    return ""
+
 proc transpileGlslToMsl*(code: string, fragment: bool): string =
   ## rayndl extra: transpiles the documented GLSL subset to MSL
   ## (empty string + logged error when outside the subset). Used by
@@ -2204,6 +4091,9 @@ type ReflectedStage = object
   samplers: seq[SamplerInfo]
   storage: seq[StorageInfo]
   attribs: seq[(string, int)]
+  varyings: seq[(string, int)] ## WGSL stage IO @location fields
+  uniformSize: int             ## WGSL uniform block size (0 =
+                               ## recompute with layoutUniforms)
 
 proc reflectSpirv(code: string, fragment: bool): ReflectedStage =
   ## Minimal SPIR-V reflection for user-supplied SPIR-V shaders
@@ -2466,6 +4356,614 @@ proc reflectMsl(code: string, fragment: bool): ReflectedStage =
         result.attribs.add (nameParts[^1], loc)
       i = close + 3
 
+proc reflectWgsl(code: string, fragment: bool): ReflectedStage =
+  ## WGSL reflection for user/lights WGSL following the SDL_GPU
+  ## group/binding convention (see module header): one
+  ## var<uniform> struct in group 1/3 binding 0 (fields, nested
+  ## structs and arrays flattened with WGSL uniform layout so
+  ## GetShaderLocation works by name), texture/sampler pairs in
+  ## group 0/2 at bindings 2*slot / 2*slot+1, storage buffers
+  ## after the pairs, vertex @location inputs, stage varyings.
+  ## Anything outside that convention is a clear error, not a
+  ## silent descriptor mismatch.
+  result.ok = true
+  let stage = if fragment: 1 else: 0
+  # Strip comments (WGSL block comments nest).
+  var src = newStringOfCap(code.len)
+  var ci = 0
+  while ci < code.len:
+    if ci + 1 < code.len and code[ci] == '/' and code[ci + 1] == '/':
+      while ci < code.len and code[ci] != '\n': inc ci
+    elif ci + 1 < code.len and code[ci] == '/' and
+         code[ci + 1] == '*':
+      var depth = 1
+      ci += 2
+      while ci < code.len and depth > 0:
+        if ci + 1 < code.len and code[ci] == '/' and
+           code[ci + 1] == '*':
+          inc depth; ci += 2
+        elif ci + 1 < code.len and code[ci] == '*' and
+             code[ci + 1] == '/':
+          dec depth; ci += 2
+        else:
+          if code[ci] == '\n': src.add '\n'
+          inc ci
+    else:
+      src.add code[ci]
+      inc ci
+  type
+    WgslField = object
+      name, typ: string
+      location: int
+      alignAttr, sizeAttr: int
+    WgslStruct = object
+      name: string
+      fields: seq[WgslField]
+    WgslVar = object
+      name, typ, addressSpace, access: string
+      group, binding: int
+  var structs: seq[WgslStruct]
+  var aliases = initTable[string, string]()
+  var constInts = initTable[string, int]()
+  var vars: seq[WgslVar]
+  var entryStage = ""      ## "vertex"/"fragment" of fn main
+  var attribs: seq[(string, int)]
+  var varyings: seq[(string, int)]
+  proc findWgslStruct(name: string): int =
+    for i, s in structs:
+      if s.name == name: return i
+    -1
+  proc splitAngle(src: string): seq[string] =
+    ## Top-level comma split inside <...>: splitTopCommas also
+    ## tracks <> via bracket depth of ()[]{} only, so track here.
+    var depth = 0
+    var start = 0
+    for i, c in src:
+      case c
+      of '<', '(', '[': inc depth
+      of '>', ')', ']': dec depth
+      of ',':
+        if depth == 0:
+          result.add src[start ..< i].strip()
+          start = i + 1
+      else: discard
+    result.add src[start .. ^1].strip()
+  proc parseAttrs(text: string): seq[tuple[name, args: string]] =
+    var i = 0
+    while i < text.len:
+      if text[i] == '@':
+        var j = i + 1
+        while j < text.len and isIdentChar(text[j]): inc j
+        let name = text[i + 1 ..< j]
+        var args = ""
+        var k = j
+        while k < text.len and text[k] in Whitespace: inc k
+        if k < text.len and text[k] == '(':
+          var depth = 0
+          var e = k
+          while e < text.len:
+            case text[e]
+            of '(': inc depth
+            of ')':
+              dec depth
+              if depth == 0: break
+            else: discard
+            inc e
+          args = text[k + 1 ..< e].strip()
+          j = e + 1
+        result.add (name, args)
+        i = j
+      else:
+        inc i
+  proc attrInt(attrs: seq[tuple[name, args: string]],
+               name: string): int =
+    for (n, args) in attrs:
+      if n == name:
+        try: return parseInt(args.strip())
+        except ValueError: return -1
+    -1
+  proc parseFields(inner: string): seq[WgslField] =
+    for part in splitAngle(inner):
+      let p = part.strip()
+      if p.len == 0: continue
+      let colon = p.rfind(':')
+      if colon < 0: continue
+      # Field name is the last identifier before the colon
+      # (attributes precede it).
+      let before = p[0 ..< colon].strip()
+      var nameStart = before.len
+      while nameStart > 0 and isIdentChar(before[nameStart - 1]):
+        dec nameStart
+      let attrs = parseAttrs(before[0 ..< nameStart])
+      result.add WgslField(
+        name: before[nameStart .. ^1],
+        typ: p[colon + 1 .. ^1].strip(),
+        location: attrInt(attrs, "location"),
+        alignAttr: attrInt(attrs, "align"),
+        sizeAttr: attrInt(attrs, "size"))
+  # Top-level scan: attributes, then struct/alias/const/var/fn.
+  var pos = 0
+  proc skipWs() =
+    while pos < src.len and src[pos] in Whitespace: inc pos
+  proc readWord(): string =
+    skipWs()
+    let start = pos
+    while pos < src.len and isIdentChar(src[pos]): inc pos
+    src[start ..< pos]
+  proc collectBalanced(open, close: char): string =
+    ## Inner text of the balanced group at the cursor.
+    skipWs()
+    if pos >= src.len or src[pos] != open: return ""
+    var depth = 0
+    let start = pos + 1
+    var i = pos
+    while i < src.len:
+      if src[i] == open: inc depth
+      elif src[i] == close:
+        dec depth
+        if depth == 0:
+          result = src[start ..< i]
+          pos = i + 1
+          return
+      inc i
+    result = src[start .. ^1]
+    pos = src.len
+  proc collectUntilSemi(): string =
+    var depth = 0
+    let start = pos
+    var i = pos
+    while i < src.len:
+      case src[i]
+      of '(', '[', '{': inc depth
+      of ')', ']', '}': dec depth
+      of ';':
+        if depth == 0:
+          result = src[start ..< i]
+          pos = i + 1
+          return
+      else: discard
+      inc i
+    result = src[start .. ^1]
+    pos = src.len
+  while true:
+    skipWs()
+    if pos >= src.len: break
+    if src[pos] == ';':
+      inc pos
+      continue
+    # Attributes preceding the declaration.
+    var attrText = ""
+    while pos < src.len and src[pos] == '@':
+      let start = pos
+      inc pos
+      discard readWord()
+      skipWs()
+      if pos < src.len and src[pos] == '(':
+        discard collectBalanced('(', ')')
+      attrText.add src[start ..< pos] & " "
+      skipWs()
+    let attrs = parseAttrs(attrText)
+    let keyword = readWord()
+    case keyword
+    of "struct":
+      let name = readWord()
+      let inner = collectBalanced('{', '}')
+      structs.add WgslStruct(name: name, fields: parseFields(inner))
+    of "alias":
+      let name = readWord()
+      skipWs()
+      if pos < src.len and src[pos] == '=': inc pos
+      aliases[name] = collectUntilSemi().strip()
+    of "const", "override":
+      let name = readWord()
+      let rest = collectUntilSemi()
+      let eq = rest.find('=')
+      if eq >= 0:
+        let v = evalConstExpr(rest[eq + 1 .. ^1].strip(),
+                              constInts, @[])
+        if v >= 0: constInts[name] = v
+    of "var":
+      var addressSpace, access = ""
+      skipWs()
+      if pos < src.len and src[pos] == '<':
+        let inner = collectBalanced('<', '>')
+        let parts = splitAngle(inner)
+        if parts.len > 0: addressSpace = parts[0]
+        if parts.len > 1: access = parts[1]
+      let name = readWord()
+      skipWs()
+      var typ = ""
+      if pos < src.len and src[pos] == ':':
+        inc pos
+        typ = collectUntilSemi().strip()
+        let eq = typ.find('=')
+        if eq >= 0: typ = typ[0 ..< eq].strip()
+      else:
+        discard collectUntilSemi()
+      vars.add WgslVar(name: name, typ: typ,
+        addressSpace: addressSpace, access: access,
+        group: attrInt(attrs, "group"),
+        binding: attrInt(attrs, "binding"))
+    of "fn":
+      let name = readWord()
+      let params = collectBalanced('(', ')')
+      skipWs()
+      var returnType = ""
+      if src.continuesWith("->", pos):
+        pos += 2
+        # Return type runs to the body brace; attributes may
+        # precede it (@builtin(position) vec4f).
+        let brace = src.find('{', pos)
+        if brace >= 0:
+          returnType = src[pos ..< brace].strip()
+          pos = brace
+      discard collectBalanced('{', '}')
+      if name == "main":
+        for (n, _) in attrs:
+          if n in ["vertex", "fragment"]: entryStage = n
+        # Stage IO from parameters and the return type.
+        for param in splitAngle(params):
+          let p = param.strip()
+          if p.len == 0: continue
+          let colon = p.rfind(':')
+          if colon < 0: continue
+          let before = p[0 ..< colon].strip()
+          var nameStart = before.len
+          while nameStart > 0 and
+                isIdentChar(before[nameStart - 1]):
+            dec nameStart
+          let pattrs = parseAttrs(before[0 ..< nameStart])
+          let pname = before[nameStart .. ^1]
+          let ptype = p[colon + 1 .. ^1].strip()
+          let loc = attrInt(pattrs, "location")
+          let structIdx = findWgslStruct(ptype)
+          if structIdx >= 0:
+            for f in structs[structIdx].fields:
+              if f.location >= 0:
+                if fragment: varyings.add (f.name, f.location)
+                else: attribs.add (f.name, f.location)
+          elif loc >= 0:
+            if fragment: varyings.add (pname, loc)
+            else: attribs.add (pname, loc)
+        let rattrs = parseAttrs(returnType)
+        var rtype = returnType
+        # Strip leading attributes from the return type text.
+        while rtype.startsWith("@"):
+          let close = rtype.find(')')
+          if close < 0: break
+          rtype = rtype[close + 1 .. ^1].strip()
+        let rloc = attrInt(rattrs, "location")
+        let rstruct = findWgslStruct(rtype)
+        if rstruct >= 0:
+          for f in structs[rstruct].fields:
+            if f.location >= 0 and not fragment:
+              varyings.add (f.name, f.location)
+        elif rloc >= 0 and not fragment:
+          varyings.add ("main", rloc)
+    of "enable", "diagnostic", "requires":
+      discard collectUntilSemi()
+    else:
+      # Unknown top-level construct: skip to ';' or a block.
+      var depth = 0
+      while pos < src.len:
+        case src[pos]
+        of '{': inc depth
+        of '}':
+          dec depth
+          if depth == 0:
+            inc pos
+            break
+        of ';':
+          if depth == 0:
+            inc pos
+            break
+        else: discard
+        inc pos
+  if entryStage.len == 0:
+    result.ok = false
+    result.error = "no @vertex/@fragment fn main entry point " &
+                   "found in WGSL"
+    return
+  if (entryStage == "fragment") != fragment:
+    result.ok = false
+    result.error = "WGSL fn main is @" & entryStage & " but a " &
+      (if fragment: "fragment" else: "vertex") &
+      " stage was requested (entrypoint is \"main\")"
+    return
+  result.attribs = attribs
+  result.varyings = varyings
+  # ---- type layout (WGSL uniform address space) ----
+  proc resolveAlias(typ: string): string =
+    result = typ.strip()
+    for _ in 0 ..< 8:
+      if result in aliases: result = aliases[result].strip()
+      else: break
+  proc baseGlslType(typ: string): string =
+    ## Scalar/vector/matrix WGSL type -> GLSL type name, "" when
+    ## not a host-shareable numeric type we can reflect.
+    let t = resolveAlias(typ).replace(" ", "")
+    case t
+    of "f32": "float"
+    of "i32": "int"
+    of "u32": "uint"
+    of "bool": "bool"
+    of "vec2f", "vec2<f32>": "vec2"
+    of "vec3f", "vec3<f32>": "vec3"
+    of "vec4f", "vec4<f32>": "vec4"
+    of "vec2i", "vec2<i32>": "ivec2"
+    of "vec3i", "vec3<i32>": "ivec3"
+    of "vec4i", "vec4<i32>": "ivec4"
+    of "vec2u", "vec2<u32>": "uvec2"
+    of "vec3u", "vec3<u32>": "uvec3"
+    of "vec4u", "vec4<u32>": "uvec4"
+    of "vec2<bool>": "bvec2"
+    of "vec3<bool>": "bvec3"
+    of "vec4<bool>": "bvec4"
+    of "mat2x2f", "mat2x2<f32>": "mat2"
+    of "mat3x3f", "mat3x3<f32>": "mat3"
+    of "mat4x4f", "mat4x4<f32>": "mat4"
+    else: ""
+  proc roundUp(n, align: int): int =
+    (n + align - 1) div align * align
+  proc typeLayout(typ: string, depth: int = 0):
+      tuple[align, size, stride: int, ok: bool] =
+    ## Align/size/element-stride in the uniform address space.
+    ## Matches layoutUniforms (std140) for scalar/vector/matrix/
+    ## array-of-those; nested structs additionally round their
+    ## size up to their (16-rounded) alignment, as WGSL requires.
+    if depth > 16: return
+    let t = resolveAlias(typ)
+    let glsl = baseGlslType(t)
+    if glsl.len > 0:
+      if glsl in ["bool", "bvec2", "bvec3", "bvec4"]: return
+      let comps = typeComponents(glsl)
+      if isMatrixType(glsl):
+        return (16, typeColumns(glsl) * 16,
+                typeColumns(glsl) * 16, true)
+      case comps
+      of 1: return (4, 4, 16, true)
+      of 2: return (8, 8, 16, true)
+      of 3: return (16, 12, 16, true)
+      else: return (16, 16, 16, true)
+    if t.startsWith("array<") and t.endsWith(">"):
+      let parts = splitAngle(t[6 ..< t.len - 1])
+      if parts.len != 2: return # runtime-sized: not uniform
+      let count = evalConstExpr(parts[1], constInts, @[])
+      if count <= 0: return
+      let elem = typeLayout(parts[0], depth + 1)
+      if not elem.ok: return
+      let align = roundUp(elem.align, 16)
+      let stride = roundUp(elem.size, 16)
+      return (align, stride * count, stride, true)
+    let structIdx = findWgslStruct(t)
+    if structIdx >= 0:
+      var align = 1
+      var offset = 0
+      for f in structs[structIdx].fields:
+        let fl = typeLayout(f.typ, depth + 1)
+        if not fl.ok: return
+        var falign = fl.align
+        if f.alignAttr > 0: falign = max(falign, f.alignAttr)
+        align = max(align, falign)
+        offset = roundUp(offset, falign)
+        offset += (if f.sizeAttr > 0: f.sizeAttr else: fl.size)
+      align = roundUp(align, 16)
+      let size = roundUp(offset, align)
+      return (align, size, size, true)
+  var flattenError = ""
+  var flatUniforms: seq[UniformInfo]
+  proc flattenUniform(typ, prefix: string, baseOffset: int,
+                      depth: int = 0) =
+    ## UniformInfo entries for one uniform value at baseOffset.
+    if flattenError.len > 0 or depth > 16: return
+    let t = resolveAlias(typ)
+    let glsl = baseGlslType(t)
+    if glsl.len > 0:
+      if glsl in ["bool", "bvec2", "bvec3", "bvec4"]:
+        flattenError = "bool uniform '" & prefix &
+          "' is not host-shareable in WGSL"
+        return
+      let layout = typeLayout(t)
+      flatUniforms.add UniformInfo(name: prefix,
+        blockName: prefix, glslType: glsl, stage: stage,
+        offset: baseOffset, size: layout.size,
+        arrayStride: layout.stride)
+      return
+    if t.startsWith("array<") and t.endsWith(">"):
+      let parts = splitAngle(t[6 ..< t.len - 1])
+      if parts.len != 2:
+        flattenError = "runtime-sized array uniform '" & prefix &
+          "' is not valid in the uniform address space"
+        return
+      let count = evalConstExpr(parts[1], constInts, @[])
+      if count <= 0:
+        flattenError = "cannot resolve array size of uniform '" &
+          prefix & "': " & parts[1]
+        return
+      let elemType = resolveAlias(parts[0])
+      let elemGlsl = baseGlslType(elemType)
+      let layout = typeLayout(t)
+      if not layout.ok:
+        flattenError = "unsupported uniform array type '" & typ &
+          "' for '" & prefix & "'"
+        return
+      if elemGlsl.len > 0:
+        if elemGlsl in ["bool", "bvec2", "bvec3", "bvec4"]:
+          flattenError = "bool uniform array '" & prefix &
+            "' is not host-shareable in WGSL"
+          return
+        flatUniforms.add UniformInfo(name: prefix,
+          blockName: prefix, glslType: elemGlsl,
+          arrayLen: count, blockArrayLen: count, stage: stage,
+          offset: baseOffset,
+          size: typeLayout(elemType).size,
+          arrayStride: layout.stride)
+      elif findWgslStruct(elemType) >= 0:
+        for i in 0 ..< count:
+          flattenUniform(elemType, prefix & "[" & $i & "]",
+                         baseOffset + i * layout.stride,
+                         depth + 1)
+      else:
+        flattenError = "unsupported uniform array element type '" &
+          parts[0] & "' for '" & prefix & "'"
+      return
+    let structIdx = findWgslStruct(t)
+    if structIdx >= 0:
+      var offset = baseOffset
+      for f in structs[structIdx].fields:
+        let fl = typeLayout(f.typ, depth + 1)
+        if not fl.ok:
+          flattenError = "unsupported uniform field type '" &
+            f.typ & "' for '" &
+            (if prefix.len > 0: prefix & "." else: "") & f.name &
+            "'"
+          return
+        var falign = fl.align
+        if f.alignAttr > 0: falign = max(falign, f.alignAttr)
+        offset = roundUp(offset - baseOffset, falign) + baseOffset
+        flattenUniform(f.typ,
+          if prefix.len > 0: prefix & "." & f.name else: f.name,
+          offset, depth + 1)
+        offset += (if f.sizeAttr > 0: f.sizeAttr else: fl.size)
+      return
+    flattenError = "unsupported uniform type '" & typ & "' for '" &
+      prefix & "'"
+  # ---- resources ----
+  let samplerGroup = if fragment: 2 else: 0
+  let uniformGroup = if fragment: 3 else: 1
+  type ResVar = object
+    v: WgslVar
+    kind: string # texture/sampler/storage/uniform
+    cube: bool
+  var resources: seq[ResVar]
+  for v in vars:
+    let t = resolveAlias(v.typ).replace(" ", "")
+    if v.addressSpace == "uniform":
+      resources.add ResVar(v: v, kind: "uniform")
+    elif v.addressSpace == "storage":
+      resources.add ResVar(v: v, kind: "storage")
+    elif t.startsWith("texture_storage"):
+      result.ok = false
+      result.error = "storage texture '" & v.name &
+        "' is not supported in graphics shaders"
+      return
+    elif t.startsWith("texture_"):
+      resources.add ResVar(v: v, kind: "texture",
+        cube: t.startsWith("texture_cube") or
+              t.startsWith("texture_depth_cube"))
+    elif t in ["sampler", "sampler_comparison"]:
+      resources.add ResVar(v: v, kind: "sampler")
+    elif v.group >= 0 or v.binding >= 0:
+      result.ok = false
+      result.error = "unsupported resource variable '" & v.name &
+        "' of type '" & v.typ & "'"
+      return
+    # else: private/workgroup variable, not a resource.
+  var textures, samplers, storages, uniforms: seq[ResVar]
+  for r in resources:
+    if r.v.group < 0 or r.v.binding < 0:
+      result.ok = false
+      result.error = "resource '" & r.v.name &
+        "' needs @group/@binding (SDL_GPU WGSL convention)"
+      return
+    case r.kind
+    of "texture": textures.add r
+    of "sampler": samplers.add r
+    of "storage": storages.add r
+    else: uniforms.add r
+  textures.sort(proc(a, b: ResVar): int = cmp(a.v.binding,
+                                              b.v.binding))
+  samplers.sort(proc(a, b: ResVar): int = cmp(a.v.binding,
+                                              b.v.binding))
+  storages.sort(proc(a, b: ResVar): int = cmp(a.v.binding,
+                                              b.v.binding))
+  for i, r in textures:
+    if r.v.group != samplerGroup or r.v.binding != 2 * i:
+      result.ok = false
+      result.error = "sampled texture '" & r.v.name & "' must be " &
+        "@group(" & $samplerGroup & ") @binding(" & $(2 * i) &
+        ") (SDL_GPU WGSL order: texture/sampler pairs in slot " &
+        "order, then storage buffers)"
+      return
+  if samplers.len != textures.len:
+    result.ok = false
+    result.error = "WGSL declares " & $textures.len &
+      " sampled textures but " & $samplers.len &
+      " samplers; SDL_GPU binds them as pairs"
+    return
+  for i, r in samplers:
+    if r.v.group != samplerGroup or r.v.binding != 2 * i + 1:
+      result.ok = false
+      result.error = "sampler '" & r.v.name & "' must be " &
+        "@group(" & $samplerGroup & ") @binding(" & $(2 * i + 1) &
+        ") (SDL_GPU WGSL order: texture/sampler pairs in slot " &
+        "order, then storage buffers)"
+      return
+  for i, r in storages:
+    if r.v.group != samplerGroup or
+       r.v.binding != 2 * textures.len + i:
+      result.ok = false
+      result.error = "storage buffer '" & r.v.name & "' must be " &
+        "@group(" & $samplerGroup & ") @binding(" &
+        $(2 * textures.len + i) &
+        ") (SDL_GPU WGSL order: texture/sampler pairs in slot " &
+        "order, then storage buffers)"
+      return
+    result.storage.add StorageInfo(blockName: r.v.name,
+      instance: r.v.name, decl: r.v.typ,
+      glBinding: textures.len + i,
+      readonly: r.v.access != "read_write", stage: stage)
+  proc samplerPairName(texName, smpName: string): string =
+    var tex = texName
+    var smp = smpName
+    if tex.endsWith("Texture") and tex.len > 7:
+      tex.setLen(tex.len - 7)
+    elif tex.endsWith("Tex") and tex.len > 3:
+      tex.setLen(tex.len - 3)
+    if smp.endsWith("Sampler") and smp.len > 7:
+      smp.setLen(smp.len - 7)
+    elif smp.endsWith("Smp") and smp.len > 3:
+      smp.setLen(smp.len - 3)
+    if tex == smp: tex
+    elif texName.endsWith("Tex") or texName.endsWith("Texture"): tex
+    else: texName
+  for i, r in textures:
+    result.samplers.add SamplerInfo(
+      name: samplerPairName(r.v.name, samplers[i].v.name),
+      slot: i, stage: stage, cube: r.cube)
+  if uniforms.len > 1:
+    result.ok = false
+    result.error = "WGSL declares " & $uniforms.len &
+      " uniform buffers; SDL_GPU graphics shaders bind one per " &
+      "stage (@group(" & $uniformGroup & ") @binding(0))"
+    return
+  if uniforms.len == 1:
+    let u = uniforms[0].v
+    if u.group != uniformGroup or u.binding != 0:
+      result.ok = false
+      result.error = "uniform buffer '" & u.name & "' must be " &
+        "@group(" & $uniformGroup & ") @binding(0) " &
+        "(SDL_GPU WGSL convention)"
+      return
+    let layout = typeLayout(u.typ)
+    if not layout.ok:
+      result.ok = false
+      result.error = "unsupported uniform buffer type '" & u.typ &
+        "' for '" & u.name & "'"
+      return
+    # A struct uniform block flattens to its field names (like
+    # SPIR-V/MSL reflection); anything else keeps the var name.
+    if findWgslStruct(resolveAlias(u.typ)) >= 0:
+      flattenUniform(u.typ, "", 0)
+    else:
+      flattenUniform(u.typ, u.name, 0)
+    if flattenError.len > 0:
+      result.ok = false
+      result.error = flattenError
+      return
+    result.uniforms = flatUniforms
+    result.uniformSize = roundUp(layout.size, 16)
+
 # ------------------------------------------------------ external compilers
 type CompileResult = object
   code: string
@@ -2572,7 +5070,11 @@ proc classify(input: StageInput): StageKind =
   if lower.endsWith(".dxil"): return skDxil
   if lower.endsWith(".msl") or lower.endsWith(".metal"): return skMsl
   if lower.endsWith(".hlsl"): return skHlsl
+  if lower.endsWith(".wgsl"): return skWgsl
   let code = input.code
+  if code.contains("@vertex") or code.contains("@fragment") or
+     (code.contains("@group(") and code.contains("@binding(")):
+    return skWgsl
   if code.contains("[[stage_in]]") or code.contains("metal_stdlib") or
      code.contains("[[texture("):
     return skMsl
@@ -2587,9 +5089,10 @@ type BuiltStage = object
   samplers: seq[SamplerInfo]
   storage: seq[StorageInfo]
   attribs: seq[VaryingInfo]
+  varyings: seq[(string, int)] ## reflected WGSL stage IO
   attribMask: uint32
   actualAttribMask: uint32 ## reflected input locations only
-                           ## (SPIR-V/MSL; 0 for GLSL/DXIL)
+                           ## (SPIR-V/MSL/WGSL; 0 for GLSL/DXIL)
   kind: StageKind
   uniformSize: int
   ok: bool
@@ -2670,6 +5173,30 @@ proc buildStage(input: StageInput, fragment: bool,
       result.ok = false; return
     code = compiled.code; format = FMT_DXIL
     result.uniformSize = 256
+  of skWgsl:
+    if (formats and FMT_WGSL) == 0:
+      shaderError(input.origin & ": WGSL " & stageName &
+        " shader, but this backend does not accept WGSL " &
+        "(WebGPU only; ship GLSL source or the native format " &
+        "for this backend instead)")
+      result.ok = false; return
+    code = input.code; format = FMT_WGSL
+    entrypoint = "main"
+    let reflected = reflectWgsl(code, fragment)
+    if not reflected.ok:
+      shaderError(input.origin & ": " & reflected.error)
+      result.ok = false; return
+    result.uniforms = reflected.uniforms
+    result.samplers = reflected.samplers
+    result.storage = reflected.storage
+    result.varyings = reflected.varyings
+    for (aname, loc) in reflected.attribs:
+      result.attribs.add VaryingInfo(name: aname, glslType: "vec4")
+      if loc >= 0 and loc < 14: # 13 = instance tint
+        result.attribMask = result.attribMask or (1'u32 shl loc)
+        result.actualAttribMask =
+          result.actualAttribMask or (1'u32 shl loc)
+    result.uniformSize = reflected.uniformSize
   of skGlsl:
     let st = if hasAnalyzed: analyzed
              else: analyzeGlsl(input.code, fragment)
@@ -2711,6 +5238,16 @@ proc buildStage(input: StageInput, fragment: bool,
         result.ok = false; return
       code = compiled.code
       format = FMT_DXIL
+      result.uniformSize = layoutUniforms(result.uniforms,
+                                          mslLayout = false)
+    elif (formats and FMT_WGSL) != 0:
+      # WebGPU: only WGSL is available there, and the transpiler
+      # needs no external compiler.
+      code = generateWgsl(st)
+      if code.len == 0:
+        result.ok = false; return
+      format = FMT_WGSL
+      entrypoint = "main"
       result.uniformSize = layoutUniforms(result.uniforms,
                                           mslLayout = false)
     else:
@@ -2841,6 +5378,11 @@ proc buildStaticVariant(entry: ShaderEntry, idx: int): bool =
                            "vertex", compiled, hlsl, "DXIL")
       return false
     code = compiled.code; format = FMT_DXIL
+  elif (formats and FMT_WGSL) != 0:
+    code = generateWgsl(st, staticVariant = true,
+                        instancedVariant = instanced)
+    if code.len == 0: return false
+    format = FMT_WGSL; entrypoint = "main"
   else:
     return false
   let handle = createGpuShader(
@@ -2869,8 +5411,8 @@ proc attachStaticVertexShaderVariant*(shader: Shader, vsCode: string,
   ## static-mesh vertex shader variant for a shader whose main
   ## vertex stage cannot draw from the persistent static buffers
   ## (e.g. it inputs the clip position at location 0, like
-  ## some lighting model shaders). vsCode is a precompiled SPIR-V/MSL
-  ## vertex stage with the same sampler count as the shader's
+  ## some lighting model shaders). vsCode is a precompiled
+  ## SPIR-V/MSL/WGSL vertex stage with the same sampler count as the shader's
   ## vertex stage, computing gl_Position itself (typically
   ## mvp * model position). Variants:
   ## - static (default): inputs only locations 1..8 (color, uv,
@@ -2922,7 +5464,7 @@ proc attachStaticVertexShaderVariant*(shader: Shader, vsCode: string,
     (instanced or (mask and (0b1111'u32 shl 9)) == 0) and
     (not instanced or (mask and (0b1111'u32 shl 9)) != 0) and
     (not skinned or (mask and 0b110000000'u32) == 0b110000000'u32)
-  if built.kind notin {skSpirv, skMsl} or not inputsOk or
+  if built.kind notin {skSpirv, skMsl, skWgsl} or not inputsOk or
      not uniformOk or samplers != gpu.vertSamplers or
      built.storage.len != gpu.vertStorageGlBindings.len:
     shaderError("attachStaticVertexShaderVariant: stage does not " &
@@ -3078,14 +5620,14 @@ proc loadShaderInternal(vs, fs: StageInput): Shader =
   applyUniformDefaults(entry)
   # Static-mesh variant readiness (see module doc): a GLSL vertex
   # stage builds its variant lazily on first static mesh draw; a
-  # precompiled SPIR-V/MSL stage whose inputs fit the static
+  # precompiled SPIR-V/MSL/WGSL stage whose inputs fit the static
   # layouts (no clip position, bone ids or instance columns) is
   # itself static-capable; anything else stays on the CPU path.
   if hasVsGlsl:
     gpu.ensureVariant = proc(sh: CustomShader, idx: int): bool =
       buildStaticVariant(entry, idx)
   elif builtVs.gpuShader != nil and
-       builtVs.kind in {skSpirv, skMsl} and
+       builtVs.kind in {skSpirv, skMsl, skWgsl} and
        (builtVs.actualAttribMask and
         not 0b111111110'u32) == 0:
     # The main stage itself is the static variant; other
@@ -3144,7 +5686,7 @@ proc loadShaderInternal(vs, fs: StageInput): Shader =
 # -------------------------------------------------------------- public API
 proc LoadShader*(vsFileName, fsFileName: string): Shader =
   ## Load shader from files ("" = default stage) and bind default
-  ## locations. Accepts .spv/.msl/.dxil binaries and GLSL/HLSL/MSL
+  ## locations. Accepts .spv/.msl/.dxil/.wgsl and GLSL/HLSL/MSL/WGSL
   ## source; see the module header for formats and conventions.
   ## A missing file logs a warning and selects the default stage,
   ## as raylib does. A shader that fails to compile returns id 0

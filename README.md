@@ -338,9 +338,10 @@ this README.
 - raylib requires OpenGL on every platform. On modern Android and macOS
   that means legacy OpenGL ES or a deprecated compatibility layer.
 - SDL_GPU talks directly to each platform's modern graphics API:
-  **Vulkan** on Linux, Android and Windows; **Metal** on macOS. If the
+  **Vulkan** on Linux, Android and Windows; **Metal** on macOS;
+  **WebGPU** on the web (never WebGL). If the
   forced driver fails, rayndl tries SDL's default (which on Windows may
-  be Direct3D 12) and logs which one was used. `GetGPUDriverName()` (an
+  be Direct3D 12) and logs which one was used; web has no fallback. `GetGPUDriverName()` (an
   extra beyond raylib) returns the active driver.
 - The window, input (keyboard, mouse, touch, gamepad) and monitors also
   come from SDL3, via the official
@@ -353,8 +354,9 @@ Backend details:
   `drawIndirectFirstInstance`) — some mobile GPUs (e.g. Mali-G68) do not
   support `shaderClipDistance`, which SDL requires by default.
 - Trivial shaders (per-vertex color + texture) with sources in
-  `shaders/` (GLSL, MSL and HLSL) and precompiled blobs embedded in the
-  code (SPIR-V, DXIL and MSL source), no runtime shader compiler.
+  `shaders/` (GLSL, MSL, HLSL and WGSL) and precompiled blobs embedded
+  in the code (SPIR-V, DXIL, MSL and WGSL source), no runtime shader
+  compiler.
   `tools/build_shaders.sh` regenerates the blobs.
 - Custom vertex batching, 2D/3D projection on the CPU and a **real
   depth buffer** in 3D mode.
@@ -374,6 +376,13 @@ Backend details:
 | Windows | Vulkan (D3D12 fallback) | CI |
 | macOS | Metal | CI |
 | Android (arm64) | Vulkan | example APK built (3.3 MB, full library included); on-device test pending |
+| Web (Emscripten/wasm) | WebGPU (WGSL) | tech demo + representative examples build; see [WEB.md](WEB.md) |
+
+SDL is pinned to preview-3.5.2 (beta preview of 3.6, carries the
+SDL_GPU WebGPU backend) on desktop and web; Android stays on
+3.4.22 until its SDK 34 build moves to compileSdk 36, and macOS
+uses Homebrew SDL. Web builds: `tools/build_web.sh` (see WEB.md
+for the one-time Emscripten/SDL compile cost and Asyncify).
 
 ## Modules
 
@@ -431,7 +440,10 @@ also importable individually as `rayndl/<module>`.
 - **Fonts**: TTF/OTF via stb_truetype (default, bitmap and SDF
   generation), plus raylib's image/font-atlas formats. The default
   font comes from the system (per-platform search); with no system
-  font it falls back to a built-in 8x8 bitmap font (printable ASCII).
+  font it falls back to a built-in 8x8 bitmap font (printable
+  ASCII). The web build instead embeds a 23 KB Latin subset of
+  Liberation Sans (SIL OFL 1.1, `LICENSES/OFL-1.1.txt`) as its
+  default, since browsers expose no system fonts.
 - **Shaders** (`LoadShader`/`LoadShaderFromMemory`): raylib-style GLSL
   (see limitations), SPIR-V binary (`.spv`, uniforms reflected),
   MSL source (macOS), DXIL binary and HLSL source via an external
@@ -508,7 +520,7 @@ Android SDK (platform 34, build-tools 34.0.0), NDK r27c
 (the version rayndl is developed and tested with), the
 bindings at `../nim-sdl3` and the SDL3 source at `~/workspace/SDL3` (or
 `$SDL3_SRC`). Toolchain versions rayndl is developed with:
-SDL 3.4.22 (pinned), NDK r27c and its bundled glslc
+SDL 3.4.22 on Android / preview-3.5.2 elsewhere (pinned), NDK r27c and its bundled glslc
 (shaderc v2022.3) for regenerating embedded shaders
 (`tools/build_*_shaders.sh`); games using the library need
 none of the shader tools:

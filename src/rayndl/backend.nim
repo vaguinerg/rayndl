@@ -2,7 +2,9 @@
 ##
 ## Design decisions (see README):
 ## - Forced driver: "vulkan" (Linux/Android/Windows), "metal" (macOS),
-##   falling back to SDL's default if the forced one fails.
+##   "webgpu" (web/Emscripten, SDL_GPU WebGPU backend; never WebGL),
+##   falling back to SDL's default if the forced one fails (web has
+##   no fallback: WebGPU is the only SDL_GPU backend in a browser).
 ## - Optional Vulkan features disabled (the Galaxy A17's Mali-G68 does
 ##   not support shaderClipDistance, which SDL requires by default).
 ## - Static meshes (UploadMesh) draw indexed from persistent GPU
@@ -60,6 +62,11 @@ import ./types
 import ./shaders
 import ./coreutils
 import ./culling
+
+const GPU_SHADERFORMAT_WGSL* = 1'u32 shl 6
+  ## SDL 3.6 WGSL shader format (WebGPU). Declared locally because
+  ## the nim-lang/sdl3 bindings predate it; value from SDL_gpu.h.
+const PropShadersWgsl = "SDL.gpu.device.create.shaders.wgsl"
 
 
 const
@@ -721,7 +728,17 @@ proc loadShader(kind: int, stage: GPUShaderStage,
   info.stage = stage
   info.numSamplers = samplers
   info.numUniformBuffers = uniforms
-  if (formats and GPU_SHADERFORMAT_SPIRV.uint32) != 0:
+  if (formats and GPU_SHADERFORMAT_WGSL) != 0:
+    let src = [vertWgsl, colorWgsl, texWgsl, alphaWgsl,
+               staticVertWgsl, staticInstancedVertWgsl,
+               staticSkinnedVertWgsl,
+               staticInstancedSkinnedVertWgsl, slimVertWgsl,
+               quadVertWgsl, quadFragWgsl][kind]
+    info.codeSize = src.len.csize_t
+    info.code = cast[ptr UncheckedArray[uint8]](unsafeAddr src[0])
+    info.entrypoint = "main"
+    info.format = GPU_SHADERFORMAT_WGSL
+  elif (formats and GPU_SHADERFORMAT_SPIRV.uint32) != 0:
     let data = [vertSpirv, colorSpirv, texSpirv, alphaSpirv,
                 staticVertSpirv, staticInstancedVertSpirv,
                 staticSkinnedVertSpirv,
@@ -1093,11 +1110,18 @@ proc pipelineFor(cmd: DrawCmd, seg: Segment): GPUGraphicsPipeline =
 
 # The bindings type GPUSampler as an object (it should be a pointer); we
 # declare our own pointer versions, as in the 3d-nim-sdl-vulkan-test project.
-proc createSamplerPtr(device: GPUDevice,
-                      info: ptr GPUSamplerCreateInfo): pointer
-  {.importc: "SDL_CreateGPUSampler", cdecl, dynlib: LibName.}
-proc releaseSamplerPtr(device: GPUDevice, sampler: pointer)
-  {.importc: "SDL_ReleaseGPUSampler", cdecl, dynlib: LibName.}
+when defined(emscripten):
+  proc createSamplerPtr(device: GPUDevice,
+                        info: ptr GPUSamplerCreateInfo): pointer
+    {.importc: "SDL_CreateGPUSampler", cdecl.}
+  proc releaseSamplerPtr(device: GPUDevice, sampler: pointer)
+    {.importc: "SDL_ReleaseGPUSampler", cdecl.}
+else:
+  proc createSamplerPtr(device: GPUDevice,
+                        info: ptr GPUSamplerCreateInfo): pointer
+    {.importc: "SDL_CreateGPUSampler", cdecl, dynlib: LibName.}
+  proc releaseSamplerPtr(device: GPUDevice, sampler: pointer)
+    {.importc: "SDL_ReleaseGPUSampler", cdecl, dynlib: LibName.}
 
 var samplerAnisoProbed, samplerAnisoSupported: bool
 proc samplerFor*(filter, wrap: int): pointer =
@@ -1383,6 +1407,13 @@ proc createDevice(forced: string): GPUDevice =
       (PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN, true),
       (PROP_GPU_DEVICE_CREATE_SHADERS_DXIL_BOOLEAN, true),
       (PROP_GPU_DEVICE_CREATE_SHADERS_MSL_BOOLEAN, true),
+      (PropShadersWgsl, true),
+      # SDL's properties API defaults debug mode to true; on the
+      # WebGPU backend that turns every uncaptured validation
+      # error into an SDL_assert_release abort in the browser.
+      # Release library: debug/validation off unless a future
+      # opt-in flag says otherwise.
+      (PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, false),
       (PROP_GPU_DEVICE_CREATE_VERBOSE_BOOLEAN, true),
       (PROP_GPU_DEVICE_CREATE_FEATURE_CLIP_DISTANCE_BOOLEAN, false),
       (PROP_GPU_DEVICE_CREATE_FEATURE_DEPTH_CLAMPING_BOOLEAN, false),
@@ -1437,14 +1468,18 @@ proc initBackend*(width, height: int, title: string): bool =
     flags = flags or WINDOW_HIGH_PIXEL_DENSITY
   when defined(macosx):
     flags = flags or WINDOW_METAL
+  elif defined(emscripten):
+    discard # WebGPU canvas: no Vulkan/Metal window flag, never WebGL
   elif not defined(android):
     flags = flags or WINDOW_VULKAN
   # Window BEFORE the device (lesson from earlier Android projects).
   sdlWindow = createWindow(title.cstring, width.cint, height.cint, flags)
   if sdlWindow == nil: return fatal("SDL_CreateWindow")
-  let forced = when defined(macosx): "metal" else: "vulkan"
+  let forced = when defined(macosx): "metal"
+               elif defined(emscripten): "webgpu"
+               else: "vulkan"
   device = createDevice(forced)
-  if device == nil:
+  if device == nil and not defined(emscripten):
     logMsg("forced driver \"" & forced & "\" failed (" & $getError() &
            "); trying SDL default")
     device = createDevice("")
@@ -3358,6 +3393,45 @@ proc endFrame*() =
         inc framePipelineSwitches
         lastPipeline = cast[pointer](pipe)
         bindGPUGraphicsPipeline(pass, pipe)
+        # SDL's WebGPU backend clears sampler/storage-texture
+        # bindings on every pipeline bind and derives the
+        # pipeline layout from the binds current at first draw.
+        # Our dedupe must not skip re-binding after a switch, or
+        # the pipeline is created with an empty/mismatched
+        # bind-group layout (validation error in the browser).
+        boundFragValid = false
+        boundCustomFragValid = false
+        boundCustomVertValid = false
+        boundVertStorage = -2
+        boundFragStorage = -2
+      if driverName == "webgpu" and dummyStorageBuf != nil:
+        # SDL 3.5.2's WebGPU backend does NOT clear storage
+        # buffer bindings on pipeline bind (its
+        # ClearRenderPassBindings clears textures/samplers and
+        # storage textures, but not storage buffers; the compute
+        # version clears them). A storage buffer bound once
+        # (e.g. the lights SSBO in the lit pass) therefore leaks
+        # into every later draw of the frame: SDL infers a bind
+        # group layout with an extra storage entry for pipelines
+        # created without one, swaps the layout under the frozen
+        # WGPU pipeline, and the whole command buffer becomes
+        # invalid (canvas freezes on the previous frame). There
+        # is no SDL_GPU unbind, so make the leak uniform instead:
+        # every draw without real storage buffers binds the dummy
+        # in both stages, so every pipeline is born with the
+        # storage entry in its layout and the inferred layout
+        # never changes shape. Draws with real storage bind it
+        # below (same entry type, same layout shape).
+        if cmdVertStorage(cmd).len == 0 and
+           boundVertStorage != -3:
+          boundVertStorage = -3
+          var dummy = dummyStorageBuf
+          bindGPUVertexStorageBuffers(pass, 0, addr dummy, 1)
+        if cmdFragStorage(cmd).len == 0 and
+           boundFragStorage != -3:
+          boundFragStorage = -3
+          var dummy = dummyStorageBuf
+          bindGPUFragmentStorageBuffers(pass, 0, addr dummy, 1)
       # Clamp to the target: SDL asserts on oversized viewports
       # (e.g. a screen-sized rlViewport while rendering to a
       # smaller framebuffer).
@@ -3649,9 +3723,13 @@ proc endFrame*() =
                                  0, 0, 0)
       elif cmd.slim:
         bindVerts(cast[pointer](slimVertBuffer), 0)
-        bindIndex(cast[pointer](slimIndexBuffer),
-                  (cmd.first * sizeof(uint32)).uint32, true)
-        drawGPUIndexedPrimitives(pass, cmd.count.uint32, 1, 0, 0, 0)
+        # Index offset stays 0 and firstIndex carries cmd.first:
+        # SDL's WebGPU backend calls SetIndexBuffer(offset,
+        # buffer.size), so any nonzero offset makes
+        # offset+size exceed the buffer (validation error).
+        bindIndex(cast[pointer](slimIndexBuffer), 0, true)
+        drawGPUIndexedPrimitives(pass, cmd.count.uint32, 1,
+                                 cmd.first.uint32, 0, 0)
       else:
         bindVerts(cast[pointer](vertBuffer),
                   (cmd.first * sizeof(Vert)).uint32)
